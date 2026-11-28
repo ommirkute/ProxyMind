@@ -35,6 +35,8 @@ pub struct Config {
     pub argon2: Argon2Cost,
     /// Hashes that may run at once (each takes `argon2.memory_kib`). Default 4.
     pub hash_slots: usize,
+    /// Further hashes that may wait for a slot; more are refused at once (`Throttled`). Default 32.
+    pub hash_queue: usize,
     pub throttle: ThrottleConfig,
     /// Let accounts that can only view sign in with a password alone. Off by default (ADR-0022). Owners, server
     /// admins and testers always need a second factor.
@@ -54,6 +56,7 @@ impl Default for Config {
             max_invite_ttl: Duration::from_secs(30 * 86_400),
             argon2: Argon2Cost::default(),
             hash_slots: 4,
+            hash_queue: 32,
             throttle: ThrottleConfig::default(),
             allow_password_only_viewers: false,
             totp_issuer: "ProxyMind".into(),
@@ -162,7 +165,7 @@ impl Accounts {
             audit: mac(KeyPurpose::AuditChain),
             decoy: mac(KeyPurpose::PasskeyDecoy),
         };
-        let gate = Gate::new(cfg.hash_slots);
+        let gate = Gate::new(cfg.hash_slots, cfg.hash_queue);
         // A hash of a random password at the current cost, verified when the user does not exist.
         let dummy_hash = password::hash(&hex(&random::<16>()?), cfg.argon2)?;
         let accounts = Self {
@@ -210,13 +213,24 @@ impl Accounts {
     }
 
     pub(crate) fn hash_password(&self, password: &str) -> Result<String> {
-        let _permit = self.gate.acquire();
+        let _permit = self.gate.acquire()?;
         password::hash(password, self.cfg.argon2)
     }
 
+    /// A slot for one verification, for a caller that must do more while it holds it (the sign-in re-checks the
+    /// throttle and records a failure before letting the next attempt in).
+    pub(crate) fn hash_slot(&self) -> Result<password::Permit<'_>> {
+        self.gate.acquire()
+    }
+
     /// Verifies `password` against `phc`; with `None` verifies against the dummy hash (and counts it).
-    pub(crate) fn verify_password(&self, phc: Option<&str>, password: &str) -> bool {
-        let _permit = self.gate.acquire();
+    pub(crate) fn verify_password(&self, phc: Option<&str>, password: &str) -> Result<bool> {
+        let permit = self.hash_slot()?;
+        Ok(self.verify_password_in(&permit, phc, password))
+    }
+
+    /// [`Accounts::verify_password`] under a slot the caller already holds.
+    pub(crate) fn verify_password_in(&self, _slot: &password::Permit<'_>, phc: Option<&str>, password: &str) -> bool {
         match phc {
             Some(phc) => password::verify(phc, password),
             None => {

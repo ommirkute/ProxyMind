@@ -99,11 +99,13 @@ fn ok<T: serde::Serialize>(v: T) -> ApiResult {
     Ok(Json(serde_json::to_value(v).unwrap_or(Value::Null)))
 }
 
-/// What `me` may read of `v`: a viewer gets the redacted view agents get (secrets replaced by placeholders, evidence
-/// marked as target content); everyone else reads it as stored.
+/// What `me` may read of `v`: a viewer, and any actor that is not a person (an agent, CI or plugin token), gets the
+/// redacted view agents get through MCP (secrets replaced by placeholders when the ROE or the role asks for it,
+/// evidence marked as target content); a person reads it as stored.
 fn shown<T: serde::Serialize>(st: &AppState, me: &Me, v: T) -> ApiResult {
     let v = serde_json::to_value(v).unwrap_or(Value::Null);
-    Ok(Json(if st.service.is_viewer(&me.actor) { st.service.json_for(&me.actor, v) } else { v }))
+    let person = me.actor.kind == pm_service::pm_policy::ActorKind::Human;
+    Ok(Json(if !person || st.service.is_viewer(&me.actor) { st.service.json_for(&me.actor, v) } else { v }))
 }
 
 /// Request size limit for imported API descriptions.
@@ -532,7 +534,10 @@ async fn events(
     }
     // Server mode: the stream is only as long-lived as the sign-in or token that opened it, and as privileged as that
     // account is now (checked again every couple of seconds and at the next event).
-    let watch = st.server.is_some().then(|| (me.clone(), tokio::time::Instant::now() + WATCH_EVERY));
+    // Single-user mode watches only a `pm3_` token's stream (the install token has no revocation; a person is not a
+    // credential that can end), and ends it when the token is revoked or expires.
+    let watch =
+        (st.server.is_some() || me.token.is_some()).then(|| (me.clone(), tokio::time::Instant::now() + WATCH_EVERY));
     let state = EventStream {
         role: me.role(),
         st,
@@ -659,7 +664,13 @@ impl EventStream {
             return true;
         }
         *at = tokio::time::Instant::now() + WATCH_EVERY;
-        let Some(sm) = self.st.server.clone() else { return true };
+        let Some(sm) = self.st.server.clone() else {
+            // Single-user mode: a token's stream lives as long as the token does (read from the file now).
+            let (Some(store), Some(t)) = (self.st.tokens.clone(), me.token.as_ref().map(|t| t.id.clone())) else {
+                return false;
+            };
+            return tokio::task::spawn_blocking(move || store.is_live(&t)).await.is_ok_and(|r| r.unwrap_or(false));
+        };
         match crate::server_mode::still_valid(&sm, me).await {
             Some(role) => {
                 let mut p = me.principal();
@@ -788,9 +799,9 @@ async fn replay(State(st): State<AppState>, me: Me, Json(r): Json<ReplayRequest>
     ok(st.service.replay_send(&me.actor, r).await?)
 }
 
-async fn approvals(State(st): State<AppState>, Query(q): Query<StatusQuery>) -> ApiResult {
+async fn approvals(State(st): State<AppState>, me: Me, Query(q): Query<StatusQuery>) -> ApiResult {
     let status = q.status.filter(|s| s != "all");
-    ok(st.service.approvals(status.as_deref(), 200)?)
+    ok(st.service.approvals_for(&me.actor, status.as_deref(), 200)?)
 }
 
 async fn decide(State(st): State<AppState>, me: Me, Path((id, decision)): Path<(String, String)>) -> ApiResult {

@@ -364,6 +364,25 @@ pub(crate) fn host_name(headers: &HeaderMap) -> Option<String> {
     Some(name.to_ascii_lowercase())
 }
 
+/// An HTTP/2 request names its host in `:authority` and normally has no `Host` header (RFC 9113 section 8.3.1); an
+/// HTTP/1.1 request in absolute form names it in the target. Gives such a request the `Host` header the checks below
+/// (and every handler) read, so they judge what the client actually addressed. `false` when the request carries both
+/// and they disagree: nothing is gained by letting a request say two things.
+pub(crate) fn unify_host(req: &mut Request) -> bool {
+    let Some(authority) = req.uri().authority().map(|a| a.as_str().to_ascii_lowercase()) else { return true };
+    match req.headers().get(header::HOST).map(|h| h.to_str().map(str::to_ascii_lowercase)) {
+        None => match HeaderValue::from_str(&authority) {
+            Ok(v) => {
+                req.headers_mut().insert(header::HOST, v);
+                true
+            }
+            Err(_) => false,
+        },
+        Some(Ok(h)) => h == authority,
+        Some(Err(_)) => false,
+    }
+}
+
 /// Is the request addressed to one of the allowed names? (DNS-rebinding defence; single-user mode passes the
 /// loopback names.)
 pub(crate) fn host_allowed<S: AsRef<str>>(headers: &HeaderMap, allowed: &[S]) -> bool {
@@ -538,7 +557,7 @@ pub(crate) async fn server_guard(sm: Arc<ServerMode>, service: Arc<Service>, req
 }
 
 async fn gate(sm: &Arc<ServerMode>, service: &Service, conn: ConnInfo, mut req: Request, next: Next) -> Response {
-    if !host_allowed(req.headers(), &sm.plan.allowed_hosts) {
+    if !unify_host(&mut req) || !host_allowed(req.headers(), &sm.plan.allowed_hosts) {
         return deny(
             StatusCode::FORBIDDEN,
             "bad_host",
@@ -812,6 +831,34 @@ mod tests {
         ] {
             assert!(!is_public(m, p), "{m} {p}");
         }
+    }
+
+    #[test]
+    fn an_authority_becomes_the_host_and_two_different_ones_are_refused() {
+        let mk = |uri: &str, host: Option<&str>| {
+            let mut b = Request::builder().uri(uri);
+            if let Some(h) = host {
+                b = b.header("host", h);
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        // HTTP/2: only `:authority`, which hyper puts in the URI.
+        let mut r = mk("https://pm.example.com:8443/api/v1/status", None);
+        assert!(unify_host(&mut r));
+        assert_eq!(r.headers().get("host").unwrap(), "pm.example.com:8443");
+        assert!(host_allowed(r.headers(), &["pm.example.com".to_string()]));
+        // Both, and the same (any case): fine, nothing changes.
+        let mut r = mk("https://PM.example.com/x", Some("pm.example.com"));
+        assert!(unify_host(&mut r));
+        // Both, and different: refused, even when the Host header alone would pass.
+        let mut r = mk("https://evil.example/x", Some("pm.example.com"));
+        assert!(!unify_host(&mut r));
+        // Origin form (`/path`): the Host header is all there is; no Host at all stays no host.
+        let mut r = mk("/api/v1/status", Some("pm.example.com"));
+        assert!(unify_host(&mut r));
+        let mut r = mk("/api/v1/status", None);
+        assert!(unify_host(&mut r) && r.headers().get("host").is_none());
+        assert!(!host_allowed(r.headers(), &["pm.example.com".to_string()]));
     }
 
     #[test]

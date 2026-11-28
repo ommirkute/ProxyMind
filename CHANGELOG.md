@@ -72,6 +72,23 @@ version may change project files, APIs and the CLI.
 
 ### Security
 
+- **Phase 3 security review of the project server** (ADR-0022 step 9; `docs/security-review-phase3.md`, threat model findings
+  F-14 to F-22). Fixed: **secret placeholders are bound to the hosts their secret was seen on** (F-5): a placeholder shown for
+  `a.example.com` is refused in a send to `b.example.com` (before the gate, with an error naming it) and is never filled in toward
+  another host by any send path; **sign-in throttling** could be passed by parallel guesses (the counters were written after the
+  password check) and the queue for password hashes was unbounded: the throttle is now checked again under the hash slot and a
+  flood gets `429` at once; **HTTP/2 over TLS was refused** by the host rule (no `Host` header, only `:authority`), which locked
+  browsers out of a TLS server; a **token named `assistant` or `ai-scan-N`** could act as a built-in actor (now refused); **REST reads
+  by agent tokens** of findings, the model and similar routes are redacted like MCP, and `GET /approvals` shows a token only its
+  own approvals (it showed a person's pending request with real cookies); an **event stream opened with a token** now ends when the
+  token is revoked in single-user mode too. Added: the project server signs an **audit checkpoint** every 100 records, hourly while
+  the log has grown and at shutdown (Ctrl-C or `SIGTERM`), keeps its signing key beside `server.key`, requires a keyed chain, and
+  `serve --proxy` accepts loopback addresses only. New tests: a CSRF walk over every state-changing route and a check that no `GET`
+  route writes to the project, a real HTTP/2 request, burst and flood tests for sign-in, the checkpoint schedule, a serve shutdown
+  test, and a secrets grep that now also reads the whole project store and the exports. Open: identities (cookies and headers) are
+  not bound to a host (F-18), exposed `ui`/`proxy` listeners have no client allow-list (F-4), and the Low findings F-20 to F-22.
+  Not run: `cargo deny` and `cargo audit` are not installed in the build environment.
+
 - **Credentials for agents that are not the human** (threat model B2.2, F-1, F-3; ADR-0022 step 5). Until now a script
   or agent using the REST API had to hold the install token and so was the human. A `pm3_` token is a separate,
   narrower credential: its own actor in the audit log, a role ceiling, an optional tier cap the gate enforces, an

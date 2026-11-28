@@ -2453,6 +2453,42 @@ impl Store {
     }
 
     /// The sequence number of the newest audit record (0 when the log is empty).
+    /// Every text and blob value of every table, joined into one string (lossy for blobs). For tests that show a
+    /// secret is nowhere in a project file (the project server's passwords, session ids and tokens must never be).
+    pub fn all_text(&self) -> Result<String> {
+        let tables: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut out = String::new();
+        for t in tables {
+            let mut stmt = self.conn.prepare(&format!("SELECT * FROM \"{t}\""))?;
+            let n = stmt.column_count();
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                for i in 0..n {
+                    match r.get::<_, rusqlite::types::Value>(i)? {
+                        rusqlite::types::Value::Text(v) => out.push_str(&v),
+                        rusqlite::types::Value::Blob(v) => out.push_str(&String::from_utf8_lossy(&v)),
+                        rusqlite::types::Value::Integer(v) => out.push_str(&v.to_string()),
+                        _ => {}
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rows inserted, updated or deleted through this connection since it was opened (triggers included). A test
+    /// compares it before and after a read to show the read wrote nothing.
+    pub fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
+    }
+
     pub fn last_audit_seq(&self) -> Result<u64> {
         let n: i64 = self.conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM audit_log", [], |r| r.get(0))?;
         Ok(n.max(0) as u64)

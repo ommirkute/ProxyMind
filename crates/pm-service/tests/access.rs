@@ -198,6 +198,11 @@ fn require_is_deny_by_default_and_audits_when_asked() {
 /// `pm-service` that looks at `ActorKind::` or `actor.kind` must be a `Perm` in `access.rs`. A new entry needs a reason
 /// a reviewer accepts; the count must stay exact so a new check cannot hide behind an old entry.
 const NOT_AUTHORIZATION: &[(&str, usize, &str)] = &[
+    (
+        "approvals.rs",
+        1,
+        "`approvals_for` asks `ApprovalsRead` first; the kind only narrows what a non-person is shown (its own rows)",
+    ),
     ("auto.rs", 1, "the ROE decides the tier by actor kind (`tier_decision`); the gate, not a role"),
     ("ci.rs", 2, "the ROE tier of the CI actor kind (`tier_decision(ActorKind::Ci, ..)`)"),
     (
@@ -329,11 +334,6 @@ const NO_REQUIRE: &[(&str, &str, &str)] = &[
     ("access.rs", "principal_of", "the registry itself: answers who an actor is"),
     ("access.rs", "is_viewer", "the registry itself: a presentation switch, grants nothing"),
     ("access.rs", "require_with", "this is the check"),
-    (
-        "ai_scan.rs",
-        "ai_scan_tool",
-        "only the scan's own agent reaches it (`scan_of`), and it writes that scan's own log, phase and report",
-    ),
     (
         "approvals.rs",
         "run_approved",

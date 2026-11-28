@@ -60,6 +60,19 @@ impl Service {
         Ok(self.store.read(|db| db.list_approvals(status, limit))?)
     }
 
+    /// The approvals `actor` may read: a person sees them all (their parameters hold the exact requests, real values
+    /// included, which is what the person approves); any other actor, an agent token reading over REST, sees only its
+    /// own, whose requests carry placeholders (the same as the MCP `approval_status` tool allows).
+    pub fn approvals_for(&self, actor: &Actor, status: Option<&str>, limit: usize) -> Result<Vec<ApprovalRow>> {
+        self.require_actor(actor, Perm::ApprovalsRead)?;
+        let rows = self.approvals(status, limit)?;
+        if actor.kind == pm_policy::ActorKind::Human {
+            return Ok(rows);
+        }
+        let me = actor.id();
+        Ok(rows.into_iter().filter(|r| r.actor == me).collect())
+    }
+
     /// A human approves or denies a pending action. Audited, including refusals.
     ///
     /// On a project server (ADR-0022 step 6) who may decide what is: an owner any; a tester only what their own tokens

@@ -207,14 +207,14 @@ impl Service {
     ) -> Result<StreamChunkPage> {
         self.require_actor(actor, Perm::HistoryRead)?;
         let limit = limit.clamp(1, MAX_PAGE);
-        let (rows, total) = self.store.read(|db| -> Result<_> {
+        let (rows, total, host) = self.store.read(|db| -> Result<_> {
             let s = db.get_stream(id)?.ok_or_else(|| ServiceError::NotFound(format!("stream {id}")))?;
-            Ok((db.stream_chunks(id, after, limit, None)?, s.chunks))
+            Ok((db.stream_chunks(id, after, limit, None)?, s.chunks, s.host))
         })?;
         let agent = actor.kind != ActorKind::Human;
         let redactor = self.redactor_for(actor);
         let next_after_id = (rows.len() == limit).then(|| rows.last().map(|r| r.id)).flatten();
-        let chunks = rows.iter().map(|r| chunk_view(r, agent, redactor, max_chars)).collect();
+        let chunks = rows.iter().map(|r| chunk_view(r, agent, redactor, &host, max_chars)).collect();
         Ok(StreamChunkPage { stream_id: id, total, chunks, next_after_id, notice: agent.then_some(UNTRUSTED_NOTICE) })
     }
 
@@ -241,6 +241,7 @@ impl Service {
             if !unknown.is_empty() {
                 return Err(invalid(format!("unknown secret placeholders: {}", unknown.join(", "))));
             }
+            self.refuse_foreign_placeholders(actor, &orig.host, c)?;
         }
         let delay_ms = req.delay_ms.unwrap_or(0).min(MAX_WAIT_MS);
         let read_ms = req.read_ms.unwrap_or(2000).min(MAX_WAIT_MS);
@@ -284,7 +285,7 @@ impl Service {
             }
         }
         let plan = Plan {
-            chunks: chunks.iter().map(|c| self.redactor_of(actor).unredact(c)).collect(),
+            chunks: chunks.iter().map(|c| self.redactor_of(actor).unredact_for(c, &orig.host)).collect(),
             delay: Duration::from_millis(delay_ms),
             read: Duration::from_millis(read_ms),
             max_response,
@@ -500,11 +501,12 @@ fn chunk_view(
     r: &StreamChunkRow,
     agent: bool,
     redactor: Option<&pm_ai::Redactor>,
+    host: &str,
     max_chars: usize,
 ) -> StreamChunkView {
     let mut text = String::from_utf8_lossy(&r.data).into_owned();
     if let Some(red) = redactor {
-        text = red.redact(&text);
+        text = red.redact_from(&text, host);
     }
     let mut text_truncated = false;
     if text.chars().count() > max_chars {

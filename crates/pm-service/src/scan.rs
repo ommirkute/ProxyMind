@@ -458,7 +458,9 @@ impl Service {
             if html {
                 out.push((
                     r.path.clone(),
-                    self.redactor_of(actor).redact(&String::from_utf8_lossy(&e.request)).into_bytes(),
+                    self.redactor_of(actor)
+                        .redact_from(&String::from_utf8_lossy(&e.request), &e.summary.host)
+                        .into_bytes(),
                 ));
             }
             if out.len() >= 8 {
@@ -490,7 +492,7 @@ impl Service {
             .ok_or_else(|| crate::ServiceError::NotFound(format!("exchange {}", req.exchange_id)))?;
         let endpoint = pm_replay::Endpoint::new(&ex.summary.scheme, &ex.summary.host, ex.summary.port);
         // Work on what the actor may see: secrets stay placeholders until sent.
-        let raw = self.redactor_of(actor).redact(&String::from_utf8_lossy(&ex.request));
+        let raw = self.redactor_of(actor).redact_from(&String::from_utf8_lossy(&ex.request), &ex.summary.host);
         let marker = format!("pm{}", &pm_oast::new_token()[..10]);
         let limit = req.max_requests.unwrap_or(300).clamp(1, 2000);
         // Path segments the app model knows are identifiers (`/users/{username}`) are tested too.
@@ -590,7 +592,8 @@ impl Service {
             use pm_scan::advanced as adv;
             let get = ex.summary.method.eq_ignore_ascii_case("GET");
             // Tokens and serialized cookies are redacted in `raw`: look at the real request.
-            let real = String::from_utf8_lossy(&self.redactor_of(actor).unredact(raw.as_bytes())).into_owned();
+            let real = String::from_utf8_lossy(&self.redactor_of(actor).unredact_for(raw.as_bytes(), &ex.summary.host))
+                .into_owned();
             if want("jwt") {
                 let tokens = adv::find_jwts(&real);
                 if !tokens.is_empty() {
@@ -1457,7 +1460,7 @@ impl Service {
                                     if pm_scan::advanced::lists_privileges(&seen_of(e.response.as_deref()).body) {
                                         out.push(
                                             self.redactor_of(actor)
-                                                .redact(&String::from_utf8_lossy(&e.request))
+                                                .redact_from(&String::from_utf8_lossy(&e.request), &e.summary.host)
                                                 .into_bytes(),
                                         );
                                     }

@@ -188,7 +188,7 @@ impl Service {
                 let e = self.store.read(|db| db.get_exchange(id)).ok().flatten()?;
                 (e.summary.method == "GET"
                     && e.summary.path.split('?').next() == Some(&fill_path(&read.template, &e.summary.path, &obj.id)))
-                .then(|| self.redactor_of(actor).redact(&String::from_utf8_lossy(&e.request)))
+                .then(|| self.redactor_of(actor).redact_from(&String::from_utf8_lossy(&e.request), &e.summary.host))
             });
             out.push(Target {
                 method: method.into(),

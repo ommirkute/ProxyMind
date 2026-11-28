@@ -1913,6 +1913,16 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
         (None, None, false) => TlsKind::None,
         _ => anyhow::bail!("--tls-cert and --tls-key go together"),
     };
+    // An exposed proxy listener has no client login or allow-list (threat model F-4), and the interception CA's key
+    // must stay on the tester's machine (F-8): on the project server the proxy may listen on loopback only.
+    if let Some(p) = a.proxy {
+        anyhow::ensure!(
+            p.ip().is_loopback(),
+            "--proxy {p}: the project server's proxy listener may only bind a loopback address (an exposed proxy has no \
+             client login, and the interception CA key should stay on the tester's machine: run `proxymind ui` or \
+             `proxymind proxy` there and point it at this server)"
+        );
+    }
     // Decide before anything is opened or bound: a refused combination touches nothing.
     let plan = pm_api::listen::plan(&ListenInput {
         listen: a.listen,
@@ -1937,7 +1947,19 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
     // The project's audit chain is keyed with a key derived from the server key (agents and members cannot read it).
     let audit_key =
         pm_service::pm_policy::audit::HmacKey::new(&accounts.server_key().derive(pm_accounts::KeyPurpose::AuditChain))?;
-    service.set_audit_security(pm_service::AuditSecurity { key: Some(Arc::new(audit_key)), ..Default::default() });
+    // Signed checkpoints (head hash, count, time) go to the project every 100 records, every hour while the log has
+    // grown, and at shutdown; the signing key lives in the server home beside `server.key`. Verification refuses a
+    // log with no keyed record (a chain rebuilt without the key).
+    let signing_key = pm_service::load_or_create_signing_key(&server_home.join(pm_service::CHECKPOINT_KEY_FILE))?;
+    service.set_audit_security(pm_service::AuditSecurity {
+        key: Some(Arc::new(audit_key)),
+        require_keyed: true,
+        signing_key: Some(Arc::new(signing_key)),
+        checkpoint_every: Some(100),
+    });
+    service.audit_system("server_start", serde_json::json!({}))?;
+    tokio::spawn(service.clone().run_audit_checkpoints(std::time::Duration::from_secs(3600)));
+    let service_at_exit = service.clone();
     let rt = Runtime { proxy: a.proxy, no_http2: a.no_http2, open_browser_as: None };
     let setup = start_runtime(cli, &service, &home, rt).await?;
 
@@ -1991,11 +2013,36 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
         (_, TlsKind::SelfSigned) => "TLS (self-signed)",
     };
     eprintln!("ProxyMind server on {} ({how}), project {}", plan.public_origin, cli.project.display());
-    tokio::select! {
-        r = pm_api::listen::serve_app(l, pm_api::router(state), tls.map(|t| t.config)) => r?,
-        _ = tokio::signal::ctrl_c() => eprintln!("\nShutting down"),
+    let result = tokio::select! {
+        r = pm_api::listen::serve_app(l, pm_api::router(state), tls.map(|t| t.config)) => r.map_err(Into::into),
+        _ = shutdown_signal() => { eprintln!("\nShutting down"); Ok(()) },
+    };
+    // The last checkpoint covers everything up to the stop.
+    if let Err(e) = service_at_exit.audit_system("server_stop", serde_json::json!({})) {
+        eprintln!("audit record for the shutdown not written: {e}");
     }
-    Ok(())
+    match service_at_exit.audit_checkpoint_if_new() {
+        Ok(Some(cp)) => eprintln!("Audit checkpoint {} written (head {}).", cp.seq, &cp.head[..cp.head.len().min(16)]),
+        Ok(None) => {}
+        Err(e) => eprintln!("shutdown audit checkpoint not written: {e}"),
+    }
+    result
+}
+
+/// Ctrl-C, and on Unix a `SIGTERM` (what a service manager or a container sends).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// What `proxymind ui` and `proxymind serve` run beside the web server: which parts of the runtime to start.

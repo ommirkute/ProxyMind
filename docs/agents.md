@@ -299,7 +299,7 @@ People save **workflows** (the Workflows page): chains of `match`, `extract`, `t
 
 ## What the agent sees
 
-- **Secrets are hidden.** Cookies, tokens, passwords and API keys appear as placeholders such as `{{secret:cookie_session_1}}`. The agent can use placeholders in requests; ProxyMind swaps the real values in when sending. Turn this off with `data.redact_before_llm: false` in the ROE.
+- **Secrets are hidden.** Cookies, tokens, passwords and API keys appear as placeholders such as `{{secret:cookie_session_1}}`. The agent can use placeholders in requests; ProxyMind swaps the real values in when sending, and only toward a host the secret was seen on (a placeholder taken from `a.example.com` is refused in a request to `b.example.com`; the error says so). Turn this off with `data.redact_before_llm: false` in the ROE.
 - **Target content is marked as untrusted.** Response text is wrapped in `<untrusted_target_content>`, and phrases that look like prompt injection are listed in `possible_prompt_injection`.
 - **Everything is audited.** `proxymind audit list` shows each action, its decision and why; `proxymind audit verify` proves the log wasn't edited.
 

@@ -17606,7 +17606,7 @@
             "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
           }
         },
-        "summary": "Approval requests, newest first (`status=all` or none: every status)."
+        "summary": "Approval requests, newest first (`status=all` or none: every status). A person sees all of them; an agent, CI or plugin token sees only its own."
       }
     },
     "/api/v1/approvals/{id}/{decision}": {

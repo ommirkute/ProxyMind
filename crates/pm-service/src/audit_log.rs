@@ -31,6 +31,23 @@ use serde_json::json;
 use crate::access::Perm;
 use crate::{Result, Service, ServiceError, now_ms};
 
+/// Loads the Ed25519 checkpoint signing key at `path`, making it (0600) when the file does not exist. The project
+/// server keeps it in its server home, beside `server.key`.
+pub fn load_or_create_signing_key(path: &Path) -> Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(k) => {
+            sign::public_key(&k).map_err(ServiceError::Invalid)?;
+            Ok(k)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let k = sign::generate().map_err(ServiceError::Invalid)?;
+            write_private_file(path, &k)?;
+            Ok(k)
+        }
+        Err(e) => Err(ServiceError::Invalid(format!("{}: {e}", path.display()))),
+    }
+}
+
 /// The checkpoint signing key of single-user mode, in the home folder.
 pub const CHECKPOINT_KEY_FILE: &str = "audit-checkpoint-key.pk8";
 
@@ -364,6 +381,41 @@ impl Service {
             store_checkpoint(store, &key, &last, project_id.as_deref())
         })?;
         Ok(cp)
+    }
+
+    /// Server mode, the checkpoint schedule (ADR-0022 step 9): signs a checkpoint of the newest audit record with the
+    /// server's key (`AuditSecurity::signing_key`) when there is a record newer than the newest stored checkpoint, and
+    /// does nothing otherwise (so an idle server does not fill the table, and the call writes no audit record of its
+    /// own). `Ok(None)`: nothing to do, or no signing key is set. [`Service::run_audit_checkpoints`] calls it on a
+    /// timer and the server calls it at shutdown.
+    pub fn audit_checkpoint_if_new(&self) -> Result<Option<Checkpoint>> {
+        let Some(key) = self.audit_security.read().signing_key.clone() else { return Ok(None) };
+        Ok(self.store.write(|store| -> anyhow::Result<Option<Checkpoint>> {
+            let Some(last) = store.last_audit()? else { return Ok(None) };
+            let newest = store.audit_checkpoints()?.last().map(|(seq, _, _)| *seq);
+            if newest.is_some_and(|n| n >= last.seq) {
+                return Ok(None);
+            }
+            let project_id = store.get_setting("project_id")?.filter(|s| !s.is_empty());
+            store_checkpoint(store, &key, &last, project_id.as_deref()).map(Some)
+        })?)
+    }
+
+    /// Writes an audit record that belongs to no request or person (the server starting or stopping). The actor is
+    /// `system:server`; the record is keyed like any other.
+    pub fn audit_system(&self, action: &str, detail: serde_json::Value) -> Result<()> {
+        self.audit("system:server", action, detail, "ok")
+    }
+
+    /// Takes a signed checkpoint every `every` for as long as the process runs (server mode; needs a signing key).
+    pub async fn run_audit_checkpoints(self: Arc<Self>, every: std::time::Duration) {
+        loop {
+            tokio::time::sleep(every).await;
+            match self.audit_checkpoint_if_new() {
+                Ok(_) => {}
+                Err(e) => tracing::warn!("scheduled audit checkpoint not written: {e}"),
+            }
+        }
     }
 
     /// The checkpoints stored in the project, oldest first.

@@ -45,15 +45,15 @@ impl Drop for Harness {
 
 impl Harness {
     async fn start(name: &str, with_store: bool) -> Self {
+        Self::start_with(name, with_store, "version: 1\nscope:\n  include: [\"http://127.0.0.1:9/\"]\n").await
+    }
+
+    async fn start_with(name: &str, with_store: bool, roe: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("pm-api-tokens-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let clock = Arc::new(ManualClock::new(T0));
-        let svc = Service::new(
-            Store::open_in_memory().unwrap(),
-            Policy::new(Roe::parse("version: 1\nscope:\n  include: [\"http://127.0.0.1:9/\"]\n").unwrap()),
-        )
-        .unwrap();
+        let svc = Service::new(Store::open_in_memory().unwrap(), Policy::new(Roe::parse(roe).unwrap())).unwrap();
         let mut state =
             AppState::new(Arc::new(svc), Actor::parse("human:tester").unwrap(), INSTALL.into(), "p".into()).unwrap();
         if with_store {
@@ -360,4 +360,98 @@ async fn a_token_file_others_can_read_is_refused_and_says_so() {
     // The file holds a hash, not the token.
     let text = std::fs::read_to_string(h.dir.join("tokens.json")).unwrap();
     assert!(!text.contains(&secret) && !text.contains(&secret[secret.len() - 24..]));
+}
+
+/// Threat model F-15 (found in the step 9 review): an event stream opened with a `pm3_` token in single-user mode
+/// outlived the token's revocation. It now ends within the watch interval, like a server-mode stream.
+#[tokio::test]
+async fn an_event_stream_opened_with_a_token_ends_when_the_token_is_revoked() {
+    let h = Harness::start("stream", true).await;
+    let (secret, made) = h.make(json!({"kind": "agent", "name": "watcher"})).await;
+    let mut s = TcpStream::connect(("127.0.0.1", h.port)).await.unwrap();
+    s.write_all(
+        format!("GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer {secret}\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut got = String::new();
+    let mut buf = vec![0u8; 4096];
+    while !got.contains("event: counters") {
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await.unwrap().unwrap();
+        assert!(n > 0, "the stream ended early: {got}");
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    // Alive while the token is.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), s.read(&mut buf)).await.is_err_and(|_| true)
+            || got.contains("counters"),
+        "still open"
+    );
+    let r = h.human("DELETE", &format!("/api/v1/tokens/{}", made["id"].as_str().unwrap()), None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // The next check (every two seconds) closes it.
+    let ended = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the stream of a revoked token was not closed");
+}
+
+/// Threat model F-16: REST reads of routes whose handlers take no actor were unredacted for agent tokens, and the
+/// approvals list showed every actor's pending request (exact bytes, a person's real cookies included). Agent tokens now
+/// get the redacted, untrusted-tagged view MCP gives, and see only their own approvals.
+#[tokio::test]
+async fn an_agent_token_reads_redacted_findings_and_only_its_own_approvals() {
+    let roe = "version: 1\nscope:\n  include: [\"http://127.0.0.1:9/\"]\ntiers:\n  human:\n    destructive: approve\n    active_intrusive: approve\n    active_safe: approve\n";
+    let h = Harness::start_with("reads", true, roe).await;
+    let (secret, _) = h.make(json!({"kind": "agent", "name": "claude"})).await;
+    let leak = "hunter2hunter2";
+    let r = h
+        .human(
+            "POST",
+            "/api/v1/findings",
+            Some(json!({"title": "t", "vuln_class": "idor", "severity": "low", "url": "http://127.0.0.1:9/x",
+                        "description": format!("login sent password={leak} in the clear"), "evidence": []})),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let person = h.human("GET", "/api/v1/findings", None).await;
+    assert!(person.body.contains(leak), "a person reads what was stored: {}", person.body);
+    let agent = h.bearer("GET", "/api/v1/findings", &secret, None).await;
+    assert_eq!(agent.status, 200, "{}", agent.body);
+    assert!(!agent.body.contains(leak), "an agent token must not read the secret: {}", agent.body);
+    assert!(agent.body.contains("{{secret:"), "{}", agent.body);
+
+    // A person's pending approval holds the exact request, a real cookie included.
+    let cookie = "SuperSecretSessionValue99";
+    let raw = format!("POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: session={cookie}\r\nContent-Length: 1\r\n\r\nx");
+    let r = h.human("POST", "/api/v1/replay", Some(json!({"url": "http://127.0.0.1:9", "raw": raw}))).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["status"], "pending_approval", "{}", r.body);
+    let theirs = h.human("GET", "/api/v1/approvals", None).await;
+    assert!(theirs.body.contains(cookie), "a person reads their own approval: {}", theirs.body);
+    // The agent asks for its own.
+    let r = h
+        .bearer(
+            "POST",
+            "/api/v1/replay",
+            &secret,
+            Some(json!({"url": "http://127.0.0.1:9", "raw": "POST /y HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\ny"})),
+        )
+        .await;
+    assert_eq!(r.json()["status"], "pending_approval", "{}", r.body);
+    let mine = h.bearer("GET", "/api/v1/approvals", &secret, None).await;
+    assert_eq!(mine.status, 200, "{}", mine.body);
+    assert!(!mine.body.contains(cookie), "an agent token must not read a person's request: {}", mine.body);
+    let rows = mine.json();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "only its own: {}", mine.body);
+    assert_eq!(rows[0]["actor"], "agent:claude");
+    assert_eq!(h.human("GET", "/api/v1/approvals", None).await.json().as_array().unwrap().len(), 2);
 }

@@ -5,10 +5,10 @@ team: people sign in with a passkey, or a password and an authenticator app, a b
 and the server listens on a network address over TLS. The design is ADR-0022; this page is how to run it and what is
 not finished.
 
-**What is finished.** Roles are enforced (ADR-0022 step 6): owner, tester and viewer decide what a person, and what each of
-their tokens, may do ("Roles and members" below), and passkeys work ("Passkeys" below, step 7). **Not finished:** OIDC (step 8), the per-host binding
-of secret placeholders (a placeholder is per user now, but still unredacts toward any in-scope host), and the server's signed
-checkpoint schedule. Run it for a small team you trust with the project's data; the security review of step 9 is still to come.
+**What is finished.** Accounts, roles, passkeys, OIDC, tokens, TLS, the keyed audit chain with its signed checkpoint schedule and
+the per-host binding of secret placeholders are built, and the Phase 3 security review (ADR-0022 step 9,
+`docs/security-review-phase3.md`) has been done: read its list of open findings before you expose a server. The owner's
+sign-off on the threat model's findings is still pending.
 
 ## What you need
 
@@ -77,7 +77,7 @@ The certificate of the server is never issued by, or related to, the interceptio
 | `--public-url URL` | The address people type, no path. Browsers must send an `Origin` equal to it on every state-changing request. Required beyond loopback and behind a proxy; with plain loopback the loopback names and the port are used. |
 | `--allowed-host H` | Another `Host` name to answer to (repeatable). Anything else gets 403 (DNS-rebinding defence). |
 | `--server-home DIR` | Default `<home>/server`; also `PROXYMIND_SERVER_HOME`. |
-| `--proxy ADDR` | Also run the interception proxy here. **Off by default**: the CA key belongs on the tester's machine. |
+| `--proxy ADDR` | Also run the interception proxy here. **Off by default**: the CA key belongs on the tester's machine. Loopback addresses only (an exposed proxy has no client login). |
 
 `serve` starts the same things `ui` does around the service (plugins, scheduler, workflow triggers, notifications, the
 file watchers) and keys the project's audit chain with a key derived from `server.key`.
@@ -132,12 +132,34 @@ while the server runs.
   403 `not_a_member`. The project id is the random `project_id` stored inside the project file. A server admin without a
   membership keeps the account endpoints.
 - **Sign-in:** one error text for a wrong password, unknown user, disabled user and wrong code; throttling per account and per
-  client address with growing delays (429 with `Retry-After`; never a lock); the number of concurrent password hashes is capped.
+  client address with growing delays (429 with `Retry-After`; never a lock), checked again once a password check has a slot, so a
+  burst of parallel guesses cannot all pass before the first failure is counted; the number of concurrent password hashes is
+  capped (4) and so is the number waiting for one (32): a flood of sign-ins gets `429` at once instead of tying up the server.
+- **Host name:** the `Host` header, or an HTTP/2 request's `:authority`, must be one of the server's names (`--public-url`,
+  `--allowed-host`); a request that names two different hosts is refused. Browsers use HTTP/2 over TLS, so this matters.
 - **Security log:** `pm-accounts` writes every sign-in, failure, logout, credential change, invite and administrator action to a
   chained log in `server.db`. No password, TOTP secret, session id or token is written to it, to the project's audit log, to
   the process log or into an error message (a test greps for them).
 - **Not accepted in server mode:** the install token (`/auth?token=` is 404, `Authorization: Bearer <install token>` is 401).
   What replaces it for scripts, CI and agents is a `pm3_` token (next section).
+
+## The audit log, its checkpoints and the keys
+
+- The project's audit log is **keyed** on a server: every record carries an HMAC under a key derived from `server.key`, so
+  someone who can only write the project file cannot rebuild the chain. Verification (`GET /api/v1/audit/verify`, or the
+  Audit page) refuses a log with no keyed record.
+- **Signed checkpoints** (head hash, record count, time, project id; Ed25519) are written to the project every 100 records, every
+  hour while the log has grown, and when the server stops on Ctrl-C or `SIGTERM` (`server_start` and `server_stop` are audit records
+  of their own). The signing key is `audit-checkpoint-key.pk8` in the server home (0600). Cutting records off the end is detected by
+  comparing the log with a checkpoint that was kept elsewhere: **export one now and then** (Audit page, or
+  `proxymind audit checkpoint -o FILE`) and keep it where the people who can write the project file cannot; check with
+  `proxymind audit verify --checkpoint FILE`. A checkpoint stored only in the project file can be deleted by whoever writes it.
+- **Back up `server.key`, `audit-checkpoint-key.pk8` and `server.db` separately**, and never in the same place as a project
+  file copy: the database is useless without the key (that is the point), and the key with the database exposes TOTP secrets and
+  OIDC client secrets. Losing the key loses every sign-in credential: owners then use `reset-owner`. Rotating the key is not
+  supported (every hash, sealed secret and session depends on it).
+- The server never creates or uses the interception CA: its certificate is yours (`--tls-cert`), a reverse proxy's, or a
+  self-signed one made in the server home. `--proxy` (off by default) accepts loopback addresses only.
 
 ## Passkeys
 
@@ -462,9 +484,12 @@ token's: `--actor` means nothing here.
 - A viewer's token reads on REST (GET only) and calls the read tools of the MCP endpoint; everything else is refused.
 - A tier cap is kept for the actor id until another token of that name sets another, also after the token is revoked.
 
-- Placeholders of secrets are per user now, but a placeholder is not bound to the host its secret came from: an agent or tester
-  can still send it to any in-scope host (threat model F-5, left for the security review).
-- REST reads by an agent token of routes without an actor (findings, the model) are not redacted; a viewer's are.
+- A placeholder of a secret is per user and bound to the hosts its secret was **seen on** (threat model F-5): a send that carries
+  a placeholder toward another host is refused before the gate (`secret placeholders ... were not taken from HOST`). Text that
+  belongs to no exchange (a finding's description, a stored scanner result) makes placeholders that go nowhere. An identity's
+  cookies and headers are *not* bound to a host yet: an agent that may use an identity can send it to any in-scope host (F-18).
+- REST reads by an agent token get the same redacted view as MCP (findings, the model, ...), and `GET /approvals` shows an agent
+  token only its own approvals.
 - Export, delete and seal of the project are file operations, not service methods yet (3.3); "viewers comment" waits for 3.4.
 - Step-up is "sign in again" (with a passkey or a password and code); there is no password-only re-check endpoint.
 - Passkeys: attestation is not requested or verified, there is no browser autofill for the username field, and unused enrolment links
@@ -472,4 +497,5 @@ token's: `--actor` means nothing here.
 - OIDC: no SAML, SCIM or back-channel logout; no refresh tokens or userinfo calls (the ID token is the whole answer); a provider's later changes to a
   person's groups apply at their next sign-in, not while a session lives; an email is never an identity, so a person who changes provider
   account is a new identity; deleting a provider unlinks its identities.
-- The server's audit checkpoints (signed, hourly) are not scheduled yet.
+- Checkpoints are only as good as the copy you keep elsewhere (see "The audit log, its checkpoints and the keys").
+- Open findings of the security review are in `docs/security-review-phase3.md`.

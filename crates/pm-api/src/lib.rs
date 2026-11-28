@@ -304,10 +304,10 @@ async fn guard(State(st): State<AppState>, mut req: Request, next: Next) -> Resp
         add_security_headers(resp.headers_mut());
         return resp;
     }
-    let headers = req.headers();
-    if !host_is_local(headers) {
+    if !server_mode::unify_host(&mut req) || !host_is_local(req.headers()) {
         return (StatusCode::FORBIDDEN, "ProxyMind only answers requests addressed to localhost").into_response();
     }
+    let headers = req.headers();
     let path = req.uri().path();
     let is_api = path.starts_with("/api/");
     let changes_state = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);

@@ -227,7 +227,10 @@ impl Service {
                 Authorization::Allowed { .. } => {}
                 other => return Err(ServiceError::Invalid(format!("login step {} not allowed: {other:?}", i + 1))),
             }
-            let wire = crate::session::set_cookies(&self.redactor_of(&owner).unredact(&out.raw), &run.cookies);
+            let wire = crate::session::set_cookies(
+                &self.redactor_of(&owner).unredact_for(&out.raw, &out.endpoint.host),
+                &run.cookies,
+            );
             let sent = self.transmit(&owner, &out, wire, None, true, "login").await?;
             let resp = sent.response.ok_or_else(|| {
                 ServiceError::Invalid(format!("login step {} failed: {}", i + 1, sent.error.unwrap_or_default()))

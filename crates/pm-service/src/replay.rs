@@ -144,12 +144,26 @@ pub(crate) struct Relogins {
 }
 
 impl Service {
+    /// F-5: a placeholder unredacts only toward a host its secret was seen on, so an agent cannot carry host A's
+    /// cookie to host B (inside scope or not). Called before the gate, with the target host of the send.
+    pub(crate) fn refuse_foreign_placeholders(&self, actor: &Actor, host: &str, bytes: &[u8]) -> Result<()> {
+        let foreign = self.redactor_of(actor).foreign_placeholders(bytes, host);
+        if foreign.is_empty() {
+            return Ok(());
+        }
+        Err(ServiceError::Invalid(format!(
+            "secret placeholders {} were not taken from {host}: a placeholder is only filled in toward a host its secret was seen on",
+            foreign.join(", ")
+        )))
+    }
+
     pub(crate) fn outgoing(&self, actor: &Actor, endpoint: Endpoint, raw: &[u8], normalize: bool) -> Result<Outgoing> {
         let raw = if normalize { crlf_head(raw) } else { raw.to_vec() };
         let unknown = self.redactor_of(actor).unknown_placeholders(&raw);
         if !unknown.is_empty() {
             return Err(ServiceError::Invalid(format!("unknown secret placeholders: {}", unknown.join(", "))));
         }
+        self.refuse_foreign_placeholders(actor, &endpoint.host, &raw)?;
         let (head, _) = pm_http::split_message(&raw);
         let head = pm_http::parse_request_head(head)
             .map_err(|e| ServiceError::Invalid(format!("request is not valid HTTP: {e}")))?;
@@ -270,7 +284,7 @@ impl Service {
         {
             return Ok(sent);
         }
-        let mut wire = self.redactor_of(actor).unredact(&out.raw);
+        let mut wire = self.redactor_of(actor).unredact_for(&out.raw, &out.endpoint.host);
         if let Some(id) = identity {
             wire = pm_identity::apply(&wire, &id.auth);
         }

@@ -199,7 +199,20 @@ pub fn validate_name(name: &str) -> Result<String> {
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c)) {
         return Err(AccountError::InvalidArgument("a token's name may use letters, digits and - _ . @ only"));
     }
+    if is_reserved_name(name) {
+        return Err(AccountError::InvalidArgument(
+            "that name belongs to a built-in actor (assistant, ai-scan-N): choose another",
+        ));
+    }
     Ok(name.to_string())
+}
+
+/// Actor names the service itself acts as: the built-in assistant and the AI scan's agents and workers. A token with
+/// one of these names would be registered as that actor, so it would act as them (write a scan's report) and the
+/// built-in assistant would take on the token's role (ADR-0022 step 9, F-14).
+pub fn is_reserved_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n == "assistant" || n.starts_with("ai-scan-") || n == "ai-scan"
 }
 
 /// A token's ceiling is `tester` or `viewer`: tokens never grant `owner` (ADR-0022).

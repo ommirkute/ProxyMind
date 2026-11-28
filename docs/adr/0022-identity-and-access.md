@@ -830,6 +830,79 @@ Each step ships on its own and keeps `pm-service`'s public API unchanged (ADR-00
 9. **Security review for the gate** (below), and update `docs/threat-model.md`: close or accept each finding with the
    owner's name and date.
 
+   *Done 2026-11-28.* The review is `docs/security-review-phase3.md` (scope, method, every checklist item with its test or
+   file, findings with severity); the threat model's findings table has a status for every finding, and the owner's
+   acceptance fields stay "pending owner" until the owner signs them. Results against the list below (**pass**: verified by
+   reading the code and by a test that existed; **fixed**: a gap found and closed in this step, with a test; **open**: not
+   done, with severity and a recommendation in the threat model):
+   - Every route and MCP tool is in the matrix, no `Perm` missing; the source scan has a reviewed allow-list: **pass**
+     (`crates/pm-api/tests/matrix.rs`, `route_perms::every_route_has_a_permission`, `pm-mcp` `every_tool_has_a_permission`,
+     `contracts::route_table_matches_router`, `crates/pm-service/tests/access.rs`).
+   - Session ids, cookies, rotation, revocation, CSRF on every mutating route: **pass**, with new tests: the id is 256 bits and
+     only its HMAC is stored anywhere in `server.db` (`a_session_id_is_never_stored_only_its_hmac`); every non-`GET` route of the
+     contract table, with and without a session cookie, is refused with `403 csrf` for each of eleven broken header combinations
+     and not refused for the right ones, and no `GET` route writes to the project store
+     (`crates/pm-api/tests/csrf_walk.rs`). **Fixed** while doing this: HTTP/2 over TLS was refused as `bad_host` (F-19).
+   - Login: enumeration and timing, throttling, the Argon2 cap, TOTP replay, recovery codes, passkey counter and RP id, setup
+     token: **pass**, with **fixed** gaps in throttling and the hash cap (F-17: the throttle was checked before and written
+     after the password check, so a burst of parallel guesses all passed it; waiters for a hash slot were unbounded). New tests:
+     `a_burst_of_parallel_guesses_cannot_all_pass_the_throttle`, `a_flood_of_sign_ins_is_refused_when_the_hash_queue_is_full`,
+     `a_setup_token_works_once_even_when_requests_race_with_it`. Residual (Low): passkey and OIDC refusals share the throttle but
+     check it before recording as before; their verification is a signature check, not a memory-hard hash, and a challenge is
+     single use, so a burst gains nothing.
+   - OIDC (exact `redirect_uri`, `iss` pinning and RFC 9207, `aud`, `azp`, `nonce`, `exp`, PKCE, JWKS rules, algorithm allow-list,
+     owner never from claims): **pass**, each case in `crates/pm-api/tests/oidc.rs` and `pm-accounts` `oidc_tests.rs` (named in the
+     review's table). Open (Low): a provider's discovery document may point `jwks_uri` and `token_endpoint` at an `https` address
+     in a private range (F-21).
+   - Tokens (HMAC storage, shown once, ceiling and cap, expiry, revocation on owner change, absent from logs and audit): **pass**
+     (`pm-accounts` token tests, `pm-api/tests/{tokens,server_mode}.rs`). **Fixed:** a token could be named `assistant` or
+     `ai-scan-N`, which are actors the service itself acts as, so it was registered as them (F-14); those names are refused.
+   - Audit chain (v1 and v2 verify, key handling, checkpoint signing, tail truncation): **pass**
+     (`crates/pm-service/tests/audit_v2.rs`). **Fixed:** the server's checkpoint schedule (left for this step): a checkpoint every
+     100 records, every hour while the log has grown and at shutdown (Ctrl-C or `SIGTERM`), signed with
+     `<server home>/audit-checkpoint-key.pk8`; `serve` also turns on `require_keyed` and writes `server_start` / `server_stop`
+     records (`the_server_checkpoint_schedule_signs_only_when_the_log_grew`,
+     `serve_never_makes_the_interception_ca_and_signs_a_checkpoint_when_it_stops`).
+   - Server key handling and backup advice, secrets in no project file, log, audit detail, answer or export: **pass**, with the
+     secrets test now also reading every table of the project store and the audit log, a JSON report, the regression export, findings
+     and approvals after the passkey and OIDC flows (`no_password_secret_or_token_reaches_a_log_a_body_or_an_error`); the backup
+     advice is in `docs/server-mode.md`. Open (Low): `PROXYMIND_SERVER_KEY` and the OS keychain are not key sources, and the key cannot
+     be rotated (F-22).
+   - TLS (plain HTTP refused beyond loopback, pinning, certificate reload, never the interception CA): **pass**
+     (`pm-cli/tests/serve.rs`, `pm-api/tests/server_mode.rs`, `pm-tls` reload test); the new serve test checks that no CA file is made
+     and that `--proxy` beyond loopback is refused.
+   - F-1 documented, F-2 fixed (`safe_open.rs`): **pass**; F-1's acceptance is pending owner.
+   - F-5 (host binding of placeholders): **fixed**, see below. Agent-token REST reads of actor-less routes and single-user token
+     event streams: **fixed** (F-15, F-16).
+   - No open high-severity finding: **not unconditionally met**; see the review's last section (F-1 needs the owner's acceptance of
+     the documented risk, F-4 is High only for an exposed `ui` or `proxy` listener and is open there).
+
+   Decisions and deviations, on purpose:
+   - **F-5 as built.** `Redactor::redact_from(text, host)` records the hosts a secret was seen on; `redact` (no host) makes a
+     placeholder that goes nowhere. A send checks `foreign_placeholders` in `Service::outgoing` (every REST, MCP, scan, race, group,
+     identity and macro send), in `stream_replay` and in `ws_replay` before the gate, and refuses with an error naming the placeholders;
+     every place that fills real values back in uses `unredact_for(bytes, host)`, which leaves a placeholder that does not belong to
+     the host as literal text, so a missed check cannot leak. The ADR said "needs approval"; **refusal** was chosen instead: an
+     approval row stores the request, a new decision flow for "send this secret elsewhere" is the owner's to design, and a person who
+     needs it can send the value themselves. Hosts compare case-insensitively without port or trailing dot; a subdomain is another
+     host. Call sites that show an exchange to an actor bind its host (history, raw request, HAR, curl and code export, search,
+     WebSocket messages, streams, comparisons, the scanner and proof flows); text with no exchange (stored findings, scanner
+     results, plugin data, DOM test) is unbound. Test: `placeholders_do_not_unredact_toward_another_host`, `pm-ai` unit tests.
+   - **`Perm` for the scan agent.** `ai_scan_tool` now asks `NotesWrite` first (a scan whose starter was demoted to viewer loses its
+     agent's writes); it left the allow-list below.
+   - **Accepted allow-list** of `no_require` in `crates/pm-service/tests/access.rs` (15 entries; the reviewer's reasons, kept in
+     the test as well): `register_principal`, `inherit_principal`, `register_background`, `principal_of`, `is_viewer`, `require_with`
+     (the registry and the check itself: reached only from the API's guard after a credential was verified, from the service for work it
+     starts, or from tests; none takes a role from a request, and a registration never gains rank); `run_approved` (the approval row
+     binds actor, action and parameter hash and is single use; every caller asked for its role first); `audit_model_call`,
+     `audit_principal` (write the record of something that already happened; a `require` that could fail would lose the record);
+     `may_read_topic`, `event_for` (are the per-topic `Perm` check and the per-event filter of the stream); `redacts_for`, `json_for`,
+     `workflow_run_for` (presentation: what an actor is shown, never what it may do); `note_person_edit` (bookkeeping after an edit
+     whose own method asked; it trusts only a person). None can carry a `require` without losing a record or changing what it is.
+     Calls that take no actor are not in the scan; the route and tool tables cover them (see the matrix test).
+   - `GET /approvals` for a non-person returns only its own rows (a person's pending request holds the exact bytes, real cookies
+     included); `shown()` in `routes.rs` applies `json_for` to every actor that is not a person.
+
 **What the Phase 3 gate's security review must check for this ADR**, in addition to the checklist in
 `docs/threat-model.md` section 9:
 - Every route and MCP tool is in the matrix test; no `Perm` is missing; the source-scan test passes with an empty

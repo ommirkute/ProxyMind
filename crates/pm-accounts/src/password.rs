@@ -64,32 +64,47 @@ pub(crate) fn needs_rehash(phc: &str, cost: Argon2Cost) -> bool {
     p.m_cost() < cost.memory_kib || p.t_cost() < cost.iterations || p.p_cost() < cost.parallelism
 }
 
-/// Limits how many hashes run at once, because each takes tens of MiB.
+/// Limits how many hashes run at once, because each takes tens of MiB, and how many may *wait*: every waiter holds a
+/// blocking thread of the server's pool (the same pool that answers every signed-in request), so a flood of sign-ins
+/// must be refused, not queued without end.
 pub(crate) struct Gate {
-    free: Mutex<usize>,
+    state: Mutex<GateState>,
     cv: Condvar,
+    max_waiting: usize,
+}
+
+struct GateState {
+    free: usize,
+    waiting: usize,
 }
 
 pub(crate) struct Permit<'a>(&'a Gate);
 
 impl Gate {
-    pub(crate) fn new(slots: usize) -> Self {
-        Self { free: Mutex::new(slots.max(1)), cv: Condvar::new() }
+    pub(crate) fn new(slots: usize, max_waiting: usize) -> Self {
+        Self { state: Mutex::new(GateState { free: slots.max(1), waiting: 0 }), cv: Condvar::new(), max_waiting }
     }
 
-    pub(crate) fn acquire(&self) -> Permit<'_> {
-        let mut free = self.free.lock();
-        while *free == 0 {
-            self.cv.wait(&mut free);
+    /// Waits for a free slot. When every slot is busy and `max_waiting` callers already wait, the call is refused at
+    /// once (`Throttled`, try again in a second) instead of joining the queue.
+    pub(crate) fn acquire(&self) -> Result<Permit<'_>> {
+        let mut st = self.state.lock();
+        if st.free == 0 && st.waiting >= self.max_waiting {
+            return Err(AccountError::Throttled { retry_after: std::time::Duration::from_secs(1) });
         }
-        *free -= 1;
-        Permit(self)
+        st.waiting += 1;
+        while st.free == 0 {
+            self.cv.wait(&mut st);
+        }
+        st.waiting -= 1;
+        st.free -= 1;
+        Ok(Permit(self))
     }
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock() += 1;
+        self.0.state.lock().free += 1;
         self.0.cv.notify_one();
     }
 }

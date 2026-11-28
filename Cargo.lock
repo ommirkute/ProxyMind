@@ -1453,6 +1453,8 @@ dependencies = [
  "anyhow",
  "axum",
  "futures-util",
+ "h2",
+ "http",
  "pm-accounts",
  "pm-assistant",
  "pm-core",

@@ -121,7 +121,7 @@ impl Service {
         };
         if let Some(r) = self.redactor_for(actor) {
             for row in &mut rows {
-                row.path = r.redact(&row.path);
+                row.path = r.redact_from(&row.path, &row.host);
             }
         }
         let next_before_id = (rows.len() == limit).then(|| rows.last().map(|r| r.id)).flatten();
@@ -200,7 +200,7 @@ impl Service {
         }
         if let Some(r) = self.redactor_for(actor) {
             for row in &mut out {
-                row.path = r.redact(&row.path);
+                row.path = r.redact_from(&row.path, &row.host);
             }
         }
         let next_before_id = if more { last } else { None };
@@ -275,7 +275,7 @@ impl Service {
             Ok(store.get_exchange(id)?.ok_or_else(|| ServiceError::NotFound(format!("exchange {id}")))?.summary)
         })?;
         if let Some(r) = self.redactor_for(actor) {
-            row.path = r.redact(&row.path);
+            row.path = r.redact_from(&row.path, &row.host);
         }
         Ok(row)
     }
@@ -299,7 +299,7 @@ impl Service {
             .ok_or_else(|| ServiceError::NotFound(format!("exchange {id}")))?;
         let text = String::from_utf8_lossy(&ex.request).into_owned();
         Ok(match self.redactor_for(actor) {
-            Some(r) => r.redact(&text),
+            Some(r) => r.redact_from(&text, &ex.summary.host),
             None => text,
         })
     }

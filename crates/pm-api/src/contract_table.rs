@@ -118,7 +118,7 @@ pub fn operations() -> Vec<Operation> {
             .body::<GraphQlImportRequest>().out::<GraphQlImportResult>(),
         op("post", "/replay", "replay", "Send a request, as recorded or edited, through the policy gate.")
             .body::<ReplayRequest>().out::<ReplayResult>(),
-        op("get", "/approvals", "approvals", "Approval requests, newest first (`status=all` or none: every status).")
+        op("get", "/approvals", "approvals", "Approval requests, newest first (`status=all` or none: every status). A person sees all of them; an agent, CI or plugin token sees only its own.")
             .query::<StatusQuery>().out::<Vec<ApprovalRow>>(),
         op("post", "/approvals/{id}/{decision}", "decide", "Approve or deny a request (`decision` is `approve` or `deny`).")
             .id_is_string().out::<ApprovalRow>(),

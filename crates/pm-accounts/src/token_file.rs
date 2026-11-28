@@ -271,6 +271,14 @@ impl TokenFile {
         Ok(TokenAuth { role: info.role, info, tier_cap, owner_role: None })
     }
 
+    /// Whether the token with this id still works (known, not revoked, not expired). An unreadable or world-readable
+    /// file counts as "no": `Err(TokenStore)`, as for [`TokenFile::authenticate`]. For a long-lived stream that opened
+    /// with a token and must end when the token does.
+    pub fn is_live(&self, id: &str) -> Result<bool> {
+        let now = self.clock.now();
+        Ok(self.read()?.tokens.iter().any(|r| r.id == id && r.info().is_ok_and(|i| i.is_live(now))))
+    }
+
     /// Every token, newest first, revoked and expired ones too.
     pub fn list(&self) -> Result<Vec<TokenInfo>> {
         let mut out = self.read()?.tokens.iter().map(Record::info).collect::<Result<Vec<_>>>()?;

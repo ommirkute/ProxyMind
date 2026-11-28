@@ -142,6 +142,7 @@ struct Harness {
     project: String,
     pin: Option<Pin>,
     dir: PathBuf,
+    svc: Arc<Service>,
 }
 
 impl Drop for Harness {
@@ -218,8 +219,9 @@ impl Harness {
             }
         };
         let sm = ServerMode::new(accounts.clone(), clock.clone() as Arc<dyn Clock>, project.clone(), plan);
+        let svc = Arc::new(svc);
         let state = AppState::new(
-            Arc::new(svc),
+            svc.clone(),
             Actor::parse("human:unused").unwrap(),
             "install-token-that-server-mode-must-refuse".into(),
             "test.pmproj".into(),
@@ -227,7 +229,7 @@ impl Harness {
         .unwrap()
         .with_server_mode(sm);
         tokio::spawn(async move { serve_app(listener, pm_api::router(state), tls_config).await.unwrap() });
-        Self { port, kind, host, origin, accounts, clock, project, pin, dir }
+        Self { port, kind, host, origin, accounts, clock, project, pin, dir, svc }
     }
 
     fn secure(&self) -> bool {
@@ -1333,6 +1335,46 @@ async fn alpn_offers_h2_and_the_server_speaks_it() {
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"http/1.1".as_slice()));
 }
 
+/// Step 9 review (F-19): browsers speak HTTP/2 over TLS, and an HTTP/2 request has no `Host` header, only `:authority`.
+/// A request over `h2` must be answered, with the same host rule: the right authority passes, another is refused.
+#[tokio::test]
+async fn an_http2_request_is_judged_by_its_authority_not_refused_for_having_no_host_header() {
+    let h = Harness::start(Kind::SelfSigned).await;
+    let get = |authority: String, cookie: Option<String>| {
+        let port = h.port;
+        let pin = h.pin.unwrap();
+        async move {
+            let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let cfg = pin_client_config(pin, &[b"h2"]).unwrap();
+            let tls =
+                pm_tls::TlsConnector::from(cfg).connect(pm_tls::server_name("localhost").unwrap(), tcp).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            let (mut client, conn) = h2::client::handshake(tls).await.unwrap();
+            tokio::spawn(conn);
+            let mut req = http::Request::builder().method("GET").uri(format!("https://{authority}/api/v1/auth/state"));
+            if let Some(c) = cookie {
+                req = req.header("cookie", c);
+            }
+            let (resp, _) = client.send_request(req.body(()).unwrap(), true).unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), resp).await.unwrap().unwrap();
+            let status = resp.status().as_u16();
+            let mut body = resp.into_body();
+            let mut text = Vec::new();
+            while let Some(chunk) = body.data().await {
+                text.extend_from_slice(&chunk.unwrap());
+            }
+            (status, String::from_utf8_lossy(&text).to_string())
+        }
+    };
+    let (status, body) = get(format!("localhost:{}", h.port), None).await;
+    assert_eq!(status, 200, "an HTTP/2 request to the server's own name must be answered: {body}");
+    assert!(body.contains("server_mode"), "{body}");
+    // Another authority is refused like a bad Host header (DNS rebinding).
+    let (status, body) = get("evil.example".to_string(), None).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("bad_host"), "{body}");
+}
+
 // ---- secrets stay out of logs and bodies ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1577,6 +1619,42 @@ async fn no_password_secret_or_token_reaches_a_log_a_body_or_an_error() {
     secrets.push(("session id", renewed.clone()));
     let r = h.api(Some(&renewed), "POST", "/api/v1/auth/logout", None).await;
     bodies.push(("logout", r.body));
+
+    // The project file and what leaves it (step 9, checklist: secrets are in no project file or export): the audit
+    // log, a JSON report, the regression export and the findings as an owner reads them, and every row of the
+    // project's store, hold ids and fixed words, never a credential this run produced.
+    let live = h
+        .relogin_for(
+            &Signed {
+                username: "owner".into(),
+                cookie: String::new(),
+                secret: secret.clone(),
+                codes: vec![],
+                user_id: String::new(),
+            },
+            secret_pw2,
+        )
+        .await;
+    for (what, path) in [
+        ("audit log", "/api/v1/audit?limit=5000"),
+        ("audit verification", "/api/v1/audit/verify"),
+        ("checkpoints", "/api/v1/audit/checkpoints"),
+        ("report", "/api/v1/report?format=json"),
+        ("regression export", "/api/v1/regress/export"),
+        ("findings", "/api/v1/findings"),
+        ("approvals", "/api/v1/approvals"),
+        ("status", "/api/v1/status"),
+        ("roe", "/api/v1/roe"),
+    ] {
+        let r = h.api(Some(&live), "GET", path, None).await;
+        bodies.push((what, r.body));
+    }
+    secrets.push(("session id", live.clone()));
+    let project_file = h.svc.store_handle().read(|s| s.all_text()).unwrap();
+    assert!(project_file.len() > 100);
+    for (kind, w) in &secrets {
+        assert!(!project_file.contains(w.as_str()), "the project file contains a {kind}");
+    }
 
     // 1. No answer outside the intended ones holds a password, a TOTP secret, a recovery code, a session id, a
     //    pending token (outside the sign-in steps that return it), the setup token or an invite token.

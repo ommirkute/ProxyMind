@@ -183,6 +183,9 @@ impl Service {
             .store
             .read(|db| db.get_exchange(req.exchange_id))?
             .ok_or_else(|| ServiceError::NotFound(format!("exchange {}", req.exchange_id)))?;
+        for (_, p) in &payloads {
+            self.refuse_foreign_placeholders(actor, &ex.summary.host, p)?;
+        }
         if ex.summary.status != Some(101) && req.raw.is_none() {
             return Err(ServiceError::Invalid(format!(
                 "exchange {} is not a WebSocket upgrade (status {:?})",
@@ -240,7 +243,7 @@ impl Service {
         let _permit = self.acquire_slot(&out.endpoint.host).await?;
         let rng = SystemRandom::new();
         let key = pm_core::base64(&random::<16>(&rng)?);
-        let mut wire = self.redactor_of(actor).unredact(&out.raw);
+        let mut wire = self.redactor_of(actor).unredact_for(&out.raw, &out.endpoint.host);
         if let Some(name) = identity {
             wire = pm_identity::apply(&wire, &self.load_identity(name)?.auth);
         }
@@ -351,7 +354,7 @@ impl Service {
                 break;
             }
             let Some((opcode, payload)) = queue.next() else { break };
-            let real = self.redactor_of(actor).unredact(&payload);
+            let real = self.redactor_of(actor).unredact_for(&payload, &out.endpoint.host);
             let mask = random::<4>(&rng)?;
             if let Err(e) = conn.io.write_all(&ws::encode_frame(opcode, &real, Some(mask))).await {
                 note = Some(format!("the connection broke while sending: {e}"));

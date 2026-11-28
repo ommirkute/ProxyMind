@@ -462,6 +462,10 @@ impl Service {
         let Some(id) = scan_of(actor) else {
             return Some(Err(format!("{name} is only for the AI scan agent")));
         };
+        // The scan's agent inherited its starter's role: one that has become a viewer can no longer write to the scan.
+        if let Err(e) = self.require_actor(actor, Perm::NotesWrite) {
+            return Some(Err(e.to_string()));
+        }
         let str_of = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         let r = match name {
             "ai_scan_phase" => self.ai_scan_set_phase(id, &str_of("phase"), &str_of("notes")),

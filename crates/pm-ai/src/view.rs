@@ -116,8 +116,9 @@ pub fn render_exchange(ex: &Exchange, view: View, max_tokens: usize, redactor: O
     let max_tokens = max_tokens.max(200);
     // Rough split of the budget: the response usually matters more.
     let (req_budget, resp_budget) = (max_tokens * 2 / 5, max_tokens * 3 / 5);
+    // The exchange's host binds each placeholder (F-5): a secret shown here goes back only toward this host.
     let redact = |t: String| match redactor {
-        Some(r) => r.redact(&t),
+        Some(r) => r.redact_from(&t, &s.host),
         None => t,
     };
 

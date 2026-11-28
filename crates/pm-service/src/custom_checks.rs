@@ -157,7 +157,7 @@ impl Service {
         }
         let endpoint = pm_replay::Endpoint::new(&ex.summary.scheme, &ex.summary.host, ex.summary.port);
         // Work on what the actor may see: secrets stay placeholders until sent.
-        let raw = self.redactor_of(actor).redact(&String::from_utf8_lossy(&ex.request));
+        let raw = self.redactor_of(actor).redact_from(&String::from_utf8_lossy(&ex.request), &ex.summary.host);
         let limit = req.max_requests.unwrap_or(200).clamp(1, 2000);
         let mut planned = Vec::new();
         for c in &checks {

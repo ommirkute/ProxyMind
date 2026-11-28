@@ -67,8 +67,12 @@ impl Accounts {
             Err(_) => None,
         };
         let known_id = found.as_ref().map(|(u, _)| u.id.clone());
-        // One verification on every path; `None` verifies the dummy hash.
-        let ok = self.verify_password(found.as_ref().and_then(|(_, p)| p.as_deref()), password);
+        // One verification on every path; `None` verifies the dummy hash. The slot is held from the second throttle
+        // check to the end of the failure bookkeeping, so a burst of parallel guesses cannot all pass the check
+        // before the first failure is recorded: at most `hash_slots` attempts can be in flight past a delay.
+        let slot = self.hash_slot()?;
+        self.check_throttle(Some(&akey), client)?;
+        let ok = self.verify_password_in(&slot, found.as_ref().and_then(|(_, p)| p.as_deref()), password);
         let (user, phc) = match found {
             Some((u, Some(phc))) if ok && u.status == UserStatus::Active => (u, phc),
             _ => {
@@ -82,6 +86,8 @@ impl Accounts {
                 return Err(AccountError::InvalidCredentials);
             }
         };
+        // The rehash below takes a slot of its own.
+        drop(slot);
         // Upgrade the stored hash to the current cost. Only replaces the hash that was just verified.
         if password::needs_rehash(&phc, self.cfg.argon2) {
             let upgraded = self.hash_password(password)?;

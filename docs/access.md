@@ -54,7 +54,7 @@ Who may do what in `pm-service` (ADR-0022, migration steps 1 and 6). Every publi
 | `RoeRead` | yes | yes | yes | no | Read the rules of engagement | `pm-api::route_perm`, `pm-mcp::handle`, `pm-mcp::tool_perm` |
 | `Info` | yes | yes | yes | no | Public facts: status, setup help, the CA certificate, playbooks | `pm-api::route_perm`, `pm-mcp::tool_perm` |
 | `AuditRead` | yes | yes | no | no | Read the audit log and its checkpoints | `pm-api::a_few_rows_say_what_the_adr_says`, `pm-api::route_perm`, `topic_perm` |
-| `ApprovalsRead` | yes | yes | no | no | See approvals and the actions they cover | `pm-api::route_perm`, `pm-mcp::tool_perm`, `topic_perm` |
+| `ApprovalsRead` | yes | yes | no | no | See approvals and the actions they cover | `approvals_for`, `pm-api::route_perm`, `pm-mcp::tool_perm`, `topic_perm` |
 | `IdentitiesRead` | yes | yes | no | no | List identities (never their credentials) | `pm-api::route_perm`, `pm-mcp::tool_perm` |
 | `ConfigRead` | yes | yes | no | no | Read network, listener, rule, recording and device settings | `pm-api::route_perm`, `pm-mcp::tool_perm`, `topic_perm` |
 | `AssistantUse` | yes | yes | no | yes | Use the built-in assistant: read its chats, send it messages | `pm-api::route_perm` |
@@ -62,7 +62,7 @@ Who may do what in `pm-service` (ADR-0022, migration steps 1 and 6). Every publi
 | `IdentitiesCapture` | yes | yes | no | no | Capture an identity from a recorded request; set a health check from one | `identity_capture`, `identity_set_health_from`, `pm-api::route_perm`, `pm-mcp::tool_perm` |
 | `FindingsWrite` | yes | yes | no | no | Create and edit findings | `finding_create`, `pm-api::route_perm`, `pm-mcp::tool_perm` |
 | `ModelWrite` | yes | yes | no | no | Create and edit hypotheses | `hypothesis_create`, `hypothesis_update`, `pm-mcp::tool_perm` |
-| `NotesWrite` | yes | yes | no | no | Write annotations, organizer items, agent memory and attack paths | `attack_path_create`, `exchange_annotate`, `memory_save`, `organizer_add`, `organizer_delete`, `organizer_update`, `pm-api::route_perm`, `pm-mcp::tool_perm` |
+| `NotesWrite` | yes | yes | no | no | Write annotations, organizer items, agent memory and attack paths | `ai_scan_tool`, `attack_path_create`, `exchange_annotate`, `memory_save`, `organizer_add`, `organizer_delete`, `organizer_update`, `pm-api::route_perm`, `pm-mcp::tool_perm` |
 | `TrafficImport` | yes | yes | no | no | Import traffic (HAR, cURL) | `pm-api::route_perm`, `pm-mcp::tool_perm`, `traffic_import_har` |
 | `TrafficExport` | yes | yes | no | no | Export traffic (HAR, cURL, code) | `exchange_code`, `exchange_curl`, `pm-api::route_perm`, `traffic_export_har` |
 | `CollaboratorUse` | yes | yes | no | no | Use the Collaborator: payloads, interactions, probes | `collaborator_payload`, `pm-api::route_perm`, `pm-mcp::tool_perm`, `topic_perm` |

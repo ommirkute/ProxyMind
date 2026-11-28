@@ -114,14 +114,15 @@ impl Service {
             self.store.read(|db| db.get_exchange(id))?.ok_or_else(|| ServiceError::NotFound(format!("exchange {id}")))
         };
         let (ea, eb) = (get(a)?, get(b)?);
-        let redact = |s: String| match self.redactor_for(actor) {
-            Some(r) => r.redact(&s),
+        let redact = |s: String, host: &str| match self.redactor_for(actor) {
+            Some(r) => r.redact_from(&s, host),
             None => s,
         };
-        let req_a = redact(text_of(&ea.request, 200_000));
-        let req_b = redact(text_of(&eb.request, 200_000));
-        let resp_a = redact(ea.response.as_deref().map(|r| text_of(r, 200_000)).unwrap_or_default());
-        let resp_b = redact(eb.response.as_deref().map(|r| text_of(r, 200_000)).unwrap_or_default());
+        let (ha, hb) = (ea.summary.host.as_str(), eb.summary.host.as_str());
+        let req_a = redact(text_of(&ea.request, 200_000), ha);
+        let req_b = redact(text_of(&eb.request, 200_000), hb);
+        let resp_a = redact(ea.response.as_deref().map(|r| text_of(r, 200_000)).unwrap_or_default(), ha);
+        let resp_b = redact(eb.response.as_deref().map(|r| text_of(r, 200_000)).unwrap_or_default(), hb);
         let semantic = match (&ea.response, &eb.response) {
             (Some(x), Some(y)) => {
                 let d = pm_diff::diff(x, y, &Default::default());
@@ -149,8 +150,9 @@ impl Service {
         if self.require_actor(actor, Perm::HistoryRead).is_err() {
             return Vec::new();
         }
+        let host = ex.summary.host.as_str();
         let redact = |s: String| match self.redactor_for(actor) {
-            Some(r) => r.redact(&s),
+            Some(r) => r.redact_from(&s, host),
             None => s,
         };
         let mut out = Vec::new();
@@ -194,7 +196,7 @@ impl Service {
             .store
             .read(|db| db.get_exchange(req.exchange_id))?
             .ok_or_else(|| ServiceError::NotFound(format!("exchange {}", req.exchange_id)))?;
-        let raw = self.redactor_of(actor).redact(&String::from_utf8_lossy(&ex.request));
+        let raw = self.redactor_of(actor).redact_from(&String::from_utf8_lossy(&ex.request), &ex.summary.host);
         let endpoint = pm_replay::Endpoint::new(&ex.summary.scheme, &ex.summary.host, ex.summary.port);
         let out = self.outgoing(actor, endpoint, raw.as_bytes(), true)?;
         // Many copies of a state-changing request (a login) is intrusive.

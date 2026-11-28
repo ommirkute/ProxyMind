@@ -375,7 +375,7 @@ impl Service {
                     });
                 if dir_ok && scope_ok {
                     let hay = match redactor {
-                        Some(r) => r.redact(&String::from_utf8_lossy(&m.payload)).into_bytes(),
+                        Some(r) => r.redact_from(&String::from_utf8_lossy(&m.payload), &row.host).into_bytes(),
                         None => m.payload.clone(),
                     };
                     let found = matcher.find(&hay, 100);
@@ -393,7 +393,7 @@ impl Service {
                             })
                             .collect();
                         let path = match redactor {
-                            Some(r) => r.redact(&row.path),
+                            Some(r) => r.redact_from(&row.path, &row.host),
                             None => row.path.clone(),
                         };
                         hits.push(WsSearchHit {
@@ -427,7 +427,7 @@ impl Service {
         let mut rows = self.store.read(|db| db.site_rows(host, MAX_SITE_ROWS))?;
         if let Some(r) = self.redactor_for(actor) {
             for row in &mut rows {
-                row.path = r.redact(&row.path);
+                row.path = r.redact_from(&row.path, &row.host);
             }
         }
         let origins: Vec<String> = rows.iter().map(|r| pm_core::url(&r.scheme, &r.host, r.port, "")).collect();

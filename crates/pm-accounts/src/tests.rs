@@ -171,13 +171,13 @@ fn password_policy() {
 #[test]
 fn gate_limits_concurrency() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let gate = Arc::new(crate::password::Gate::new(2));
+    let gate = Arc::new(crate::password::Gate::new(2, 100));
     let (now, max) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let threads: Vec<_> = (0..8)
         .map(|_| {
             let (gate, now, max) = (gate.clone(), now.clone(), max.clone());
             std::thread::spawn(move || {
-                let _p = gate.acquire();
+                let _p = gate.acquire().unwrap();
                 let n = now.fetch_add(1, Ordering::SeqCst) + 1;
                 max.fetch_max(n, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(20));
@@ -383,6 +383,31 @@ fn setup_token_expires_and_only_the_newest_works() {
     assert!(e.acc.list_users().unwrap().is_empty());
 }
 
+/// Step 9 checklist: the setup token is used once, even when several requests race with it, and it dies with the first
+/// owner (nothing makes a second administrator by setup).
+#[test]
+fn a_setup_token_works_once_even_when_requests_race_with_it() {
+    let e = Arc::new(env());
+    let t = e.acc.create_setup_token().unwrap();
+    let token = t.token.expose().to_string();
+    let start = Arc::new(std::sync::Barrier::new(8));
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            let (e, token, start) = (e.clone(), token.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                e.acc.bootstrap_owner(&token, &format!("owner{i}"), "Owner", PW, &c()).is_ok()
+            })
+        })
+        .collect();
+    let made = threads.into_iter().map(|t| t.join().unwrap()).filter(|ok| *ok).count();
+    assert_eq!(made, 1, "exactly one account is made from one setup token");
+    assert_eq!(e.acc.list_users().unwrap().len(), 1);
+    // After that the token is dead.
+    assert!(e.acc.bootstrap_owner(&token, "again", "A", PW, &c()).is_err());
+    assert_eq!(e.acc.list_users().unwrap().len(), 1);
+}
+
 #[test]
 fn invites_are_the_only_way_in() {
     let e = env();
@@ -538,6 +563,71 @@ fn unknown_users_cost_a_dummy_hash_and_look_the_same() {
     assert_eq!(u.username, "viewer1");
 }
 
+/// Threat model F-17 (step 9 review): the throttle used to be checked on arrival and written after the verification,
+/// so a burst of parallel guesses all passed it. The check is now repeated under the hash slot, and the failure is
+/// recorded before the slot is let go, so past the free attempts only `hash_slots` can be in flight.
+#[test]
+fn a_burst_of_parallel_guesses_cannot_all_pass_the_throttle() {
+    let cfg = Config { hash_slots: 2, ..Config::insecure_for_tests() };
+    let free = cfg.throttle.account_free_failures as u64;
+    let e = Arc::new(env_with(cfg));
+    bootstrap(&e);
+    let before = e.acc.dummy_verifications();
+    let start = Arc::new(std::sync::Barrier::new(48));
+    let threads: Vec<_> = (0..48)
+        .map(|i| {
+            let (e, start) = (e.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                // Distinct addresses, one account: only the account's own counter can stop them.
+                e.acc.login_password(
+                    "ghost-account",
+                    "a wrong guess 12345",
+                    &ClientInfo::new(format!("198.51.100.{i}")),
+                )
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let verified = e.acc.dummy_verifications() - before;
+    assert!(results.iter().all(Result::is_err));
+    assert!(verified >= free, "the free attempts were made: {verified}");
+    assert!(verified <= free + 2 + 1, "a burst of 48 got {verified} guesses past a throttle of {free}");
+    let throttled = results.iter().filter(|r| matches!(r, Err(AccountError::Throttled { .. }))).count();
+    assert!(throttled >= 48 - (free as usize + 3), "the rest were refused as throttled: {throttled}");
+}
+
+/// A flood of sign-ins is refused, not queued without end: each waiter holds a thread of the server's blocking pool.
+#[test]
+fn a_flood_of_sign_ins_is_refused_when_the_hash_queue_is_full() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let gate = Arc::new(crate::password::Gate::new(1, 2));
+    let hold = gate.acquire().unwrap();
+    let (refused, queued) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let threads: Vec<_> = (0..6)
+        .map(|_| {
+            let (gate, refused, queued) = (gate.clone(), refused.clone(), queued.clone());
+            std::thread::spawn(move || match gate.acquire() {
+                Ok(_p) => {
+                    queued.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(AccountError::Throttled { .. }) => {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) => panic!("{e}"),
+            })
+        })
+        .collect();
+    // Let the six arrive while the one slot is held, then release it.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(refused.load(Ordering::SeqCst), 4, "two may wait, the others are refused at once");
+    drop(hold);
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(queued.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn the_dummy_hash_never_logs_anyone_in() {
     let e = env();
@@ -545,7 +635,7 @@ fn the_dummy_hash_never_logs_anyone_in() {
     let dummy = e.acc.dummy_hash.clone();
     assert!(dummy.starts_with("$argon2id$"));
     // Whatever the dummy was hashed from, a guess of any user's name or the usual passwords is not it.
-    assert!(!e.acc.verify_password(None, PW));
+    assert!(!e.acc.verify_password(None, PW).unwrap());
 }
 
 #[test]
@@ -979,6 +1069,57 @@ fn session_ids_are_random_and_returned_once() {
     }
 }
 
+/// Step 9 checklist: a session id carries 256 bits from the system's source, and nothing that would let a copy of
+/// `server.db` be replayed as a cookie is stored: not the id as hex, not its raw bytes, only an HMAC.
+#[test]
+fn a_session_id_is_never_stored_only_its_hmac() {
+    let e = viewer_env();
+    let (_, s) = viewer_session(&e);
+    let raw = unhex_for_test(&s);
+    assert_eq!(raw.len(), 32, "256 bits");
+    assert_ne!(raw, vec![0u8; 32]);
+    // Every value of every column of every table, as text and as bytes.
+    let conn = e.acc.conn();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut seen_hash = false;
+    for t in tables {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {t}")).unwrap();
+        let n = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            for i in 0..n {
+                let v: rusqlite::types::Value = r.get(i).unwrap();
+                let bytes: Vec<u8> = match v {
+                    rusqlite::types::Value::Blob(b) => b,
+                    rusqlite::types::Value::Text(t) => t.into_bytes(),
+                    _ => continue,
+                };
+                let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+                assert!(!contains(s.as_bytes()), "{t} stores the session id as text");
+                assert!(!contains(&raw), "{t} stores the session id's bytes");
+                if t == "sessions" && bytes == e.acc.session_hash(&s) {
+                    seen_hash = true;
+                }
+            }
+        }
+    }
+    assert!(seen_hash, "what is stored is the keyed hash of the id");
+    // A different server key makes a different hash: a stolen database cannot be matched against guessed ids.
+    let other = Accounts::open_in_memory(ServerKey::from_bytes([8; 32]), Config::insecure_for_tests(), e.clock.clone())
+        .unwrap();
+    assert_ne!(other.session_hash(&s), e.acc.session_hash(&s));
+}
+
+fn unhex_for_test(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
 #[test]
 fn sessions_end_when_idle() {
     let e = viewer_env();
@@ -1266,6 +1407,13 @@ mod tokens {
         }
         for bad in ["", "   ", "has space", "a:b", "x/y", &"x".repeat(65), "\u{e9}"] {
             assert!(token::validate_name(bad).is_err(), "{bad:?}");
+        }
+        // The service's own actors cannot be impersonated by a token (F-14): the assistant and the AI scan's agents.
+        for reserved in ["assistant", "Assistant", "ai-scan-7", "AI-SCAN-7-w2", "ai-scan"] {
+            assert!(token::validate_name(reserved).is_err(), "{reserved}");
+        }
+        for fine in ["assistant2", "my-assistant", "scan-1", "ai-scanner"] {
+            assert!(token::validate_name(fine).is_ok(), "{fine}");
         }
         // Roles: never owner. Tier caps: names of the gate, destructive caps nothing.
         assert!(token::validate_role(Role::Owner).is_err());

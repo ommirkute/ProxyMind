@@ -750,7 +750,7 @@ impl Service {
                 cookies.retain(|(n, _)| n != &k);
                 cookies.push((k, v));
             }
-            let wire = set_cookies(&self.redactor_of(&owner).unredact(&out.raw), &cookies);
+            let wire = set_cookies(&self.redactor_of(&owner).unredact_for(&out.raw, &out.endpoint.host), &cookies);
             let sent = self.transmit(&owner, &out, wire, None, true, "macro").await?;
             run.exchange_ids.push(sent.exchange_id);
             let resp = sent.response.ok_or_else(|| {
@@ -820,7 +820,7 @@ impl Service {
         if !plan.always.is_empty() {
             self.run_macros(&cfg, &plan.always, None, actor).await;
         }
-        let base = self.redactor_of(actor).unredact(&out.raw);
+        let base = self.redactor_of(actor).unredact_for(&out.raw, &out.endpoint.host);
         let prepare = |wire: Vec<u8>| if fix_cl { pm_http::fix_content_length(&wire) } else { wire };
         let started = Instant::now();
         let wire = prepare(self.session_apply(&plan, &base, &out.endpoint.host)?);

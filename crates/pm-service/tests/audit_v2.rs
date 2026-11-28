@@ -313,6 +313,81 @@ fn automatic_checkpoints_are_written_every_n_records() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// ADR-0022 step 9: the server's schedule. A checkpoint is taken when the log has grown since the last one (on a timer
+/// and at shutdown), never otherwise; the key file is made 0600 and reloaded; truncating the tail after the newest
+/// checkpoint's records is detected with the exported checkpoint.
+#[tokio::test]
+async fn the_server_checkpoint_schedule_signs_only_when_the_log_grew() {
+    let (dir, file) = temp("sched");
+    let key_file = dir.join("audit-checkpoint-key.pk8");
+    let sk = pm_service::load_or_create_signing_key(&key_file).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(pm_service::load_or_create_signing_key(&key_file).unwrap(), sk, "reloaded, not remade");
+    std::fs::write(dir.join("junk.pk8"), b"not a key").unwrap();
+    assert!(pm_service::load_or_create_signing_key(&dir.join("junk.pk8")).is_err(), "a damaged key is not replaced");
+
+    let s = Arc::new(service(&file));
+    // Without a signing key the schedule is a no-op.
+    s.audit_system("server_start", json!({})).unwrap();
+    assert!(s.audit_checkpoint_if_new().unwrap().is_none());
+    s.set_audit_security(AuditSecurity {
+        key: Some(key()),
+        require_keyed: true,
+        signing_key: Some(Arc::new(sk.clone())),
+        checkpoint_every: None,
+    });
+    // An empty log has nothing to sign; a keyed record starts it.
+    let fresh = temp("sched2").1;
+    let empty = service(&fresh);
+    empty.set_audit_security(s.audit_security());
+    assert!(empty.audit_checkpoint_if_new().unwrap().is_none());
+
+    s.audit_system("server_start", json!({})).unwrap();
+    do_some_actions(&s, 2);
+    let first = s.audit_checkpoint_if_new().unwrap().expect("the log grew");
+    assert!(first.signature_valid());
+    assert!(s.audit_checkpoint_if_new().unwrap().is_none(), "nothing new, nothing signed");
+    assert_eq!(s.audit_checkpoints().unwrap().len(), 1);
+    do_some_actions(&s, 3);
+    let second = s.audit_checkpoint_if_new().unwrap().expect("grew again");
+    assert!(second.seq > first.seq);
+    let exported = serde_json::to_string(&second).unwrap();
+
+    // The timer does the same.
+    do_some_actions(&s, 1);
+    let timer = tokio::spawn(s.clone().run_audit_checkpoints(std::time::Duration::from_millis(20)));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    timer.abort();
+    let stored = s.audit_checkpoints().unwrap();
+    assert_eq!(stored.len(), 3, "one more, and only one");
+    let v = s.audit_verify_report(vec![], None);
+    assert!(v.intact, "{:?}", v.error);
+    assert_eq!(v.checkpoints.status, "ok");
+    drop(s);
+
+    // Cut the tail off to the second checkpoint's record count: the exported copy says so.
+    let signer = pm_service::pm_tools::sign::public_key(&sk).unwrap();
+    let c = raw(&file);
+    c.execute("DELETE FROM audit_log WHERE seq > ?1", [second.seq - 3]).unwrap();
+    c.execute("DELETE FROM audit_checkpoints", []).unwrap();
+    drop(c);
+    let opts = AuditVerifyOptions {
+        key: Some(key()),
+        require_keyed: true,
+        checkpoints: Checkpoint::parse_many(&exported).unwrap(),
+        trusted_signer: Some(signer),
+        ..Default::default()
+    };
+    let v = report(&file, &opts);
+    assert!(!v.intact);
+    assert!(v.error.unwrap().contains("removed from the end"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn evidence_packs_with_and_without_a_checkpoint_verify() {
     let (dir, file) = temp("pack");

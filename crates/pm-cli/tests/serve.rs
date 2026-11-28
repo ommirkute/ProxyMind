@@ -86,6 +86,11 @@ fn unsafe_combinations_are_refused_before_anything_is_opened() {
     );
     assert!(run(&["--tls-cert", "a.pem"]).contains("--tls-key"));
     assert!(run(&["--trusted-proxy", "10.0.0.2"]).contains("--behind-proxy"));
+    // The server's own proxy listener (off by default) never binds beyond loopback (F-4, F-8).
+    for proxy in ["0.0.0.0:8080", "192.168.1.10:8080", "[::]:8080"] {
+        let e = run(&["--proxy", proxy]);
+        assert!(e.contains("only bind a loopback address"), "{proxy}: {e}");
+    }
     // `serve` without --accounts is not a mode of its own.
     assert!(refused(&dir, &["serve", "--server-home", sh]).contains("--accounts"));
     assert!(!Path::new(sh).exists(), "a refused start creates nothing");
@@ -302,5 +307,57 @@ fn a_server_key_other_users_can_read_is_refused() {
     assert!(e.contains("readable by other users"), "{e}");
     let e = refused(&dir, &["server", "reset-owner", "--server-home", dir.join("server").to_str().unwrap()]);
     assert!(e.contains("readable by other users"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADR-0022 step 9: the server makes no interception CA (its key stays on the tester's machine, F-8), keeps its
+/// checkpoint signing key beside `server.key` (0600), and a stop by `SIGTERM` writes a signed checkpoint of the audit log
+/// that `audit verify` then finds in the project.
+#[cfg(unix)]
+#[test]
+fn serve_never_makes_the_interception_ca_and_signs_a_checkpoint_when_it_stops() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = home("shutdown");
+    with_roe(&dir);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (mut child, lines) = spawn_server(&dir, port, &[]);
+    loop {
+        let l = lines.recv_timeout(Duration::from_secs(60)).expect("the server started");
+        if l.contains("#setup=") {
+            break;
+        }
+    }
+    let mut tries = 0;
+    while http(port, "GET", "/api/v1/auth/state", None, None).0 != 200 && tries < 100 {
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let server = dir.join("server");
+    let key = server.join("audit-checkpoint-key.pk8");
+    assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+    // Nothing of the interception CA, in the home folder or the server home.
+    for d in [dir.join("home"), server.clone()] {
+        for entry in std::fs::read_dir(&d).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(!name.contains("-ca."), "the server made an interception CA file: {name}");
+        }
+    }
+    // Stop it the way a service manager does.
+    let status = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    assert!(status.success());
+    let exited = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        matches!(child.try_wait(), Ok(Some(_)))
+    });
+    if !exited {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    assert!(exited, "the server did not stop on SIGTERM");
+    let out = pm(&dir, &["audit", "verify"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("checkpoints: ok (") && !text.contains("checkpoints: none"), "{text}");
+    assert!(text.contains("keyed"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }

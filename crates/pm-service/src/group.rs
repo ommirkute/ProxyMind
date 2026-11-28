@@ -234,7 +234,7 @@ impl Service {
         let ident = identity.map(|n| self.load_identity(n)).transpose()?;
         let mut wires = Vec::with_capacity(outs.len());
         for o in outs {
-            let mut w = self.redactor_of(actor).unredact(&o.raw);
+            let mut w = self.redactor_of(actor).unredact_for(&o.raw, &o.endpoint.host);
             if let Some(id) = &ident {
                 w = pm_identity::apply(&w, &id.auth);
             }

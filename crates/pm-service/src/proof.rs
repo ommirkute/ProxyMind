@@ -123,7 +123,7 @@ impl Service {
             .read(|db| db.get_exchange(id))?
             .ok_or_else(|| ServiceError::NotFound(format!("exchange {id}")))?;
         let s = &ex.summary;
-        let raw = self.redactor_of(actor).redact(&String::from_utf8_lossy(&ex.request));
+        let raw = self.redactor_of(actor).redact_from(&String::from_utf8_lossy(&ex.request), &s.host);
         let out = self.outgoing(actor, Endpoint::new(&s.scheme, &s.host, s.port), raw.as_bytes(), false)?;
         let who = s.identity.clone().or_else(|| {
             let ids: Vec<pm_identity::Identity> = self

@@ -32,5 +32,7 @@ url = "2.5.9"
 workspace = true
 
 [dev-dependencies]
+h2 = "0.4.20"
+http = "1.5.0"
 pm-accounts = { version = "0.2.0", path = "../pm-accounts", features = ["test-support"] }
 pm-demo = { path = "../pm-demo" }

@@ -83,7 +83,7 @@ pub use assistant::{AssistantConfig, Chat, ChatSummary, KeyStatus, ProviderKind,
 pub use attack_paths::{AttackGraph, AttackPath, AttackStep, GraphEdge, GraphNode, NewAttackPath};
 pub use audit_log::{
     AuditCheckpointStatus, AuditSecurity, AuditVerification, AuditVerifyOptions, CHECKPOINT_KEY_FILE,
-    checkpoint_signer_public, verify_audit_report,
+    checkpoint_signer_public, load_or_create_signing_key, verify_audit_report,
 };
 pub use authz::{AuthzCheckRequest, AuthzReport};
 pub use authz_matrix::{AuthzMatrix, AuthzMatrixRequest, MatrixCell, MatrixFlag, MatrixRow};

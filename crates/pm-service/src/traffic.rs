@@ -133,9 +133,9 @@ impl Service {
             Ok(())
         })?;
         let redactor = self.redactor_for(actor);
-        let redact = |b: &[u8]| -> Vec<u8> {
+        let redact = |b: &[u8], host: &str| -> Vec<u8> {
             match redactor {
-                Some(r) => r.redact(&String::from_utf8_lossy(b)).into_bytes(),
+                Some(r) => r.redact_from(&String::from_utf8_lossy(b), host).into_bytes(),
                 None => b.to_vec(),
             }
         };
@@ -147,9 +147,9 @@ impl Service {
                 har::ExportItem {
                     ts_ms: s.ts_ms,
                     duration_ms: s.duration_ms,
-                    url: redactor.map_or(url.clone(), |r| r.redact(&url)),
-                    request: redact(&ex.request),
-                    response: ex.response.as_deref().map(redact),
+                    url: redactor.map_or(url.clone(), |r| r.redact_from(&url, &s.host)),
+                    request: redact(&ex.request, &s.host),
+                    response: ex.response.as_deref().map(|r| redact(r, &s.host)),
                 }
             })
             .collect();
@@ -167,7 +167,7 @@ impl Service {
         let s = &ex.summary;
         let url = pm_core::url(&s.scheme, &s.host, s.port, &s.path);
         let raw = match self.redactor_for(actor) {
-            Some(r) => r.redact(&String::from_utf8_lossy(&ex.request)).into_bytes(),
+            Some(r) => r.redact_from(&String::from_utf8_lossy(&ex.request), &s.host).into_bytes(),
             None => ex.request,
         };
         curl::to_curl(&url, &raw).map_err(ServiceError::Invalid)
@@ -184,7 +184,7 @@ impl Service {
         let s = &ex.summary;
         let url = pm_core::url(&s.scheme, &s.host, s.port, &s.path);
         let raw = match self.redactor_for(actor) {
-            Some(r) => r.redact(&String::from_utf8_lossy(&ex.request)).into_bytes(),
+            Some(r) => r.redact_from(&String::from_utf8_lossy(&ex.request), &s.host).into_bytes(),
             None => ex.request,
         };
         pm_tools::codegen::to_code(lang, &url, &raw).map_err(ServiceError::Invalid)

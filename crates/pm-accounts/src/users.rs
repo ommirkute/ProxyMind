@@ -520,7 +520,7 @@ impl Accounts {
         let client = ClientInfo::default();
         self.check_throttle(Some(&key), &client)?;
         let phc = password_phc(&self.conn(), user_id)?;
-        if !self.verify_password(phc.as_deref(), current) || phc.is_none() {
+        if !self.verify_password(phc.as_deref(), current)? || phc.is_none() {
             self.record_failure(
                 Some(&key),
                 &client,
