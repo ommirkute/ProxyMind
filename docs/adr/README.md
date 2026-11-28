@@ -26,3 +26,4 @@ Short records of decisions that are hard to reverse. Each one says what was deci
 | [0020](0020-traffic-hooks-and-plugin-api-v2.md) | Traffic hooks run in long-lived sandboxed plugin processes; plugin API v2 declares permissions | Accepted |
 | [0021](0021-http3.md) | HTTP/3 as text, sent over QUIC with quinn and h3; Alt-Svc handling; no client QUIC listener yet | Accepted |
 | [0022](0022-identity-and-access.md) | Identity and access: local accounts first and OIDC second, server-side sessions, scoped tokens, roles enforced in `pm-service`, TLS for the project server | Accepted |
+| [0023](0023-project-server.md) | Project server: many projects in one process, addressed by id, with per-project state, lifecycle, import by rebuild and capture upload | Proposed |
