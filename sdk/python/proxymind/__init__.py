@@ -16,6 +16,7 @@ used in any integration.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
@@ -116,13 +117,32 @@ class Client:
         if not self.token:
             raise ValueError("no API token: pass token=, set PROXYMIND_TOKEN, or run `proxymind ui` once")
         self.timeout = timeout
+        # `/projects/{id}` for a client made by `project(id)`, else empty: the legacy paths, which answer for the server's
+        # default project (a session) or the token's own project (a token).
+        self._prefix = ""
         # Talk to the local API directly, never through a system proxy.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def project(self, project_id: str) -> "Client":
+        """A client for one project of a project server: every call goes to `/api/v1/projects/{id}/...` (ADR-0023).
+
+        The default client keeps the unprefixed paths. Ids come from `projects()`."""
+        if not (len(project_id) == 24 and all(c in "0123456789abcdef" for c in project_id)):
+            raise ValueError(f"not a project id: {project_id!r} (24 lower-case hex digits)")
+        other = copy.copy(self)
+        other._prefix = f"/projects/{project_id}"
+        return other
+
+    def projects(self) -> list:
+        """The projects you may address (a token sees its own), with your role in each. A server route: never prefixed."""
+        root = copy.copy(self)
+        root._prefix = ""
+        return root.request("GET", "/projects")
 
     # ------------------------------------------------------------ plumbing --
 
     def request(self, method: str, path: str, body: Any = None, query: Optional[dict] = None, raw: bool = False) -> Any:
-        url = f"{self.base_url}/api/v1{path}"
+        url = f"{self.base_url}/api/v1{self._prefix}{path}"
         if query:
             q = {k: v for k, v in query.items() if v is not None}
             if q:
@@ -323,7 +343,7 @@ class Client:
 
     def events(self) -> Iterator[dict]:
         """Live counters (exchanges, findings, approvals…) as they change. Blocks."""
-        req = urllib.request.Request(f"{self.base_url}/api/v1/events", headers={"Authorization": f"Bearer {self.token}"})
+        req = urllib.request.Request(f"{self.base_url}/api/v1{self._prefix}/events", headers={"Authorization": f"Bearer {self.token}"})
         with self._opener.open(req, timeout=None) as resp:
             for line in resp:
                 line = line.decode(errors="replace").strip()

@@ -78,6 +78,22 @@ class ClientTest(unittest.TestCase):
         self.pm.annotate(ex)
         self.assertEqual(self.pm.ws_history(), [])
 
+    def test_projects_list_project_client_and_the_one_404(self):
+        listed = self.pm.projects()
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["role"], "owner")
+        p = self.pm.project(listed[0]["id"])
+        # The same operation under the canonical path as under the legacy one.
+        self.assertEqual(p.status()["you_are"], "human:sdk")
+        self.assertEqual([e["id"] for e in p.history()], [e["id"] for e in self.pm.history()])
+        # `projects()` is a server route: never prefixed, also from a project client.
+        self.assertEqual(len(p.projects()), 1)
+        with self.assertRaises(ValueError):
+            self.pm.project("../etc")
+        with self.assertRaises(ApiError) as nope:
+            self.pm.project("0" * 24).status()
+        self.assertEqual(nope.exception.status, 404)
+
     def test_scans_tools_and_errors(self):
         ex = self.get("/greet?name=ann")
         checks = [i["check"] for i in self.pm.scan_active(ex)["issues"]]

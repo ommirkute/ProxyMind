@@ -283,7 +283,23 @@ redactors are `Arc<Redactor>`; the indexer thread has a stop handle; `StoreHandl
 `shutdown`. Rules for new code: a background loop takes a `CancelToken` (or is started with `RuntimeInner::spawn_until`) and must not outlive
 `shutdown` holding an `Arc<Service>`; no new process-global state in `pm-service` or `pm-api` (`tests/no_process_globals.rs` has the reviewed
 list). Tests: `pm-service/tests/{lifecycle,shutdown,no_process_globals}.rs` (the 500-cycle test counts the whole process, so it is alone in its
-file). The desktop crate was changed but not compiled in the sandbox (no WebKitGTK). Next: ADR-0023 step 1 (addressing with one project).
+file). The desktop crate was changed but not compiled in the sandbox (no WebKitGTK).
+
+### Addressing with one project (ADR-0023 step 1, done 2026-11-29)
+Every project route is also `/api/v1/projects/{project_id}/<route>`; how to use it is `docs/server-mode.md` ("Projects in the URL"), what was decided and
+why the path is rewritten is ADR-0023's step 1 note. Code: `pm-api/src/project.rs` (`ProjectCtx` and its extractor, `addressing`/`is_server_path`,
+the uniform `not_found`, `projects_list`), the guards (`lib.rs` `guard` + `resolve_project` for single-user mode, `server_mode.rs` `gate` +
+`project_scope` for server mode; **the guard now wraps the whole router**, `router()` in `lib.rs`, because it rewrites the path before routing),
+`routes.rs` (`project_api()` and `server_api()`; `api()` is both). Rules for new code: a route is project-scoped unless it is an account or
+sign-in route, so put it in `project_api()`, give its handler a `ProjectCtx` (never `st.service`; `tests/project_scope.rs` fails otherwise) and
+a row in `contract_table.rs` (a server route gets `.server()`); `Principal.project` is set by the guard and checked by `Service::require`
+and the audit writer; `Service::project_id` is now a cached field. `docs/api/openapi.json` lists each project operation under the canonical path
+(operation id as in the table) and the unprefixed one as `<id>_legacy`, `deprecated`. MCP: `proxymind mcp --server URL --project ID` posts to
+`/api/v1/projects/ID/mcp`; `servers.json` entries have an optional `project`. SDKs: `client.project(id)`, `client.projects()`. The access matrix has
+a project axis (`docs/access-matrix.md`, `tests/matrix.rs` drives every route and tool under both forms, as a non-member and at a foreign id).
+The `api` and `tokens` suites in `crates/pm-api/tests/*/suite.rs` run twice (`api.rs`/`api_project.rs`, `tokens.rs`/`tokens_project.rs`: the files
+`include!` the suite with `PROJECT_PREFIX` false or true). Not done: the UI and the SDKs' default clients still use the legacy paths (step 8);
+the host, catalogue and several projects are step 3. Next: ADR-0023 step 2 (egress floor and hosted-mode refusals, threat model F-23).
 
 ### Tokens (ADR-0022 step 5, done)
 `pm3_<kind>_<64 hex>` tokens for agents, CI jobs and plugins, both modes; how to use them is `docs/server-mode.md` ("Tokens, login and the MCP bridge") and `docs/agents.md`. Code: `pm-accounts/src/token.rs` (the rules both modes share: format, HMAC, name, ceiling, tier-cap names, lifetime, `UseTracker`), `tokens.rs` (server: table `tokens`, migration 2, `create_token`/`authenticate_token`/`list_tokens`/`revoke_token`, `CONSOLE` for the CLI on the host, cascade on disable and membership removal), `token_file.rs` (single-user `<home>/tokens.json` + `tokens.key`, 0600, lock file, atomic replace); `pm-api/src/tokens_api.rs` (`/api/v1/tokens`, people only, `Perm::TokensManage[Others]`), `mcp_api.rs` (`POST /api/v1/mcp`), `server_mode.rs` (`authenticate_bearer`, `TokenContext`, `Me::role`, `token_restrictions`; bearer without a session cookie skips the browser CSRF layers) and `lib.rs` (single-user guard: `AppState::with_tokens`); `pm-policy` (`Policy::set_tier_cap`, checked first in `evaluate`, by actor id; one live token per actor id makes that sound); `pm-cli/src/{token_cmd,remote}.rs` (`token`, `login`, `logout`, `mcp --server`, `servers.json`); `ui/src/pages/Tokens.tsx` (Account in server mode, About in single-user mode). Tests: `pm-accounts` tokens module, `pm-api/tests/{tokens,server_mode}.rs`, `pm-policy/tests/tier_cap.rs`, `pm-service/tests/tier_cap.rs`, `pm-cli/tests/tokens.rs`, both browser tests. Next (step 6): roles per route and tool for tokens (only the viewer rule and the tier cap are enforced), token id and owner on every project audit record, events filtered by membership. The desktop app (`desktop/`) does not call `AppState::with_tokens` yet, so it refuses `pm3_` bearers.

@@ -275,6 +275,9 @@ pub struct Service {
     trust: TrustGate,
     /// Server-mode access control and the registry of what is known about each actor (`access.rs`).
     access: parking_lot::RwLock<access::AccessState>,
+    /// This project's id (setting `project_id`, made when the project was first opened). Read once: `require` and the
+    /// audit writer compare it with the project a principal belongs to (ADR-0023).
+    project_id: String,
     /// Which server each model key name is bound to, when there is no home folder to keep that in.
     key_hosts_mem: parking_lot::Mutex<std::collections::BTreeMap<String, String>>,
     /// The full-text indexer thread of a file project, stopped by [`Service::shutdown`].
@@ -432,7 +435,7 @@ impl Service {
         }
         let limits = policy.roe().limits;
         // Every project has an id (trust is filed under it); a project this process just created is trusted.
-        trust::ensure_project_id(&mut store)?;
+        let project_id = trust::ensure_project_id(&mut store)?;
         let trust = TrustGate::new(store.path().is_none());
         trust.note_creation(&store);
         // Saved network settings apply from the start unless the project is not trusted here (safe mode); a bad
@@ -490,6 +493,7 @@ impl Service {
             integrations: parking_lot::Mutex::default(),
             trust,
             access: parking_lot::RwLock::default(),
+            project_id,
             key_hosts_mem: parking_lot::Mutex::default(),
         };
         svc.load_scan_tasks();

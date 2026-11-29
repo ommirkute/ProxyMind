@@ -71,6 +71,11 @@ proxymind login https://pm.example.com --token-env PROXYMIND_TOKEN      # once; 
 claude mcp add proxymind -- proxymind mcp --server https://pm.example.com
 ```
 
+An agent works in **one project**: its token belongs to the project it was made in, and the bridge talks to that project's own
+endpoint (`/api/v1/projects/{project_id}/mcp`), with no project argument on any tool. `proxymind login URL --project ID` and
+`proxymind mcp --server URL --project ID` say which, when several tokens are saved for one server (`docs/server-mode.md`,
+"Projects in the URL").
+
 `proxymind mcp --server` is a stdio-to-HTTPS bridge: the server runs the tools in its service, as `agent:claude` (the name
 stored with the token, never one the client picks), with the token's role ceiling and tier cap on top of the rules of
 engagement. Everything below (approvals, redaction, untrusted content, audit) is the same as for a local agent.

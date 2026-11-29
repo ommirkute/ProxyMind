@@ -123,15 +123,45 @@ export async function defaultToken(): Promise<string | undefined> {
 
 const strip = (o: object): Json => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
 
+/** The shape of a project id (24 lower-case hex digits). */
+const PROJECT_ID = /^[0-9a-f]{24}$/;
+
+/** One row of `GET /projects`. */
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  state: string;
+  role: string;
+  default: boolean;
+}
+
 export class Client {
   readonly baseUrl: string;
   private readonly token: string;
   private readonly timeoutMs: number;
+  /** `/projects/{id}` for a client made by `project(id)`, else empty (the legacy paths: the default project, or a token's). */
+  private readonly prefix: string;
 
-  constructor(opts: ClientOptions & { token: string }) {
+  constructor(opts: ClientOptions & { token: string }, prefix = "") {
     this.baseUrl = (opts.baseUrl ?? "http://127.0.0.1:7777").replace(/\/+$/, "");
     this.token = opts.token;
     this.timeoutMs = opts.timeoutMs ?? 120_000;
+    this.prefix = prefix;
+  }
+
+  /**
+   * A client for one project of a project server: every call goes to `/api/v1/projects/{id}/...` (ADR-0023). The
+   * default client keeps the unprefixed paths, which answer for the server's default project (a session) or the token's
+   * own project (a token). Ids come from `projects()`.
+   */
+  project(id: string): Client {
+    if (!PROJECT_ID.test(id)) throw new Error(`not a project id: ${JSON.stringify(id)} (24 lower-case hex digits)`);
+    return new Client({ baseUrl: this.baseUrl, token: this.token, timeoutMs: this.timeoutMs }, `/projects/${id}`);
+  }
+
+  /** The projects you may address (a token sees its own), with your role in each. A server route: never prefixed. */
+  projects(): Promise<ProjectInfo[]> {
+    return new Client({ baseUrl: this.baseUrl, token: this.token, timeoutMs: this.timeoutMs }).request("GET", "/projects");
   }
 
   /** A client with the token found by `defaultToken()` unless one is given. */
@@ -144,7 +174,7 @@ export class Client {
   // ---------------------------------------------------------------- plumbing
 
   async request<T = unknown>(method: string, path: string, body?: unknown, query?: Query, raw = false): Promise<T> {
-    let url = `${this.baseUrl}/api/v1${path}`;
+    let url = `${this.baseUrl}/api/v1${this.prefix}${path}`;
     if (query) {
       const q = new URLSearchParams();
       for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null) q.set(k, String(v));
@@ -439,7 +469,7 @@ export class Client {
 
   /** Live counters (exchanges, findings, approvals…) as they change. */
   async *events(signal?: AbortSignal): AsyncGenerator<Json> {
-    const res = await fetch(`${this.baseUrl}/api/v1/events`, { headers: { Authorization: `Bearer ${this.token}` }, signal });
+    const res = await fetch(`${this.baseUrl}/api/v1${this.prefix}/events`, { headers: { Authorization: `Bearer ${this.token}` }, signal });
     if (!res.ok || !res.body) throw new ApiError(res.status, "events unavailable");
     const reader = res.body.getReader();
     const decoder = new TextDecoder();

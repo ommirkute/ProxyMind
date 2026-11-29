@@ -1,9 +1,11 @@
 //! Talking to a project server (ADR-0022 step 5): `proxymind login`, `proxymind logout` and the stdio-to-HTTPS MCP
 //! bridge (`proxymind mcp --server`).
 //!
-//! * **Saved servers** are in `<home>/servers.json` (0600, refused when group or others can read it): per server the
-//!   origin, the pin when its certificate is self-signed, and the `pm3_` token. A saved token is a credential like
-//!   the install token in `<home>/api-token`: anything that can read the file can act as that agent.
+//! * **Saved servers** are in `<home>/servers.json` (0600, refused when group or others can read it): per (server,
+//!   project) the origin, the project id, the pin when its certificate is self-signed, and the `pm3_` token. A token
+//!   belongs to one project (ADR-0023), so one server can have several entries, one per project; an entry saved before
+//!   projects existed has no project id and still works (the token carries the project). A saved token is a credential
+//!   like the install token in `<home>/api-token`: anything that can read the file can act as that agent.
 //! * **TLS.** With no pin the certificate must verify against the bundled public roots (the same roots upstream
 //!   verification uses); a bad certificate fails. With a pin the server's public key must hash to it
 //!   (`pm_tls::server::pin_client_config`), whatever the name or dates say. A mismatch is an error that names both
@@ -37,6 +39,10 @@ pub struct SavedServer {
     /// `sha256:<base64>` of the server certificate's public key; `None` for a certificate a public CA signed.
     #[serde(default)]
     pub pin: Option<String>,
+    /// The project the token belongs to (its id). Absent in entries saved before projects were addressable: the
+    /// token itself carries the project, and the bridge uses the server's answer to `GET /api/v1/projects`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// The `pm3_` token. Secret.
     pub token: String,
     pub saved_at: i64,
@@ -100,27 +106,41 @@ fn save(home: &Path, f: &ServersFile) -> Result<()> {
     Ok(())
 }
 
-/// The saved entry for `url` (compared as an origin), if any.
-pub fn saved_server(home: &Path, url: &str) -> Result<Option<SavedServer>> {
+/// The saved entry for `url` (compared as an origin) and `project`, if any. With a project: the entry saved for it, else
+/// an entry saved without one (such a token carries its own project). Without: the only entry for the server; when
+/// there are several, which one is meant must be said (`--project`), never guessed.
+pub fn saved_server(home: &Path, url: &str, project: Option<&str>) -> Result<Option<SavedServer>> {
     let origin = normalise_url(url)?.origin;
-    Ok(load(home)?.servers.into_iter().find(|s| s.url == origin))
+    let mut entries: Vec<SavedServer> = load(home)?.servers.into_iter().filter(|s| s.url == origin).collect();
+    match project {
+        Some(p) => {
+            let at = entries.iter().position(|s| s.project.as_deref() == Some(p));
+            let at = at.or_else(|| entries.iter().position(|s| s.project.is_none()));
+            Ok(at.map(|i| entries.swap_remove(i)))
+        }
+        None if entries.len() > 1 => {
+            let ids: Vec<&str> = entries.iter().map(|s| s.project.as_deref().unwrap_or("(token's own)")).collect();
+            anyhow::bail!("several projects are saved for {origin} ({}): say which with --project ID", ids.join(", "))
+        }
+        None => Ok(entries.pop()),
+    }
 }
 
-/// Saves or replaces the entry for `server.url`.
+/// Saves or replaces the entry for `server.url` and `server.project`.
 pub fn save_server(home: &Path, server: SavedServer) -> Result<()> {
     let mut f = load(home)?;
     f.version = 1;
-    f.servers.retain(|s| s.url != server.url);
+    f.servers.retain(|s| !(s.url == server.url && s.project == server.project));
     f.servers.push(server);
     save(home, &f)
 }
 
-/// Removes the entry for `url`; false when there was none.
-pub fn forget_server(home: &Path, url: &str) -> Result<bool> {
+/// Removes the entry for `url` and `project`; without a project, every entry for the server. False when there was none.
+pub fn forget_server(home: &Path, url: &str, project: Option<&str>) -> Result<bool> {
     let origin = normalise_url(url)?.origin;
     let mut f = load(home)?;
     let before = f.servers.len();
-    f.servers.retain(|s| s.url != origin);
+    f.servers.retain(|s| !(s.url == origin && project.is_none_or(|p| s.project.as_deref() == Some(p))));
     let removed = f.servers.len() != before;
     if removed {
         save(home, &f)?;
@@ -415,22 +435,81 @@ pub async fn whoami(remote: &Remote) -> Result<Value> {
     }
 }
 
+/// One row of `GET /api/v1/projects`.
+#[derive(Deserialize, Debug, Clone)]
+pub struct ProjectInfo {
+    pub id: String,
+}
+
+/// The projects the token may address, or `None` when the server does not know projects (a ProxyMind older than
+/// ADR-0023 answers that path with its web page, not a list).
+pub async fn projects(remote: &Remote) -> Result<Option<Vec<ProjectInfo>>> {
+    let r = remote.request("GET", "/api/v1/projects", None).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    if r.status != 200 {
+        return Ok(None);
+    }
+    Ok(r.json().and_then(|v| serde_json::from_value::<Vec<ProjectInfo>>(v).ok()))
+}
+
+/// The project to bridge to: `wanted` when the token may address it (else an error that names the token's project),
+/// the token's only project when none was asked for, `None` for a server that predates projects (then `wanted` is an
+/// error: it cannot be honoured, and a project must never be silently ignored).
+pub async fn resolve_project(remote: &Remote, wanted: Option<&str>) -> Result<Option<String>> {
+    let Some(list) = projects(remote).await? else {
+        anyhow::ensure!(
+            wanted.is_none(),
+            "this server does not serve projects by id (it is older than ProxyMind's project addressing): leave --project out"
+        );
+        return Ok(None);
+    };
+    match wanted {
+        Some(w) => {
+            anyhow::ensure!(
+                list.iter().any(|p| p.id == w),
+                "this token cannot address project {w}: it belongs to {}",
+                if list.is_empty() {
+                    "no project".to_string()
+                } else {
+                    list.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", ")
+                }
+            );
+            Ok(Some(w.to_string()))
+        }
+        None => match list.as_slice() {
+            [one] => Ok(Some(one.id.clone())),
+            [] => anyhow::bail!("this token belongs to no project on that server"),
+            _ => anyhow::bail!("this token reaches several projects: say which with --project ID"),
+        },
+    }
+}
+
 pub struct LoginOutcome {
     pub url: String,
     pub you_are: String,
     pub project: String,
+    /// The project's id when the server has one (what `--project` takes).
+    pub project_id: Option<String>,
     pub saved_to: PathBuf,
 }
 
 /// `proxymind login URL [--pin …]`: verifies the server (pin or public roots), checks the token by asking who it is,
 /// and only then saves. A pin saved for this server is used when none is given; it is replaced only by one given on
 /// the command line.
-pub async fn login(home: &Path, url: &str, pin: Option<&str>, token: &str) -> Result<LoginOutcome> {
+pub async fn login(
+    home: &Path,
+    url: &str,
+    pin: Option<&str>,
+    token: &str,
+    project: Option<&str>,
+) -> Result<LoginOutcome> {
     let origin = normalise_url(url)?.origin;
-    let previous = saved_server(home, &origin)?;
-    let effective_pin = pin.map(str::to_string).or_else(|| previous.and_then(|p| p.pin));
+    // A pin saved for this server, whichever project it was saved for, is kept unless a new one is given.
+    let previous_pin = load(home)?.servers.into_iter().filter(|s| s.url == origin).find_map(|s| s.pin);
+    let effective_pin = pin.map(str::to_string).or(previous_pin);
     let remote = Remote::new(&origin, effective_pin.as_deref(), token)?;
     let who = whoami(&remote).await?;
+    // The token's project: the one asked for if the token may address it, else the token's own.
+    let project_id = resolve_project(&remote, project).await?;
     let canonical_pin = effective_pin
         .as_deref()
         .map(|p| p.parse::<Pin>().map(|p| p.to_string()))
@@ -441,6 +520,7 @@ pub async fn login(home: &Path, url: &str, pin: Option<&str>, token: &str) -> Re
         SavedServer {
             url: origin.clone(),
             pin: canonical_pin,
+            project: project_id.clone(),
             token: token.to_string(),
             saved_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -452,6 +532,7 @@ pub async fn login(home: &Path, url: &str, pin: Option<&str>, token: &str) -> Re
         url: origin,
         you_are: who["you_are"].as_str().unwrap_or("unknown").to_string(),
         project: who["project"].as_str().unwrap_or("").to_string(),
+        project_id,
         saved_to: servers_path(home),
     })
 }
@@ -483,19 +564,31 @@ fn failure_reply(msg: &Value, code: i64, text: &str) -> Option<Value> {
     }
 }
 
-/// Reads newline-delimited JSON-RPC on stdin and posts each message to the server's `/api/v1/mcp` with the token;
+/// The MCP endpoint of a project: its own address, or the legacy one for a server that predates projects.
+pub fn mcp_path(project: Option<&str>) -> String {
+    match project {
+        Some(id) => format!("/api/v1/projects/{id}/mcp"),
+        None => "/api/v1/mcp".to_string(),
+    }
+}
+
+/// Reads newline-delimited JSON-RPC on stdin and posts each message to the project's MCP endpoint
+/// (`/api/v1/projects/{id}/mcp`, `project` being the id the token was checked against) with the token;
 /// writes each answer on stdout. The server decides who the agent is (the token's actor); nothing here names one. A
 /// failed certificate or pin check ends the bridge at once (never retried, never weakened); any other failure is
 /// answered to the client as a JSON-RPC error and the bridge goes on.
-pub async fn mcp_bridge(remote: Remote) -> Result<()> {
+pub async fn mcp_bridge(remote: Remote, project: Option<&str>) -> Result<()> {
     let remote = Arc::new(remote);
-    // Fail early and in words: wrong pin, bad certificate, refused token, not a ProxyMind server.
+    // Fail early and in words: wrong pin, bad certificate, refused token, not a ProxyMind server, a project the token
+    // does not belong to.
     let who = whoami(&remote).await?;
+    let project = resolve_project(&remote, project).await?;
+    let path = Arc::new(mcp_path(project.as_deref()));
     eprintln!(
         "ProxyMind MCP bridge to {} as {} (project {})",
         remote.origin(),
         who["you_are"].as_str().unwrap_or("?"),
-        who["project"].as_str().unwrap_or("?")
+        project.as_deref().or(who["project"].as_str()).unwrap_or("?")
     );
     let out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -515,10 +608,10 @@ pub async fn mcp_bridge(remote: Remote) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let (remote, out, fatal_tx) = (remote.clone(), out.clone(), fatal_tx.clone());
+        let (remote, out, fatal_tx, path) = (remote.clone(), out.clone(), fatal_tx.clone(), path.clone());
         tasks.spawn(async move {
             let parsed: Option<Value> = serde_json::from_str(&line).ok();
-            let reply: Option<Value> = match remote.request("POST", "/api/v1/mcp", Some(line.as_bytes())).await {
+            let reply: Option<Value> = match remote.request("POST", &path, Some(line.as_bytes())).await {
                 Ok(r) if r.status == 200 => r.json(),
                 Ok(r) if r.status == 204 => None,
                 Ok(r) => {
@@ -625,13 +718,14 @@ mod tests {
         let entry = |pin: Option<&str>, token: &str| SavedServer {
             url: "https://pm.example.com:7777".into(),
             pin: pin.map(str::to_string),
+            project: None,
             token: token.into(),
             saved_at: 1,
         };
-        assert!(saved_server(&dir, "https://pm.example.com:7777").unwrap().is_none());
+        assert!(saved_server(&dir, "https://pm.example.com:7777", None).unwrap().is_none());
         save_server(&dir, entry(Some("sha256:abc"), "pm3_a")).unwrap();
         save_server(&dir, entry(None, "pm3_b")).unwrap();
-        let e = saved_server(&dir, "https://PM.example.com:7777/").unwrap().unwrap();
+        let e = saved_server(&dir, "https://PM.example.com:7777/", None).unwrap().unwrap();
         assert_eq!((e.token.as_str(), e.pin), ("pm3_b", None));
         #[cfg(unix)]
         {
@@ -639,12 +733,59 @@ mod tests {
             let p = servers_path(&dir);
             assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let err = saved_server(&dir, "https://pm.example.com:7777").unwrap_err().to_string();
+            let err = saved_server(&dir, "https://pm.example.com:7777", None).unwrap_err().to_string();
             assert!(err.contains("readable by other users"), "{err}");
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        assert!(forget_server(&dir, "https://pm.example.com:7777").unwrap());
-        assert!(!forget_server(&dir, "https://pm.example.com:7777").unwrap());
+        assert!(forget_server(&dir, "https://pm.example.com:7777", None).unwrap());
+        assert!(!forget_server(&dir, "https://pm.example.com:7777", None).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One server, one entry per project; a lookup by address alone with several entries is an error that asks for
+    /// `--project`, an entry saved before projects (no id) answers for any project, forgetting names one or all.
+    #[test]
+    fn saved_servers_are_per_project() {
+        let dir = std::env::temp_dir().join(format!("pm-cli-servers-projects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "https://pm.example.com:7777";
+        let (a, b) = ("a".repeat(24), "b".repeat(24));
+        let entry = |project: Option<&str>, token: &str| SavedServer {
+            url: url.into(),
+            pin: None,
+            project: project.map(str::to_string),
+            token: token.into(),
+            saved_at: 1,
+        };
+        save_server(&dir, entry(Some(&a), "pm3_a")).unwrap();
+        // One entry: found by address alone and by its project; another project has none.
+        assert_eq!(saved_server(&dir, url, None).unwrap().unwrap().token, "pm3_a");
+        assert_eq!(saved_server(&dir, url, Some(&a)).unwrap().unwrap().token, "pm3_a");
+        assert!(saved_server(&dir, url, Some(&b)).unwrap().is_none());
+        save_server(&dir, entry(Some(&b), "pm3_b")).unwrap();
+        // Saving the same (server, project) again replaces, another project adds.
+        save_server(&dir, entry(Some(&b), "pm3_b2")).unwrap();
+        assert_eq!(saved_server(&dir, url, Some(&b)).unwrap().unwrap().token, "pm3_b2");
+        let err = saved_server(&dir, url, None).unwrap_err().to_string();
+        assert!(err.contains("--project") && err.contains(&a) && err.contains(&b), "{err}");
+        // An entry from before projects answers for a project that has no entry of its own.
+        let c = "c".repeat(24);
+        save_server(&dir, entry(None, "pm3_old")).unwrap();
+        assert_eq!(saved_server(&dir, url, Some(&c)).unwrap().unwrap().token, "pm3_old");
+        assert_eq!(saved_server(&dir, url, Some(&a)).unwrap().unwrap().token, "pm3_a");
+        // The file says the project only when there is one, so old readers see what they always saw.
+        let text = std::fs::read_to_string(servers_path(&dir)).unwrap();
+        assert_eq!(text.matches("\"project\"").count(), 2, "{text}");
+        assert!(forget_server(&dir, url, Some(&a)).unwrap());
+        assert!(!forget_server(&dir, url, Some(&a)).unwrap());
+        assert!(forget_server(&dir, url, None).unwrap(), "without a project every entry goes");
+        assert!(saved_server(&dir, url, Some(&b)).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_bridge_posts_to_the_projects_own_endpoint() {
+        assert_eq!(mcp_path(Some("0123456789abcdef01234567")), "/api/v1/projects/0123456789abcdef01234567/mcp");
+        assert_eq!(mcp_path(None), "/api/v1/mcp");
     }
 }

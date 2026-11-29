@@ -53,6 +53,16 @@ pub enum Output {
     Events,
 }
 
+/// Whether a route belongs to one project or to the server (ADR-0023). Every row has one: a project route is served as
+/// `/api/v1/projects/{project_id}/<route>` and, as an alias, as `/api/v1/<route>`; a server route only as `/api/v1/<route>`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    /// Accounts and sign-in, the project list: no project in the path, no `ProjectCtx` in the handler.
+    Server,
+    /// Everything else: the handler takes `ProjectCtx`.
+    Project,
+}
+
 /// One row of the route table.
 #[derive(Clone)]
 pub struct Operation {
@@ -63,6 +73,8 @@ pub struct Operation {
     /// The handler's name in `routes.rs`.
     pub operation_id: &'static str,
     pub summary: &'static str,
+    /// Server or project (the scope column).
+    pub scope: Scope,
     /// The `{id}` path parameter is text, not an integer.
     pub id_is_string: bool,
     pub input: Input,
@@ -77,6 +89,7 @@ pub fn op(method: &'static str, path: &str, operation_id: &'static str, summary:
         path: format!("/api/v1{path}"),
         operation_id,
         summary,
+        scope: Scope::Project,
         id_is_string: false,
         input: Input::None,
         output: Output::Any(""),
@@ -84,6 +97,23 @@ pub fn op(method: &'static str, path: &str, operation_id: &'static str, summary:
 }
 
 impl Operation {
+    /// Marks the route as server-scoped (the default is project-scoped).
+    pub fn server(mut self) -> Self {
+        self.scope = Scope::Server;
+        self
+    }
+
+    /// The path of the canonical form: `/api/v1/projects/{project_id}/<route>` for a project route, the path itself for
+    /// a server route.
+    pub fn canonical_path(&self) -> String {
+        match self.scope {
+            Scope::Server => self.path.clone(),
+            Scope::Project => {
+                format!("/api/v1/projects/{{project_id}}{}", self.path.strip_prefix("/api/v1").unwrap_or(&self.path))
+            }
+        }
+    }
+
     pub fn body<T: JsonSchema + ?Sized>(mut self) -> Self {
         self.input = Input::Body(schema_fn::<T>);
         self
@@ -239,7 +269,7 @@ fn responses_of(op: &Operation, typed: Option<Value>) -> Value {
 pub fn openapi_document() -> Value {
     let mut requests = generator(false);
     let mut responses = generator(true);
-    let mut paths: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
+    let mut paths: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
 
     let ops = operations();
     // Request schemas first, so query parameters can look their type up.
@@ -313,10 +343,37 @@ pub fn openapi_document() -> Value {
         if let Some(body) = body {
             operation["requestBody"] = body;
         }
-        paths.entry(op.path.as_str()).or_default().insert(op.method.to_string(), operation);
+        match op.scope {
+            Scope::Server => {
+                paths.entry(op.path.clone()).or_default().insert(op.method.to_string(), operation);
+            }
+            Scope::Project => {
+                // The canonical form names the project; the unprefixed path is the same operation, kept for existing
+                // clients (the default project, or a token's project) and marked deprecated.
+                let mut legacy = operation.clone();
+                legacy["operationId"] = json!(format!("{}_legacy", op.operation_id));
+                legacy["deprecated"] = json!(true);
+                legacy["description"] = json!(format!(
+                    "Deprecated alias of `{}`: answers for the default project (a session) or the token's project (a token).",
+                    op.canonical_path()
+                ));
+                paths.entry(op.path.clone()).or_default().insert(op.method.to_string(), legacy);
+                let mut canonical = operation;
+                let mut params = vec![json!({
+                    "name": "project_id", "in": "path", "required": true,
+                    "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+                    "schema": { "type": "string", "pattern": "^[0-9a-f]{24}$" },
+                })];
+                if let Some(existing) = canonical.get("parameters").and_then(Value::as_array) {
+                    params.extend(existing.iter().cloned());
+                }
+                canonical["parameters"] = Value::Array(params);
+                paths.entry(op.canonical_path()).or_default().insert(op.method.to_string(), canonical);
+            }
+        }
     }
 
-    let paths: Map<String, Value> = paths.into_iter().map(|(k, v)| (k.to_string(), Value::Object(v))).collect();
+    let paths: Map<String, Value> = paths.into_iter().map(|(k, v)| (k, Value::Object(v))).collect();
     sorted(json!({
         "openapi": "3.1.0",
         "info": {
@@ -325,7 +382,10 @@ pub fn openapi_document() -> Value {
             "summary": "REST API of the local ProxyMind app (every route; see docs/adr/0019-typed-api-contracts.md).",
             "description": "Generated from the Rust types by `cargo xtask contracts`; do not edit by hand. Every \
                             request needs the per-install token, and requests that change anything must carry the \
-                            header `X-ProxyMind: 1`. Responses described only by a sentence come from handlers that \
+                            header `X-ProxyMind: 1`. A route that belongs to a project is listed under \
+                            `/api/v1/projects/{project_id}/...` and, as a deprecated alias, under `/api/v1/...` (the \
+                            server's default project, or a token's own); accounts, sign-in and the project list have no \
+                            project in their path. Responses described only by a sentence come from handlers that \
                             build their JSON on the spot; the sentence lists the keys they write.",
             "license": { "name": "AGPL-3.0-only", "identifier": "AGPL-3.0-only" },
         },
@@ -408,14 +468,25 @@ mod tests {
         }
     }
 
-    /// The (method, path, handler) triples `routes::api()` registers, read from its source: each `.route("path", ..)`
-    /// and the `get`/`post`/`put`/`patch`/`delete` calls inside its second argument.
+    /// The (method, path, handler) triples of `routes::project_api()` (scope `Project`) and `routes::server_api()`
+    /// (scope `Server`), read from the source: each `.route("path", ..)` and the `get`/`post`/`put`/`patch`/`delete`
+    /// calls inside its second argument.
     fn registered_routes() -> Vec<(String, String, String)> {
-        // CRLF in a Windows checkout would hide the `\n}\n` that ends `api()`.
+        registered_scoped().into_iter().map(|(m, p, h, _)| (m, p, h)).collect()
+    }
+
+    fn registered_scoped() -> Vec<(String, String, String, Scope)> {
+        let mut out = routes_of("pub fn project_api() -> Router<AppState> {", Scope::Project);
+        out.extend(routes_of("pub fn server_api() -> Router<AppState> {", Scope::Server));
+        out
+    }
+
+    fn routes_of(signature: &str, scope: Scope) -> Vec<(String, String, String, Scope)> {
+        // CRLF in a Windows checkout would hide the `\n}\n` that ends the function.
         let src = include_str!("routes.rs").replace("\r\n", "\n");
-        let start = src.find("pub fn api() -> Router<AppState> {").expect("api() exists");
+        let start = src.find(signature).unwrap_or_else(|| panic!("{signature} exists"));
         let body = &src[start..];
-        let body = &body[..body.find("\n}\n").expect("api() ends")];
+        let body = &body[..body.find("\n}\n").expect("the function ends")];
         let mut out = Vec::new();
         for chunk in body.split(".route(").skip(1) {
             let rest = chunk.trim_start();
@@ -452,7 +523,7 @@ mod tests {
                         .chars()
                         .take_while(|c| c.is_alphanumeric() || *c == '_')
                         .collect();
-                    out.push((method.to_string(), format!("/api/v1{path}"), handler));
+                    out.push((method.to_string(), format!("/api/v1{path}"), handler, scope));
                 }
             }
         }
@@ -478,14 +549,55 @@ mod tests {
         );
     }
 
-    /// Every operation of the router is in the generated document, with a response.
+    /// The scope column agrees with the router function a route is registered in: a project route is in
+    /// `project_api()`, a server route in `server_api()`, and neither is in both (ADR-0023).
+    #[test]
+    fn every_route_has_the_scope_of_its_router() {
+        let scoped = registered_scoped();
+        for op in operations() {
+            let found: Vec<Scope> = scoped
+                .iter()
+                .filter(|(m, p, h, _)| m == op.method && *p == op.path && h == op.operation_id)
+                .map(|r| r.3)
+                .collect();
+            assert_eq!(found, vec![op.scope], "{} {}: the scope column and the router disagree", op.method, op.path);
+        }
+        // A server route never also has a project form, and the concrete-path rule says the same.
+        for op in operations() {
+            let concrete = op.path.replace("{user_id}", "u").replace("{id}", "x").replace("{provider}", "p");
+            assert_eq!(
+                crate::project::is_server_path(&concrete),
+                op.scope == Scope::Server,
+                "{} {}: `project::is_server_path` and the scope column disagree",
+                op.method,
+                op.path
+            );
+        }
+    }
+
+    /// Every project operation is in the generated document under both its canonical path and the deprecated legacy
+    /// alias, a server operation once; each with a response.
     #[test]
     fn document_covers_every_route() {
         let doc = openapi_document();
-        for (method, path, handler) in registered_routes() {
-            let op = &doc["paths"][&path][&method];
-            assert_eq!(op["operationId"], handler.as_str(), "{method} {path} is missing from openapi.json");
-            assert!(op["responses"]["200"].is_object(), "{method} {path} has no 200 response");
+        for (method, path, handler, scope) in registered_scoped() {
+            let legacy = &doc["paths"][&path][&method];
+            assert!(legacy["responses"]["200"].is_object(), "{method} {path} has no 200 response");
+            match scope {
+                Scope::Server => {
+                    assert_eq!(legacy["operationId"], handler.as_str(), "{method} {path} is missing from openapi.json");
+                    assert!(legacy.get("deprecated").is_none());
+                }
+                Scope::Project => {
+                    assert_eq!(legacy["operationId"], format!("{handler}_legacy"), "{method} {path}");
+                    assert_eq!(legacy["deprecated"], true, "{method} {path} is not marked deprecated");
+                    let canonical_path = path.replacen("/api/v1", "/api/v1/projects/{project_id}", 1);
+                    let canonical = &doc["paths"][&canonical_path][&method];
+                    assert_eq!(canonical["operationId"], handler.as_str(), "{method} {canonical_path} is missing");
+                    assert!(canonical["responses"]["200"].is_object(), "{method} {canonical_path} has no 200 response");
+                    assert_eq!(canonical["parameters"][0]["name"], "project_id");
+                }
+            }
         }
     }
 }

@@ -67,6 +67,21 @@ test("replay, history and reports", { skip }, async () => {
   assert.deepEqual(await pm.wsHistory(), []);
 });
 
+test("projects: the list, a project client, and the one 404", { skip }, async () => {
+  const list = await pm.projects();
+  assert.equal(list.length, 1);
+  assert.equal(list[0].role, "owner");
+  const p = pm.project(list[0].id);
+  // The same operation under the canonical path as under the legacy one.
+  assert.equal((await p.status()).you_are, "human:sdk");
+  assert.deepEqual((await p.history()).map((e) => e.id), (await pm.history()).map((e) => e.id));
+  // A project client keeps its prefix for a server route's sibling too: `projects()` is never prefixed.
+  assert.equal((await p.projects()).length, 1);
+  assert.throws(() => pm.project("../etc"), /not a project id/);
+  const other = pm.project("0".repeat(24));
+  await assert.rejects(other.status(), (e) => e instanceof ApiError && e.status === 404);
+});
+
 test("scans, tools and errors", { skip }, async () => {
   const ex = await get("/greet?name=ann");
   assert.ok((await pm.scanActive(ex)).issues.some((i) => i.check === "ssti"));

@@ -12,6 +12,8 @@
 
 use pm_service::access::Perm;
 
+pub use crate::contracts::Scope;
+
 /// What a route needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutePerm {
@@ -38,8 +40,9 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         | ("POST", "/skills/{name}" | "/evidence/verify")
         | ("POST", "/tools/decode" | "/tools/code" | "/tools/curl" | "/tools/protobuf/encode")
         | ("POST", "/tools/request-transform" | "/tools/token-analyzer") => Needs(Perm::Info),
-        // Account endpoints and the MCP endpoint: their handlers decide.
+        // Account endpoints, the project list and the MCP endpoint: their handlers decide.
         (_, t) if t.starts_with("/auth/") && !t.starts_with("/auth/members") => Open,
+        ("GET", "/projects") => Open,
         ("POST", "/mcp") => Open,
         (_, "/auth/members" | "/auth/members/{user_id}") => Needs(Perm::MembersManage),
 
@@ -163,9 +166,39 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
     })
 }
 
+/// The scope of the route `template` (as registered, without `/api/v1`): `Server` for the accounts, sign-in and the
+/// project list, which have no project in their path, `Project` for every other route, which is also served as
+/// `/api/v1/projects/{project_id}/<route>`. `None` for a template that is no route (ADR-0023). Read from the
+/// contract table, which is checked against the router.
+pub fn route_scope(template: &str) -> Option<Scope> {
+    let path = format!("/api/v1{template}");
+    crate::contracts::operations().into_iter().find(|o| o.path == path).map(|o| o.scope)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every route has a scope, and a server-scoped route's permission is `Open`: the handler of an account
+    /// endpoint (or of the project list) decides for itself and never asks a project's `Service` about a project it
+    /// was not given. Project routes never are `Open` except the MCP and token endpoints, which ask per call.
+    #[test]
+    fn every_route_has_a_scope_and_server_routes_decide_for_themselves() {
+        for op in crate::contracts::operations() {
+            let template = op.path.trim_start_matches("/api/v1");
+            let scope = route_scope(template).unwrap_or_else(|| panic!("{template} has no scope"));
+            assert_eq!(scope, op.scope);
+            let perm = route_perm(&op.method.to_ascii_uppercase(), template);
+            if scope == Scope::Server {
+                assert_eq!(perm, Some(Open), "{} {template} is server-scoped but not `Open`", op.method);
+            }
+        }
+        assert!(route_scope("/nothing/here").is_none());
+        assert_eq!(route_scope("/status"), Some(Scope::Project));
+        assert_eq!(route_scope("/auth/members"), Some(Scope::Project));
+        assert_eq!(route_scope("/auth/users"), Some(Scope::Server));
+        assert_eq!(route_scope("/projects"), Some(Scope::Server));
+    }
 
     /// Deny by default: a route without a rule is refused to everyone, so none may be missing.
     #[test]

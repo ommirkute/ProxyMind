@@ -25,6 +25,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
+use crate::project::ProjectCtx;
 use crate::server_mode::{
     AuthContext, ConnInfo, Me, ServerMode, cookie_value, safe_next, session_clear_cookie, session_set_cookie,
 };
@@ -1000,17 +1001,17 @@ pub(crate) async fn auth_invite_create(
 
 /// Members management is the project's owner's: `MembersManage` (checked by the service, as for every action), then a
 /// fresh sign-in for anything that changes a role.
-fn members_perm(st: &AppState, me: &Me) -> Result<(), AuthError> {
-    st.service
+fn members_perm(p: &ProjectCtx, me: &Me) -> Result<(), AuthError> {
+    p.service
         .require(&me.principal(), pm_service::access::Perm::MembersManage)
         .map_err(|e| AuthError::new(StatusCode::FORBIDDEN, "forbidden", e.to_string()))
 }
 
-pub(crate) async fn auth_members(State(st): State<AppState>, me: Me) -> AuthResult {
+pub(crate) async fn auth_members(State(st): State<AppState>, p: ProjectCtx, me: Me) -> AuthResult {
     let sm = server(&st)?;
     let c = signed_in(&me)?;
-    members_perm(&st, &me)?;
-    let project = sm.project_id.clone();
+    members_perm(&p, &me)?;
+    let project = p.id.to_string();
     let (users, members) = sm
         .run(move |a| -> Result<_, AccountError> { Ok((a.list_users()?, a.members_of_project(&project)?)) })
         .await??;
@@ -1037,31 +1038,36 @@ pub(crate) async fn auth_members(State(st): State<AppState>, me: Me) -> AuthResu
 /// a promotion shows at their next request. The last owner cannot be demoted.
 pub(crate) async fn auth_member_set(
     State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(user_id): Path<String>,
     Json(b): Json<MemberRoleBody>,
 ) -> AuthResult {
     let sm = server(&st)?;
     let c = signed_in(&me)?;
-    members_perm(&st, &me)?;
+    members_perm(&p, &me)?;
     fresh(&sm, c)?;
-    let (acting, project, role, target) =
-        (c.user.id.clone(), sm.project_id.clone(), Role::from(b.role), user_id.clone());
+    let (acting, project, role, target) = (c.user.id.clone(), p.id.to_string(), Role::from(b.role), user_id.clone());
     sm.run(move |a| a.set_membership(&acting, &project, &target, role)).await??;
     // Actors of that account that are already registered take the role now, not at their next request.
-    st.service.principals_of_user_changed(&user_id, Some(pm_service_role(role)));
+    p.service.principals_of_user_changed(&user_id, Some(pm_service_role(role)));
     Ok(reply(StatusCode::OK, &OkResponse { ok: true }, &[]))
 }
 
 /// Removes a member: ends their sessions and revokes their tokens. The last owner cannot be removed.
-pub(crate) async fn auth_member_remove(State(st): State<AppState>, me: Me, Path(user_id): Path<String>) -> AuthResult {
+pub(crate) async fn auth_member_remove(
+    State(st): State<AppState>,
+    p: ProjectCtx,
+    me: Me,
+    Path(user_id): Path<String>,
+) -> AuthResult {
     let sm = server(&st)?;
     let c = signed_in(&me)?;
-    members_perm(&st, &me)?;
+    members_perm(&p, &me)?;
     fresh(&sm, c)?;
-    let (acting, project, target) = (c.user.id.clone(), sm.project_id.clone(), user_id.clone());
+    let (acting, project, target) = (c.user.id.clone(), p.id.to_string(), user_id.clone());
     sm.run(move |a| a.remove_membership(&acting, &project, &target)).await??;
-    st.service.principals_of_user_changed(&user_id, None);
+    p.service.principals_of_user_changed(&user_id, None);
     Ok(reply(StatusCode::OK, &OkResponse { ok: true }, &[]))
 }
 

@@ -4,6 +4,8 @@
 
 What each kind of caller may do on a project server (ADR-0022 step 6, `docs/access.md`). Every REST route and every MCP tool is driven as an **owner**, a **tester** and a **viewer** (signed-in sessions), an **agent token** (ceiling tester, owned by the owner), a **viewer token** and an **anonymous** client. `allow` means authorization let the request through (the request itself may still be refused for bad input: 400, 404, 422); `deny` means 401 or 403, or for a tool the `access denied` error. The sign-in routes are open to anonymous clients on purpose; the account routes decide for themselves (server admins manage accounts; an owner of the project manages members). The test fails when this file and the server disagree.
 
+**The project axis (ADR-0023).** Every project route is also driven under `/api/v1/projects/{project_id}/...` and every MCP tool at `/api/v1/projects/{project_id}/mcp`: the tables below are the answers on the *legacy* paths, and the test requires the prefixed paths to give every caller the same class of answer. A server route (accounts, the project list) has no prefixed form. The last table says what happens when the project id is the thing that is wrong.
+
 ## REST routes
 
 | Route | owner | tester | viewer | agent token | viewer token | anonymous |
@@ -69,10 +71,10 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `POST /identities/record-login` | allow | allow | deny | deny | deny | deny |
 | `POST /identities/{name}/learn-logged-out` | allow | allow | deny | allow | deny | deny |
 | `GET /history/mark` | allow | allow | allow | allow | allow | deny |
-| `POST /authz/check` | allow | allow | deny | deny | deny | deny |
-| `GET /authz/results` | allow | allow | allow | deny | deny | deny |
-| `GET /authz/candidates` | allow | allow | allow | deny | deny | deny |
-| `POST /authz/matrix` | allow | allow | deny | deny | deny | deny |
+| `POST /authz/check` | allow | allow | deny | allow | deny | deny |
+| `GET /authz/results` | allow | allow | allow | allow | allow | deny |
+| `GET /authz/candidates` | allow | allow | allow | allow | allow | deny |
+| `POST /authz/matrix` | allow | allow | deny | allow | deny | deny |
 | `GET /model/snapshots` | allow | allow | allow | allow | allow | deny |
 | `POST /model/snapshots` | allow | allow | deny | deny | deny | deny |
 | `GET /model/changes` | allow | allow | allow | allow | allow | deny |
@@ -222,6 +224,7 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `POST /tokens` | allow | allow | deny | deny | deny | deny |
 | `DELETE /tokens/{id}` | allow | allow | deny | deny | deny | deny |
 | `POST /mcp` | allow | allow | allow | allow | allow | deny |
+| `GET /projects` | allow | allow | allow | allow | allow | deny |
 | `GET /auth/state` | allow | allow | allow | allow | allow | allow |
 | `POST /auth/setup` | allow | allow | allow | allow | allow | allow |
 | `POST /auth/login` | allow | allow | allow | allow | allow | allow |
@@ -370,4 +373,15 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `workflow_get` | allow | allow | allow | allow | allow | deny |
 | `workflow_run` | allow | allow | deny | allow | deny | deny |
 | `approval_status` | allow | allow | deny | allow | deny | deny |
+
+## The project axis
+
+`GET /api/v1/projects/{project_id}/status` with each kind of id, as each caller. `not found` is the one `404 project_not_found` (the same body and headers, whether the project does not exist, is not served here, or the caller is not a member), decided before anything is opened. The legacy path, for a member of nothing, answers `403 not_a_member` as before.
+
+| Project id | owner | viewer | non-member | agent token | anonymous |
+| --- | --- | --- | --- | --- | --- |
+| the served project | allow | allow | not found | allow | unauthenticated |
+| a project this server does not serve (the owner is a member of it) | not found | not found | not found | not found | unauthenticated |
+| an id that names nothing | not found | not found | not found | not found | unauthenticated |
+| an id that is not an id | not found | not found | not found | not found | unauthenticated |
 

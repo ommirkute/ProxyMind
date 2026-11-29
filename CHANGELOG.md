@@ -7,6 +7,19 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **A project is addressed in the URL** (ADR-0023 step 1). Every project route is also served as
+  `/api/v1/projects/{project_id}/<route>`; `GET /api/v1/projects` lists the projects you belong to (the one project the server
+  serves, today). The legacy `/api/v1/<route>` paths answer as before (the server's project for a session, the token's own for
+  a token, `403 not_a_member` for a signed-in non-member) and, in server mode, now carry `Deprecation: true` and a `Link` to the
+  canonical form; single-user mode serves both forms with no deprecation. A project that is malformed, unknown, not served here
+  or not yours answers one and the same `404 project_not_found`. Handlers take a `ProjectCtx` (a source scan fails on any that
+  reaches the service another way), a `Principal` carries the project it was authorized for and `Service::require` and the
+  audit writer refuse another project's principal. The route table has a scope column (`server` or `project`), OpenAPI lists
+  each project operation under the canonical path with the unprefixed one `deprecated`, and `docs/access-matrix.md` has a
+  project axis. MCP has one endpoint per project (`POST /api/v1/projects/{project_id}/mcp`, no project argument on any tool),
+  `proxymind mcp --server URL --project ID`, `proxymind login URL --project ID` and `servers.json` entries per (server,
+  project) (entries without a project keep working); event streams are per project. The web UI and both SDKs still use the
+  legacy paths. Finding F-29 below came out of the matrix, and F-23 to F-28 are in `docs/threat-model.md` as open.
 - **Client allow-list for listeners beyond loopback** (threat model F-4; Phase 3 gate). Every proxy listener (HTTP, SOCKS5, transparent; the main one and
   those added in the UI or API) has `allow_clients`: IP addresses and CIDR ranges, IPv4 and IPv6 (a mapped IPv4 address counts as IPv4). A client
   outside the list is disconnected at accept, before a byte is read or written, counted in the listener's status (`refused_clients`) and logged
@@ -97,6 +110,12 @@ version may change project files, APIs and the CLI.
 
 ### Security
 
+- **`/api/v1/authz/...` was treated as an account endpoint** (threat model F-29, found while adding the project axis to the access matrix).
+  On a project server the guard decided "is this an account endpoint" with a prefix test that also matched `/api/v1/authz/check`, `results`,
+  `candidates` and `matrix`: a signed-in person who is a member of nothing got past the membership check on those routes (and, as a viewer, could
+  read `GET /authz/results` and `/authz/candidates`), and an agent token was refused routes its role allows. The test now checks the path
+  boundary (`/api/v1/auth` or below), and the matrix drives every project route as a member of nothing. Tokens can now use the authz routes
+  their role permits (`docs/access-matrix.md`).
 - **Phase 3 security review of the project server** (ADR-0022 step 9; `docs/security-review-phase3.md`, threat model findings
   F-14 to F-22). Fixed: **secret placeholders are bound to the hosts their secret was seen on** (F-5): a placeholder shown for
   `a.example.com` is refused in a send to `b.example.com` (before the gate, with an error naming it) and is never filled in toward
