@@ -94,6 +94,62 @@ fn an_administrator_suspends_and_the_project_returns_to_where_it_was() {
 }
 
 #[test]
+fn an_archived_project_is_sealed_and_unsealed_by_its_owner_and_a_sealed_one_is_not_deleted() {
+    let w = world();
+    let acc = &w.e.acc;
+    // Only an archived project is marked sealed (the caller archived it and made the sealed file first).
+    assert!(acc.seal_project(&w.alice.id, A).is_err(), "an active project is archived before it is sealed");
+    acc.archive_project(&w.alice.id, A).unwrap();
+    assert!(matches!(acc.seal_project(&w.bob.id, A), Err(AccountError::NotAuthorised)));
+    assert!(matches!(acc.seal_project(&w.admin.id, A), Err(AccountError::NotAuthorised)), "not a member, no seal");
+    let p = acc.seal_project(&w.alice.id, A).unwrap();
+    assert_eq!(p.state, "sealed");
+    assert!(!p.is_active(), "the host opens only active projects");
+    assert!(acc.seal_project(&w.alice.id, A).is_err());
+    // Sealed is not archived or active: no unarchive, no suspend, no delete (unseal it first), for the console too.
+    assert!(acc.unarchive_project(&w.alice.id, A).is_err());
+    assert!(acc.suspend_project(&w.admin.id, A, "x").is_err());
+    for (who, name) in [(w.alice.id.as_str(), Some("Acme")), (CONSOLE, None)] {
+        let e = acc.begin_delete_project(who, A, name).unwrap_err();
+        assert!(e.to_string().contains("unseal"), "{e}");
+    }
+    assert_eq!(acc.get_project(A).unwrap().unwrap().state, "sealed");
+    // Unsealing: the owner's act, and the project is archived afterwards.
+    assert!(matches!(acc.unseal_project(&w.bob.id, A), Err(AccountError::NotAuthorised)));
+    assert_eq!(acc.unseal_project(&w.alice.id, A).unwrap().state, "archived");
+    assert!(acc.unseal_project(&w.alice.id, A).is_err(), "only a sealed project is unsealed");
+    // Both are in the security log and in the notes the project's chain is owed.
+    let kinds: Vec<String> = acc.security_log(50).unwrap().into_iter().map(|l| l.kind).collect();
+    assert!(kinds.contains(&"project_sealed".to_string()) && kinds.contains(&"project_unsealed".to_string()));
+    let notes: Vec<String> = acc.chain_notes(A).unwrap().into_iter().map(|n| n.action).collect();
+    assert_eq!(notes, ["project_archived", "project_sealed", "project_unsealed"]);
+    assert_eq!(acc.verify_security_log().unwrap(), Ok(acc.security_log(500).unwrap().len()));
+}
+
+#[test]
+fn exports_are_recorded_in_the_security_log_with_fixed_words_only() {
+    let w = world();
+    let acc = &w.e.acc;
+    acc.note_project_export(&w.alice.id, A, "project_exported_with_secrets", "bytes=10 sealed=true").unwrap();
+    acc.note_project_export(&w.alice.id, A, "project_export_secrets_armed", "waiting for a second sign-in").unwrap();
+    assert!(acc.note_project_export(&w.alice.id, A, "project_deleted", "x").is_err(), "not an export record");
+    assert!(acc.note_project_export(&w.alice.id, "ffffffffffffffffffffffff", "project_exported", "x").is_err());
+    let log = acc.security_log(10).unwrap();
+    let rec = log.iter().find(|l| l.kind == "project_exported_with_secrets").unwrap();
+    assert_eq!(rec.user_id.as_deref(), Some(w.alice.id.as_str()));
+    assert!(rec.detail.starts_with(A) && rec.detail.contains("sealed=true") && rec.detail.contains("Acme"));
+    assert!(log.iter().any(|l| l.kind == "project_export_secrets_armed"));
+    assert!(acc.verify_security_log().unwrap().is_ok());
+}
+
+#[test]
+fn hashing_slots_are_shared_with_outside_key_derivations() {
+    let e = env();
+    // Work done under a slot runs, and its result is returned.
+    assert_eq!(e.acc.with_hash_slot(|| 7).unwrap(), 7);
+}
+
+#[test]
 fn renaming_is_the_owners_and_is_logged() {
     let w = world();
     let acc = &w.e.acc;

@@ -333,7 +333,19 @@ Catalogue state machine `pm-accounts/src/lifecycle.rs` (migration 6; chain notes
 `Store::set_max_bytes` (SQLite `max_page_count`; `ServiceError::StorageFull`, 507), caps via `SlotPool` in `pm-service/src/hosted.rs`, UI `ui/src/pages/Projects.tsx`.
 Pitfalls: scripts that call `maintenance`/`recover` with a manual accounts clock in the past will see the trash as expired; `Sender::new`'s egress handle is now its
 network's. Not done (later steps): export and seal (5), import (6), capture upload (7), project switcher (8), `project_creation` modes other than admins.
-Next: ADR-0023 step 5.
+Next: ADR-0023 step 5 (below).
+
+### Export, sealed export and seal at rest (ADR-0023 step 5, done 2026-11-29)
+Service side `pm-service/src/export.rs` (`Service::project_export`: audit record, signed checkpoint, `VACUUM INTO` copy, `scrub_secrets` on a private copy then a second
+`VACUUM INTO`; `ProjectExportOptions`, `ScrubReport`), `Perm::ProjectExport` and `Perm::ProjectSeal`. API side `pm-api/src/export_api.rs` (the three routes; streaming with
+a `Cleanup` guard; `Passphrase` is in `host.rs`), `ServerMode::second_sign_in` (in-memory arm per user and project; windows `SECRETS_ARMED` 15 min and `SECRETS_SIGN_IN`
+5 min), `host.rs` (`begin_op` one op per project, `seal`, `unseal`, wrong-passphrase limiter, `has_room_for`, `HostConfig::vault_cost`), files in `pm-api/src/lifecycle.rs`
+(`seal_file`, `unseal_file`, `settle_sealed`, `exports_dir`, `sweep_exports`), catalogue `Accounts::seal_project|unseal_project|note_project_export|with_hash_slot`.
+`project::CLOSED_ROUTES` has four entries and `CLOSED_STATES` is active, archived and sealed. There is no archive format: an export is the project file, the checkpoint
+travels in a response header (`pm-tools`' ZIP writer is in-memory and 512 MiB capped). Pitfalls: a test that seeds settings into a project file before the host opens
+it changes the trust digest (the project opens in safe mode; harmless for export); `Who` in `tests/multi` is not `Clone`; the browser test seals with the default
+Argon2 cost, which is slow in a debug build (it waits up to two minutes); `tests/export.rs` installs a global tracing subscriber to grep the log for the passphrase.
+Not done: import (6), console export/seal, sealing a project's `home/`. Next: ADR-0023 step 6.
 
 ### Tokens (ADR-0022 step 5, done)
 `pm3_<kind>_<64 hex>` tokens for agents, CI jobs and plugins, both modes; how to use them is `docs/server-mode.md` ("Tokens, login and the MCP bridge") and `docs/agents.md`. Code: `pm-accounts/src/token.rs` (the rules both modes share: format, HMAC, name, ceiling, tier-cap names, lifetime, `UseTracker`), `tokens.rs` (server: table `tokens`, migration 2, `create_token`/`authenticate_token`/`list_tokens`/`revoke_token`, `CONSOLE` for the CLI on the host, cascade on disable and membership removal), `token_file.rs` (single-user `<home>/tokens.json` + `tokens.key`, 0600, lock file, atomic replace); `pm-api/src/tokens_api.rs` (`/api/v1/tokens`, people only, `Perm::TokensManage[Others]`), `mcp_api.rs` (`POST /api/v1/mcp`), `server_mode.rs` (`authenticate_bearer`, `TokenContext`, `Me::role`, `token_restrictions`; bearer without a session cookie skips the browser CSRF layers) and `lib.rs` (single-user guard: `AppState::with_tokens`); `pm-policy` (`Policy::set_tier_cap`, checked first in `evaluate`, by actor id; one live token per actor id makes that sound); `pm-cli/src/{token_cmd,remote}.rs` (`token`, `login`, `logout`, `mcp --server`, `servers.json`); `ui/src/pages/Tokens.tsx` (Account in server mode, About in single-user mode). Tests: `pm-accounts` tokens module, `pm-api/tests/{tokens,server_mode}.rs`, `pm-policy/tests/tier_cap.rs`, `pm-service/tests/tier_cap.rs`, `pm-cli/tests/tokens.rs`, both browser tests. Next (step 6): roles per route and tool for tokens (only the viewer rule and the tier cap are enforced), token id and owner on every project audit record, events filtered by membership. The desktop app (`desktop/`) does not call `AppState::with_tokens` yet, so it refuses `pm3_` bearers.

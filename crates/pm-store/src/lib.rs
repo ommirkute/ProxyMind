@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 pub use integrations::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-pub use storage::{PageStats, is_storage_full, needs_migration, snapshot};
+pub use storage::{PageStats, is_storage_full, needs_migration, snapshot, verify_project_file};
 pub use streams::*;
 pub use workflow_runs::*;
 

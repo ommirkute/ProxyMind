@@ -88,6 +88,7 @@ fn files() -> Vec<(&'static str, String)> {
         "project.rs",
         "egress_api.rs",
         "lifecycle_api.rs",
+        "export_api.rs",
     ]
     .into_iter()
     .map(|f| (f, src(f)))
@@ -102,8 +103,13 @@ fn every_project_handler_takes_the_project_context() {
     assert!(handlers.len() > 170, "the scan found only {} project handlers", handlers.len());
     let mut bad = Vec::new();
     // The routes that work on a project the host does not have open take a `ProjectRef` instead (ADR-0023 step 4):
-    // exactly the two in `project::CLOSED_ROUTES`, which the guard knows by name.
-    let closed = [("/project/unarchive", "project_unarchive"), ("/project", "project_delete")];
+    // exactly the four in `project::CLOSED_ROUTES`, which the guard knows by name.
+    let closed = [
+        ("/project/unarchive", "project_unarchive"),
+        ("/project", "project_delete"),
+        ("/project/seal", "project_seal"),
+        ("/project/unseal", "project_unseal"),
+    ];
     let mut seen_closed = 0;
     for (path, name) in &handlers {
         let (file, sig, body) = definition(&files, name);
@@ -123,7 +129,7 @@ fn every_project_handler_takes_the_project_context() {
             }
         }
     }
-    assert_eq!(seen_closed, 2, "the closed-project routes moved: update `project::CLOSED_ROUTES` and this test");
+    assert_eq!(seen_closed, 4, "the closed-project routes moved: update `project::CLOSED_ROUTES` and this test");
     assert!(bad.is_empty(), "project handlers that do not use the project they were given:\n{}", bad.join("\n"));
 }
 

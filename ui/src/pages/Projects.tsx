@@ -1,7 +1,9 @@
 // Server mode only: the projects on this server (ADR-0023 step 4). Everyone lists the projects they are a member of; the
 // owner of a project renames, archives, unarchives and deletes it (each with a confirmation, and a fresh sign-in that
-// the API client asks for); a server administrator also creates projects (naming the first owner) and sees every
-// project's name, state, size and owners — metadata, never content. The full project switcher is a later step.
+// the API client asks for), exports its file (without credentials, with them after a second sign-in, or sealed under a
+// passphrase; ADR-0023 step 5) and seals it at rest; a server administrator also creates projects (naming the first
+// owner) and sees every project's name, state, size and owners — metadata, never content. The full project switcher is
+// a later step.
 import { useState, type FormEvent } from "react";
 import { api, fmtDateTime, toast } from "../api";
 import type { AdminProjectView, ProjectView } from "../api-types.gen";
@@ -22,7 +24,7 @@ function size(n: number): string {
   return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
 }
 
-const STATE: Record<string, string> = { active: "ok", archived: "", suspended: "warn", deleting: "warn", deleted: "bad" };
+const STATE: Record<string, string> = { active: "ok", archived: "", sealed: "info", suspended: "warn", deleting: "warn", deleted: "bad" };
 
 const ROE_TEMPLATE = `version: 1
 engagement:
@@ -39,6 +41,9 @@ function Mine({ rows, reload }: { rows: ProjectView[]; reload: () => void }) {
   const { busy, error, run } = useAction();
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [deleting, setDeleting] = useState<{ id: string; name: string; typed: string } | null>(null);
+  const [exporting, setExporting] = useState<{ id: string; name: string; secrets: boolean; seal: boolean; pass: string; again: string } | null>(null);
+  const [sealing, setSealing] = useState<{ id: string; name: string; pass: string; again: string } | null>(null);
+  const [unsealing, setUnsealing] = useState<{ id: string; name: string; pass: string } | null>(null);
   const rename = (e: FormEvent) => {
     e.preventDefault();
     if (!renaming) return;
@@ -62,6 +67,54 @@ function Mine({ rows, reload }: { rows: ProjectView[]; reload: () => void }) {
       toast(`${p.name} is active again`);
       reload();
     });
+  /** Saves a blob under a name through a temporary link (the browser's own download, nothing is kept in the page). */
+  const save = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  };
+  const doExport = (e: FormEvent) => {
+    e.preventDefault();
+    if (!exporting) return;
+    const x = exporting;
+    void run(async () => {
+      const body: Record<string, unknown> = { secrets: x.secrets };
+      if (x.seal) body.passphrase = x.pass;
+      const got = await api.download(at(x.id, "/export"), body);
+      save(got.blob, got.filename);
+      // The checkpoint is worth keeping apart from the file: the log's writers cannot delete a copy that is not in it.
+      if (got.checkpoint) save(new Blob([got.checkpoint], { type: "application/json" }), got.filename.replace(/\.[a-z]+$/, "") + ".checkpoint.json");
+      toast(`Exported ${x.name}${x.seal ? " (sealed)" : x.secrets ? " (with credentials)" : ""}`);
+      setExporting(null);
+    });
+  };
+  const doSeal = (e: FormEvent) => {
+    e.preventDefault();
+    if (!sealing) return;
+    const x = sealing;
+    void run(async () => {
+      await api.post(at(x.id, "/seal"), { passphrase: x.pass, confirm: true });
+      toast(`${x.name} is sealed`);
+      setSealing(null);
+      reload();
+    });
+  };
+  const doUnseal = (e: FormEvent) => {
+    e.preventDefault();
+    if (!unsealing) return;
+    const x = unsealing;
+    void run(async () => {
+      await api.post(at(x.id, "/unseal"), { passphrase: x.pass });
+      toast(`${x.name} is unsealed (archived: unarchive it to use it)`);
+      setUnsealing(null);
+      reload();
+    });
+  };
   const remove = (e: FormEvent) => {
     e.preventDefault();
     if (!deleting) return;
@@ -102,9 +155,16 @@ function Mine({ rows, reload }: { rows: ProjectView[]; reload: () => void }) {
               <td>{p.exchange_count}</td>
               <td>{when(p.last_activity)}</td>
               <td>
+                {p.role === "owner" && p.state === "sealed" && (
+                  <button className="btn sm" disabled={busy} onClick={() => setUnsealing({ id: p.id, name: p.name, pass: "" })} data-testid={`project-unseal-${p.name}`}>Unseal</button>
+                )}
                 {p.role === "owner" && (p.state === "active" || p.state === "archived") && (
                   <span className="row" style={{ gap: 6 }}>
                     <button className="btn sm" disabled={busy} onClick={() => setRenaming({ id: p.id, name: p.name })} data-testid={`project-rename-${p.name}`}>Rename</button>
+                    {p.state === "active" && (
+                      <button className="btn sm" disabled={busy} onClick={() => setExporting({ id: p.id, name: p.name, secrets: false, seal: false, pass: "", again: "" })} data-testid={`project-export-${p.name}`}>Export…</button>
+                    )}
+                    <button className="btn sm" disabled={busy} onClick={() => setSealing({ id: p.id, name: p.name, pass: "", again: "" })} data-testid={`project-seal-${p.name}`}>Seal…</button>
                     {p.state === "active" ? (
                       <button className="btn sm" disabled={busy} onClick={() => archive(p)} data-testid={`project-archive-${p.name}`}>Archive</button>
                     ) : (
@@ -123,6 +183,59 @@ function Mine({ rows, reload }: { rows: ProjectView[]; reload: () => void }) {
           <Field label="New name" value={renaming.name} onChange={(name) => setRenaming({ ...renaming, name })} testid="project-rename-name" />
           <button className="btn primary" type="submit" disabled={busy || !renaming.name.trim()} data-testid="project-rename-save">Save</button>
           <button className="btn" type="button" onClick={() => setRenaming(null)}>Cancel</button>
+        </form>
+      )}
+      {exporting && (
+        <form onSubmit={doExport} className="notice" style={{ marginTop: 12 }} data-testid="project-export-form">
+          <p>
+            Export <b>{exporting.name}</b> as a project file. Identity credentials, session macros, upstream proxy
+            passwords and workflow secrets are left out unless you ask for them. <b>Recorded traffic is never changed</b>:
+            a cookie or token in a captured request is in the file either way, so treat the file as sensitive.
+          </p>
+          <label style={{ display: "block", margin: "6px 0" }}>
+            <input type="checkbox" checked={exporting.secrets} onChange={(e) => setExporting({ ...exporting, secrets: e.target.checked })} data-testid="project-export-secrets" />{" "}
+            Include credentials (needs a second sign-in: you will be asked to sign in again)
+          </label>
+          <label style={{ display: "block", margin: "6px 0" }}>
+            <input type="checkbox" checked={exporting.seal} onChange={(e) => setExporting({ ...exporting, seal: e.target.checked })} data-testid="project-export-seal" />{" "}
+            Seal the file with a passphrase (a .pmlock; unlock it with <span className="mono">proxymind project unlock</span>)
+          </label>
+          {exporting.seal && (
+            <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap" }}>
+              <Field label="Passphrase (12+ characters)" value={exporting.pass} onChange={(pass) => setExporting({ ...exporting, pass })} type="password" autoComplete="new-password" testid="project-export-pass" />
+              <Field label="Repeat it" value={exporting.again} onChange={(again) => setExporting({ ...exporting, again })} type="password" autoComplete="new-password" testid="project-export-again" />
+            </div>
+          )}
+          <p className="small muted">The signed checkpoint of the project's audit log is saved beside the file, so the receiver can check the log up to this export.</p>
+          <div className="row">
+            <button className="btn primary" type="submit" disabled={busy || (exporting.seal && (exporting.pass.length < 12 || exporting.pass !== exporting.again))} data-testid="project-export-go">Export</button>
+            <button className="btn" type="button" onClick={() => setExporting(null)}>Cancel</button>
+          </div>
+        </form>
+      )}
+      {sealing && (
+        <form onSubmit={doSeal} className="notice" style={{ marginTop: 12 }} data-testid="project-seal-form">
+          <p>
+            Sealing <b>{sealing.name}</b> archives it for everyone, replaces its file with a passphrase-protected one and
+            removes its backups (they are plaintext copies). Nothing on the server keeps the passphrase: <b>if you lose it
+            the project cannot be opened again</b>. This protects a stolen disk, not a running server.
+          </p>
+          <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap" }}>
+            <Field label="Passphrase (12+ characters)" value={sealing.pass} onChange={(pass) => setSealing({ ...sealing, pass })} type="password" autoComplete="new-password" testid="project-seal-pass" />
+            <Field label="Repeat it" value={sealing.again} onChange={(again) => setSealing({ ...sealing, again })} type="password" autoComplete="new-password" testid="project-seal-again" />
+            <button className="btn bad" type="submit" disabled={busy || sealing.pass.length < 12 || sealing.pass !== sealing.again} data-testid="project-seal-go">Seal the project</button>
+            <button className="btn" type="button" onClick={() => setSealing(null)}>Cancel</button>
+          </div>
+        </form>
+      )}
+      {unsealing && (
+        <form onSubmit={doUnseal} className="notice" style={{ marginTop: 12 }} data-testid="project-unseal-form">
+          <p>Unsealing <b>{unsealing.name}</b> decrypts its file and checks it; the project is then archived until you unarchive it.</p>
+          <div className="row" style={{ alignItems: "flex-end" }}>
+            <Field label="Passphrase" value={unsealing.pass} onChange={(pass) => setUnsealing({ ...unsealing, pass })} type="password" autoComplete="current-password" testid="project-unseal-pass" />
+            <button className="btn primary" type="submit" disabled={busy || !unsealing.pass} data-testid="project-unseal-go">Unseal</button>
+            <button className="btn" type="button" onClick={() => setUnsealing(null)}>Cancel</button>
+          </div>
         </form>
       )}
       {deleting && (

@@ -18,6 +18,10 @@ async fn crawls_then_audits_with_progress() {
         url: format!("{url}/"),
         max_pages: Some(20),
         checks: vec!["reflected_input".into(), "sql_error".into()],
+        // Links only, on every machine: without this the crawl runs in headless Chromium wherever one is installed
+        // (a loaded machine can fail to start it, and the task then ends `Failed`), and CI's Rust job has none.
+        // Browser crawls have their own tests in `crawl.rs`; this one is about crawl-then-audit progress.
+        browser: Some(false),
         ..Default::default()
     };
     let started = s.scan_task_start(&human, req).unwrap();

@@ -40,6 +40,13 @@ use crate::project::{self, Addressing, ProjectCtx};
 /// A sign-in younger than this counts as "fresh" for sensitive actions (ADR-0022).
 pub const FRESH_LOGIN: Duration = Duration::from_secs(600);
 
+/// Exporting a project **with its secrets** needs a second sign-in (ADR-0023 section 3, question 4): a sign-in made
+/// after the request that asked for it, no older than this when the export is made.
+pub const SECRETS_SIGN_IN: Duration = Duration::from_secs(300);
+
+/// How long the request that asked for an export with secrets stays open for its second sign-in.
+pub const SECRETS_ARMED: Duration = Duration::from_secs(900);
+
 /// The idle expiry is only moved forward when the session was last used this long ago, so a busy page does not
 /// write to `server.db` on every request.
 const TOUCH_EVERY: i64 = 30;
@@ -68,12 +75,35 @@ pub struct ServerMode {
     pub(crate) oidc: crate::oidc_http::OidcRuntime,
     /// What the egress floor needs beside the saved settings (ADR-0023): see [`ServerMode::with_egress`].
     pub egress: crate::egress_api::EgressRuntime,
+    /// Exports with secrets that were asked for and wait for a second sign-in: `(user id, project id)` -> when
+    /// (server clock, seconds). In memory: a restart simply asks again.
+    secrets_armed: parking_lot::Mutex<std::collections::HashMap<(String, String), i64>>,
+}
+
+/// The answer to "may this person export the project with its secrets now?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecondSignIn {
+    /// A sign-in after the request, still recent: go ahead (the request is used up).
+    Granted,
+    /// The request was only now recorded: sign in again, then repeat it.
+    Armed,
+    /// A request is open already but this session did not sign in after it, or its sign-in is too old.
+    Waiting,
 }
 
 impl ServerMode {
     pub fn new(accounts: Arc<Accounts>, clock: Arc<dyn Clock>, project_id: String, plan: ListenPlan) -> Self {
         let passkey_rp = plan.passkey_rp();
-        Self { accounts, clock, project_id, plan, passkey_rp, oidc: Default::default(), egress: Default::default() }
+        Self {
+            accounts,
+            clock,
+            project_id,
+            plan,
+            passkey_rp,
+            oidc: Default::default(),
+            egress: Default::default(),
+            secrets_armed: Default::default(),
+        }
     }
 
     /// A server with a catalogue of projects (`proxymind serve`): no project of its own.
@@ -125,6 +155,35 @@ impl ServerMode {
         tokio::task::spawn_blocking(move || f(&acc))
             .await
             .map_err(|_| AccountError::Internal("a background task failed".into()))
+    }
+
+    /// The second sign-in an export with secrets needs. The first call (the person is signed in freshly, the caller
+    /// checked) records the request and says [`SecondSignIn::Armed`]; the person signs in again, which makes a new
+    /// session whose `authenticated_at` is after it; the repeated request then finds that sign-in no older than
+    /// [`SECRETS_SIGN_IN`] and the request no older than [`SECRETS_ARMED`], uses the request up and is
+    /// [`SecondSignIn::Granted`]. A request nobody follows up expires. The same sign-in can never grant it.
+    pub(crate) fn second_sign_in(&self, user: &str, project: &str, session: &SessionInfo) -> SecondSignIn {
+        let now = self.clock.now();
+        let key = (user.to_string(), project.to_string());
+        let mut open = self.secrets_armed.lock();
+        let armed = i64::try_from(SECRETS_ARMED.as_secs()).unwrap_or(900);
+        open.retain(|_, at| now.saturating_sub(*at) <= armed);
+        match open.get(&key).copied() {
+            None => {
+                open.insert(key, now);
+                SecondSignIn::Armed
+            }
+            Some(at) => {
+                let recent = now.saturating_sub(session.authenticated_at)
+                    <= i64::try_from(SECRETS_SIGN_IN.as_secs()).unwrap_or(300);
+                if session.authenticated_at > at && recent {
+                    open.remove(&key);
+                    SecondSignIn::Granted
+                } else {
+                    SecondSignIn::Waiting
+                }
+            }
+        }
     }
 
     pub(crate) fn fresh(&self, session: &SessionInfo) -> bool {
@@ -640,7 +699,7 @@ fn busy(code: &'static str, msg: &str) -> Response {
 /// deleted, unknown) is the uniform 404, as it is on every other route.
 async fn closed_project_ok(st: &AppState, id: &str) -> bool {
     match &st.host {
-        Some(host) => host.lifecycle_state(id).await.is_some_and(|s| s == "active" || s == "archived"),
+        Some(host) => host.lifecycle_state(id).await.is_some_and(|s| project::CLOSED_STATES.contains(&s.as_str())),
         None => false,
     }
 }

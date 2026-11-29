@@ -236,6 +236,11 @@ async fn rest_rows(server: &Server) -> Vec<(String, [bool; 6])> {
             ("POST", "/api/v1/projects") => Some(json!({ "name": "matrix", "roe": "not: [valid" })),
             ("PATCH", "/api/v1/project") => Some(json!({ "name": "" })),
             ("POST", "/api/v1/project/archive") => Some(json!({ "confirm": false })),
+            // Whole-file export, seal and unseal (ADR-0023 step 5): bodies that parse and are then refused (a passphrase
+            // that is too short, no confirmation), so the role decides and nothing is exported, sealed or opened.
+            ("POST", "/api/v1/project/export") => Some(json!({ "passphrase": "short" })),
+            ("POST", "/api/v1/project/seal") => Some(json!({ "passphrase": "short", "confirm": false })),
+            ("POST", "/api/v1/project/unseal") => Some(json!({ "passphrase": "short" })),
             ("DELETE", "/api/v1/project") => Some(json!({ "confirm_name": "" })),
             ("PUT", "/api/v1/admin/projects/{id}/quota") => Some(json!({ "max_bytes": 1 })),
             // A body that parses and then fails validation (the issuer), so the role is what decides and nothing is made.

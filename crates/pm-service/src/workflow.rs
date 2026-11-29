@@ -757,12 +757,12 @@ fn only_refs(v: &str) -> bool {
     RE.get_or_init(|| regex::Regex::new(r"^\s*(?:[A-Za-z]+ )?\{\{[^{}]+\}\}\s*$").expect("valid regex")).is_match(v)
 }
 
-fn mask(v: &str) -> String {
+pub(crate) fn mask(v: &str) -> String {
     if only_refs(v) { v.to_string() } else { "[hidden]".into() }
 }
 
 /// A request template with its header values, query values and body hidden, for agents: login steps hold passwords.
-fn mask_raw(raw: &str) -> String {
+pub(crate) fn mask_raw(raw: &str) -> String {
     let (head, body) = match raw.find("\n\n").map(|i| (i, 2)).or_else(|| raw.find("\r\n\r\n").map(|i| (i, 4))) {
         Some((i, n)) => (&raw[..i], &raw[i + n..]),
         None => (raw, ""),

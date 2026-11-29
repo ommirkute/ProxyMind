@@ -139,6 +139,8 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         ("POST", "/project/trust") => Needs(Perm::ProjectTrust),
         ("PATCH", "/project") | ("POST", "/project/archive" | "/project/unarchive") => Needs(Perm::ProjectArchive),
         ("DELETE", "/project") => Needs(Perm::ProjectDelete),
+        ("POST", "/project/export") => Needs(Perm::ProjectExport),
+        ("POST", "/project/seal" | "/project/unseal") => Needs(Perm::ProjectSeal),
         ("PUT", "/plugins/{name}") | ("POST", "/plugins/{name}/accept") | ("GET", "/plugins/{name}/panels/{panel}") => {
             Needs(Perm::PluginsManage)
         }

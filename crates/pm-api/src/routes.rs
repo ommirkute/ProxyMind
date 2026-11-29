@@ -37,6 +37,7 @@ use crate::auth_api::{
     auth_user_disable, auth_user_enable, auth_user_reset_second_factor, auth_users,
 };
 use crate::egress_api::{egress_get, egress_set};
+use crate::export_api::{project_export, project_seal, project_unseal};
 use crate::lifecycle_api::{
     admin_project_quota, admin_project_suspend, admin_project_unsuspend, admin_projects, project_archive,
     project_delete, project_rename, project_unarchive, projects_create,
@@ -309,6 +310,10 @@ pub fn project_api() -> Router<AppState> {
         .route("/project", axum::routing::patch(project_rename).delete(project_delete))
         .route("/project/archive", post(project_archive))
         .route("/project/unarchive", post(project_unarchive))
+        // Whole-file export, seal and unseal (ADR-0023 step 5). Seal and unseal work on a project that is not open.
+        .route("/project/export", post(project_export))
+        .route("/project/seal", post(project_seal))
+        .route("/project/unseal", post(project_unseal))
         .route("/findings/{id}/issue", post(finding_issue))
         .route("/assistant", get(assistant_state))
         .route("/assistant/config", axum::routing::put(assistant_config))

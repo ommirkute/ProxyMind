@@ -149,6 +149,8 @@ fn roles_narrow_and_never_widen() {
             "ProjectsCreate",
             "ProjectArchive",
             "ProjectDelete",
+            "ProjectExport",
+            "ProjectSeal",
         ]
     );
 }

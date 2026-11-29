@@ -115,11 +115,11 @@ pub struct ProjectQuotaBody {
     pub max_bytes: i64,
 }
 
-fn host(st: &AppState) -> Result<&std::sync::Arc<ProjectHost>, AuthError> {
+pub(crate) fn host(st: &AppState) -> Result<&std::sync::Arc<ProjectHost>, AuthError> {
     st.host.as_ref().ok_or_else(|| AuthError::new(StatusCode::NOT_FOUND, "not_server_mode", "not a project server"))
 }
 
-fn not_found() -> AuthError {
+pub(crate) fn not_found() -> AuthError {
     AuthError::new(StatusCode::NOT_FOUND, "project_not_found", "project not found")
 }
 
@@ -134,7 +134,7 @@ fn admin(me: &Me) -> Result<&AuthContext, AuthError> {
 
 /// What a lifecycle act on a project needs of the caller: a person signed in (never a token), who is an owner of the
 /// project, with a recent sign-in. `perm` is the access-table entry the role is checked against.
-fn owner(sm: &ServerMode, me: &Me, id: &str, perm: Perm) -> Result<String, AuthError> {
+pub(crate) fn owner(sm: &ServerMode, me: &Me, id: &str, perm: Perm) -> Result<String, AuthError> {
     let c = signed_in(me)?;
     let role = c.memberships.iter().find(|m| m.project_id == id).map(|m| m.role);
     if role.is_none() {
@@ -147,7 +147,7 @@ fn owner(sm: &ServerMode, me: &Me, id: &str, perm: Perm) -> Result<String, AuthE
     Ok(c.user.id.clone())
 }
 
-fn failed(e: impl std::fmt::Display) -> AuthError {
+pub(crate) fn failed(e: impl std::fmt::Display) -> AuthError {
     AuthError::new(StatusCode::BAD_REQUEST, "invalid_input", e.to_string())
 }
 
@@ -161,7 +161,7 @@ fn account_error(e: AccountError) -> AuthError {
     }
 }
 
-fn project_view(p: Project, role: Role, default: bool) -> ProjectView {
+pub(crate) fn project_view(p: Project, role: Role, default: bool) -> ProjectView {
     ProjectView {
         role: role_name(crate::server_mode::access_role(role)),
         default,
@@ -406,6 +406,7 @@ pub(crate) fn is_lifecycle_route(method: &str, path: &str) -> bool {
         ("PATCH", "/api/v1/project")
             | ("DELETE", "/api/v1/project")
             | ("POST", "/api/v1/project/archive" | "/api/v1/project/unarchive")
+            | ("POST", "/api/v1/project/export" | "/api/v1/project/seal" | "/api/v1/project/unseal")
             | ("POST", "/api/v1/projects")
     ) || path.strip_prefix("/api/v1/admin/projects").is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }

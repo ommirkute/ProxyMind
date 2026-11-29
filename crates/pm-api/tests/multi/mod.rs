@@ -58,6 +58,23 @@ pub enum Who {
     Nobody,
 }
 
+/// An answer read whole: status, headers (names lower-cased) and the body's bytes.
+pub struct Raw {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Raw {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).to_string()
+    }
+}
+
 pub struct Multi {
     pub port: u16,
     pub accounts: Arc<Accounts>,
@@ -205,6 +222,43 @@ impl Multi {
         let status = text.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
         (status, body)
+    }
+
+    /// One request whose answer is read whole as bytes, with its headers (names lower-cased): for downloads.
+    pub async fn call_raw(&self, who: &Who, method: &str, path: &str, body: Option<&Value>) -> Raw {
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n", self.port);
+        match who {
+            Who::Session(s) => {
+                req.push_str(&format!("Cookie: pm_session={s}\r\nX-ProxyMind: 1\r\n"));
+                req.push_str(&format!("Origin: http://127.0.0.1:{}\r\n", self.port));
+            }
+            Who::Token(t) => req.push_str(&format!("Authorization: Bearer {t}\r\n")),
+            Who::Nobody => {
+                req.push_str(&format!("X-ProxyMind: 1\r\nOrigin: http://127.0.0.1:{}\r\n", self.port));
+            }
+        }
+        let body = body.map(Value::to_string).unwrap_or_default();
+        if body.is_empty() {
+            req.push_str("Content-Length: 0\r\n");
+        } else {
+            req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&body);
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(120), s.read_to_end(&mut buf)).await;
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").map_or(buf.len(), |i| i + 4);
+        let head = String::from_utf8_lossy(&buf[..split]).to_string();
+        let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        Raw { status, headers, body: buf[split..].to_vec() }
     }
 
     /// The `Service` of an open project (opens it, and lets go of it again).

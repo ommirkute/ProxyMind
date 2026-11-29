@@ -686,6 +686,73 @@ Each step ships alone with tests and keeps single-user mode and every existing c
    bundle. Test: a round trip opens with the same data; credentials are blank without the flag; the sealed export
    fails with a wrong passphrase; the passphrase is in no log, audit detail or error; fresh sign-in is required; a
    viewer and a tester get 403 on whole-file export.
+
+   *Done 2026-11-29.* What was built, and where it differs from the text above:
+   - **What an export is.** `POST /project/export` (project scope, also `/projects/{id}/project/export`) answers with the project file itself, a
+     consistent `VACUUM INTO` copy on its own read-only connection (so it never blocks the project's writer), streamed in 64 KiB pieces and deleted
+     when the response ends or the client goes (`<server home>/exports/`, 0700, swept at start). It opens as a project anywhere (`proxymind ui
+     --project`), so a round trip needs no unpacking and there is **no archive format**: the stored-ZIP writer of `pm-tools` builds in memory and is
+     capped at 512 MiB, which a 10 GiB project does not fit. "The bundle" is the file plus the checkpoint that travels beside it: the response header
+     `X-ProxyMind-Checkpoint` (base64 of the checkpoint JSON), `X-ProxyMind-Export-SHA256` (of the bytes sent) and `X-ProxyMind-Export-Secrets` and
+     `-Sealed`; the UI saves the checkpoint as `<name>.checkpoint.json` next to the download. Only an active (open) project can be exported; one
+     export, seal or unseal at a time per project (`409 operation_in_progress`); room for the copies above the free-disk watermark is checked first
+     (`507 disk_low`).
+   - **The checkpoint.** The export is written into the project's own chain first (`project_exported`, or `project_exported_with_secrets`, with
+     `{"secrets": .., "sealed": ..}` and never a passphrase), then a signed checkpoint of the chain is stored, then the file is copied. So the file
+     carries the chain up to its own export and a signed checkpoint that covers it (in `audit_checkpoints`, the signer's public key inside it), and the
+     header is the copy that is not inside a file whose writer can delete it (F-6 (b)). `verify_audit_report` with the project's key and the header's
+     checkpoint passes on the exported file (tested). The security log has `project_exported`, `project_exported_with_secrets` and
+     `project_export_secrets_armed`; a failed export leaves `project_export_failed` in the chain.
+   - **What is scrubbed** (`pm_service::scrub_secrets`, on a private temporary copy; the live project is never touched; the file that is sent is a
+     second `VACUUM INTO` of the scrubbed copy, so no free page holds a secret): test identities' cookie and header values (blank) and their login
+     steps' and health checks' requests and set-header values (hidden as an agent sees them: `[hidden]`, variable references kept); session macros'
+     requests and rules' set values; upstream proxy passwords (blank); workflow request templates and edit and transform values (as `Workflow::for_agent`).
+     The list is a little longer than section 3's (workflows hold passwords in login steps, which the code says). **A setting that cannot be read is
+     emptied, not kept** (fail closed). Accounts, tokens, model keys and integration secrets are not in a project file. **Recorded traffic is not
+     changed** (ADR-0002): a cookie in a captured request is in the file either way, and the UI dialog says so. Tests grep both the rows and the raw
+     bytes of the export for each seeded secret and compare the recorded exchanges byte for byte (invalid UTF-8 included).
+   - **The second fresh sign-in.** Owner (`Perm::ProjectExport`, people only, so a token gets `403 token_not_allowed`; a tester and a viewer get `403`
+     from the role check before anything else) with a sign-in within ten minutes, as for every lifecycle act. **With `secrets: true`** the first request is
+     only recorded (`ServerMode::second_sign_in`: `(user, project)` -> time, in memory, security-log entry `project_export_secrets_armed`) and answers
+     `403 second_sign_in_required`; the owner signs in again (a new session: `authenticated_at` after the request, which the same sign-in can never
+     satisfy, a sign-in made before it neither) and repeats it within fifteen minutes (`SECRETS_ARMED`) while that sign-in is no older than five
+     (`SECRETS_SIGN_IN`); the request is then used up (the next export with secrets asks again). A request nobody follows up expires and is made again. The
+     UI treats `second_sign_in_required` like `fresh_login_required`: it opens the sign-in dialog and repeats the request once.
+   - **Sealed export.** `passphrase` in the body (12 characters at least) seals the file with `pm-vault` as it is (Argon2id 64 MiB x 3 passes, ChaCha20-Poly1305
+     in 1 MiB chunks, authenticated header): the download is a `.pmlock` that `proxymind project unlock` opens, and a wrong passphrase, a cut file or a
+     changed byte fails with the vault's one error. The derivation runs inside one of the accounts' hashing slots (`Accounts::with_hash_slot`: the same cap and
+     queue limit as a sign-in, `429` when full). `Passphrase` (pm-api `host.rs`) has no `Debug` text, overwrites its bytes when dropped and a deserializer that
+     says only "the passphrase must be text" (a number sent as a passphrase is not echoed back); it is in no audit record (`sealed: true` only), security-log
+     entry, log line or error. `tests/export.rs` greps the security log, the project's audit records and rows, every answer and **every tracing line the
+     test binary emitted** for the right and the wrong passphrase.
+   - **Seal at rest and unseal** (`POST /project/seal` with `{passphrase, confirm: true}`, `POST /project/unseal` with `{passphrase}`; `Perm::ProjectSeal`,
+     owner, people only, fresh sign-in; both are closed routes taking a `ProjectRef`, and **`CLOSED_STATES` is now active, archived and sealed**, so the
+     role is checked first and the handler says `409 project_state`). The server **does not hold the key**: the passphrase is supplied for each seal and
+     unseal and used for the one derivation, so a sealed project is closed for good until an owner unseals it, whatever happens to the process (close,
+     idle close, restart: nothing opens a project whose row is not `active`). Sealing archives an active project first (it closes; the host's gate is held
+     for the file work), seals a snapshot to `project.pmlock.partial`, **opens it again with the passphrase to prove it decrypts**, renames it into place,
+     marks the row `sealed` (an `archived -> sealed` transition, `Accounts::seal_project`, with its security-log record and chain note), and only then
+     removes the plaintext file, its log and **every backup of the project** (backups are plaintext copies; a sealed project is left out of the daily backups).
+     Unsealing decrypts to `project.pmproj.unsealing`, checks it (`pm_store::verify_project_file`: opens read-only, schema not newer than this build,
+     `quick_check`, the file's own `project_id` is this project's), renames it into place, marks the row `archived` and removes the `.pmlock`. Five wrong
+     passphrases in a quarter of an hour stop further tries for that project (`429`). There are no `sealing` or `unsealing` states: the sealed file is
+     complete and checked before the row changes, so `Lifecycle::settle_sealed` (run at every start, when nothing can be in progress) finishes any stop
+     from the files alone: a `sealed` row with plaintext beside its `.pmlock` loses the plaintext; a non-sealed project with a `.pmlock` beside its plaintext
+     loses the `.pmlock`; `.partial`, `.unsealing` and snapshot leftovers go. **A sealed project cannot be deleted** (unseal it first: `409`); it is listed
+     with state `sealed`, owners see Unseal. What it does not do: the project's `home/` (model keys, integration secrets, the evidence key) stays plaintext, and
+     the sealed file is a stolen-disk protection, not a running server's (transparent encryption is still Phase 4.3).
+   - **Not done here, and where the ADR places it:** import of an export (step 6; `proxymind project unlock` and a copy of the file are how an export opens
+     today); console commands for export, seal and unseal (the ADR asks for none; the console has `restore`, `suspend` and the rest); a redacted whole-project
+     file (the ADR refuses it); the project switcher and the export of an archived or suspended project (an administrator cannot export at all, as
+     section 3 says; the owner exports an active project, or unarchives it first).
+   - **Tests.** `pm-api/tests/export.rs` (nine: a scrubbed export opens with the same data byte for byte, no credential in rows or bytes, chain and checkpoint
+     verify, the live project keeps its credentials, the temporary file is removed; a setting that cannot be read is emptied; the second sign-in in every
+     case (same sign-in, an earlier one, a stale request, a stale sign-in, used up); viewer, tester, token, stranger, administrator and stale sign-in refused
+     with no record; sealed export opens only with its passphrase and the passphrase is nowhere; one export at a time and the disk watermark; seal at rest
+     and unseal with the same data, wrong passphrase, fresh sign-in, tester and token refused; five wrong passphrases stop the tries; a start after a stop in
+     the middle settles the files), `pm-service/tests/export.rs`, `pm-accounts` lifecycle tests for `sealed`, the access table, the access matrix and the
+     isolation matrix with the three new routes, `project_scope.rs` (four closed routes), and `ui/tests/e2e-server.mjs` (export, sealed export, seal, wrong
+     and right passphrase).
 6. **Import by rebuild (F-24).** Section 8. Test: a corpus of hostile files (extra trigger, view, virtual table, wrong
    schema for the version, page count lie, a blob that decompresses huge, another project's `project_id`, a forged
    `created_by`, a `0.0.0.0` listener, enabled schedules and triggers, an absurd assistant `base_url`) is rejected or

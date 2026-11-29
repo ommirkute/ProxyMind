@@ -3334,6 +3334,20 @@ export interface ProjectDeleteBody {
   confirm_name: string;
 }
 
+export interface ProjectExportBody {
+  /**
+   * Seal the file under this passphrase (at least 12 characters; Argon2id and ChaCha20-Poly1305): the download is a
+   * `.pmlock`. Sent in the body over TLS, held for the key derivation, never stored or logged.
+   */
+  passphrase?: string | null;
+  /**
+   * Keep the credentials (identities, session macros, upstream proxy passwords, workflow secrets) in the file. Needs a
+   * second sign-in: the first request answers `403 second_sign_in_required`; sign in again and repeat it. Recorded
+   * traffic is never changed, so a cookie in a captured request is in the file either way.
+   */
+  secrets?: boolean;
+}
+
 export interface ProjectQuotaBody {
   /** The new storage quota in bytes (more than zero). */
   max_bytes: number;
@@ -3343,9 +3357,27 @@ export interface ProjectRenameBody {
   name: string;
 }
 
+export interface ProjectSealBody {
+  /**
+   * Must be `true`: sealing archives the project for everyone (its schedules stop, nothing opens it) and removes its
+   * backups, which are plaintext copies.
+   */
+  confirm: boolean;
+  /**
+   * The passphrase to seal the project's file under (at least 12 characters). Nothing stores it: lose it and the
+   * project cannot be opened again.
+   */
+  passphrase: string;
+}
+
 export interface ProjectSuspendBody {
   /** Why (it goes into the security log and the project's chain). */
   reason?: string | null;
+}
+
+export interface ProjectUnsealBody {
+  /** The passphrase the project was sealed with. */
+  passphrase: string;
 }
 
 /** What `GET /projects` says about a project. */

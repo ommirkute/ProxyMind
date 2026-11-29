@@ -304,6 +304,12 @@ perms! {
     ProjectArchive,
     /// Delete a project: it goes to the server's trash for a few days, then goes for good with its backups.
     ProjectDelete,
+    /// Export the whole project file (ADR-0023 step 5): a consistent copy with credentials scrubbed, or with them (a
+    /// second sign-in), or sealed under a passphrase. A viewer reads redacted reports and a tester keeps HAR, cURL, the
+    /// evidence pack and the regression zip: the file itself is the owner's.
+    ProjectExport,
+    /// Seal the project at rest (its file becomes a `.pmlock`) and unseal it again (ADR-0023 step 5).
+    ProjectSeal,
 }
 
 impl Perm {
@@ -583,6 +589,18 @@ impl Perm {
                 true,
                 "Delete the project: it goes to the server's trash, and is removed with its backups when the trash expires",
                 "only a person who owns the project can delete it",
+            ),
+            Perm::ProjectExport => rule(
+                OWNER,
+                true,
+                "Export the whole project file: scrubbed of credentials, with them (a second sign-in) or sealed under a passphrase",
+                "only a person who owns the project can export its file",
+            ),
+            Perm::ProjectSeal => rule(
+                OWNER,
+                true,
+                "Seal the project at rest (its file becomes a passphrase-protected .pmlock) and unseal it (fresh sign-in)",
+                "only a person who owns the project can seal or unseal it",
             ),
         }
     }
