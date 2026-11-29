@@ -387,6 +387,73 @@ pub trait Egress: Send + Sync {
     fn check_addrs(&self, addrs: &[IpAddr]) -> std::result::Result<(), String>;
     /// Whether this host may serve as an upstream proxy.
     fn check_upstream(&self, host: &str) -> std::result::Result<(), String>;
+    /// Takes one slot of the server's cap on outbound connections (ADR-0023, `max_outbound_connections`), held until
+    /// the returned value is dropped, which happens when the connection is. `Err`: the cap is reached, with the
+    /// reason to show. No cap (the default): `Ok(None)`.
+    fn open_connection(&self) -> std::result::Result<Option<ConnectionSlot>, String> {
+        Ok(None)
+    }
+}
+
+/// A held slot of the outbound connection cap; dropping it gives the slot back.
+pub type ConnectionSlot = Box<dyn std::any::Any + Send + Sync>;
+
+/// A connection that holds a [`ConnectionSlot`] for as long as it lives.
+pub(crate) struct Slotted<T> {
+    io: T,
+    _slot: ConnectionSlot,
+}
+
+impl<T> Slotted<T> {
+    pub(crate) fn new(io: T, slot: ConnectionSlot) -> Self {
+        Self { io, _slot: slot }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Slotted<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Slotted<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
 }
 
 /// A shared, replaceable [`Egress`]: `Sender`s made from one `Network` (the service's, the proxy's, the integration

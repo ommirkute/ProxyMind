@@ -60,6 +60,27 @@ export type ActiveScanResult =
       status: "denied";
     };
 
+/** What an administrator sees of a project: metadata, never content. */
+export interface AdminProjectView {
+  created_at: number;
+  /** The project the legacy `/api/v1/<route>` form answers for. */
+  default: boolean;
+  id: string;
+  last_activity: number | null;
+  last_backup_at: number | null;
+  /** The project's storage quota in bytes. */
+  max_bytes: number;
+  name: string;
+  /** The usernames of the project's active owners. */
+  owners: string[];
+  /** 0 under 90% of the quota, 1 at or over 90%, 2 at the quota (recording and writes stopped). */
+  quota_level: number;
+  /** Bytes the project's file takes (cached when it was last open). */
+  size_bytes: number;
+  /** `active`, `archived`, `suspended`, `deleting` or `deleted` (in the trash). */
+  state: string;
+}
+
 export interface AiScan {
   /** The agent acting for this scan (`agent:ai-scan-<id>`). */
   actor: string;
@@ -3289,6 +3310,44 @@ export interface ProbesQuery {
   limit?: number | null;
 }
 
+export interface ProjectArchiveBody {
+  /** Must be `true`: archiving stops the project's schedules and closes it for everyone until it is unarchived. */
+  confirm: boolean;
+}
+
+export interface ProjectCreateBody {
+  /** The project's storage quota in bytes; the server's default (10 GiB) when left out. */
+  max_bytes?: number | null;
+  /** The project's display name (1 to 120 characters). */
+  name: string;
+  /** The username of the project's first owner; an administrator who leaves it out owns the project themselves. */
+  owner?: string | null;
+  /**
+   * The rules of engagement (YAML) the project starts with. Required: a project without them has no scope, and
+   * nothing may be sent. It needs at least one `include`.
+   */
+  roe: string;
+}
+
+export interface ProjectDeleteBody {
+  /** The project's name, typed to confirm. */
+  confirm_name: string;
+}
+
+export interface ProjectQuotaBody {
+  /** The new storage quota in bytes (more than zero). */
+  max_bytes: number;
+}
+
+export interface ProjectRenameBody {
+  name: string;
+}
+
+export interface ProjectSuspendBody {
+  /** Why (it goes into the security log and the project's chain). */
+  reason?: string | null;
+}
+
 /** What `GET /projects` says about a project. */
 export interface ProjectView {
   /** The project the legacy `/api/v1/<route>` form answers for. */
@@ -3297,6 +3356,8 @@ export interface ProjectView {
   /** The id to use in `/api/v1/projects/{project_id}/...`. */
   id: string;
   last_activity: number | null;
+  /** The size the project's file may reach (its storage quota, in bytes); 0 when there is none (single-user mode). */
+  max_bytes: number;
   /** The engagement's name, or the file's name. */
   name: string;
   /** The caller's role on it: `owner`, `tester` or `viewer`. */

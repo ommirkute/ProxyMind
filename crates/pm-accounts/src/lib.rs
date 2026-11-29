@@ -37,6 +37,7 @@ mod clock;
 mod egress;
 mod error;
 mod key;
+mod lifecycle;
 mod login;
 mod migrations;
 mod model;
@@ -65,6 +66,7 @@ mod tests;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::{AccountError, Result};
 pub use key::{KeyPurpose, ServerKey};
+pub use lifecycle::{AdminProject, ChainNote};
 pub use model::{
     ClientInfo, InviteInfo, LoginStep, LoginSuccess, Membership, NewInvite, NewSession, Role, SecurityEvent,
     SessionInfo, SetupToken, TotpEnrolment, User, UserStatus,

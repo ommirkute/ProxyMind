@@ -22,7 +22,8 @@ pub mod race;
 
 pub use h2send::StreamedResponse;
 pub use net::{
-    ClientCert, Egress, EgressHandle, HostOverride, NetConfig, Network, ProxyKind, UpstreamProxy, UpstreamRule, Via,
+    ClientCert, ConnectionSlot, Egress, EgressHandle, HostOverride, NetConfig, Network, ProxyKind, UpstreamProxy,
+    UpstreamRule, Via,
 };
 
 const READ_CHUNK: usize = 16 * 1024;
@@ -319,15 +320,18 @@ pub struct Sender {
 
 impl Sender {
     pub fn new(verify_upstream: bool) -> Result<Self> {
+        // The sender's own network and its egress handle are one: whatever a service attaches to
+        // `sender.network()` (the floor, the connection cap) is what this sender's connections are held to.
+        let net = Network::default();
         Ok(Self {
             tls: TlsConnector::from(pm_tls::upstream_client_config(verify_upstream)?),
             verify: verify_upstream,
-            net: Network::default(),
+            egress: net.egress_handle(),
+            net,
             connect_timeout: Duration::from_secs(15),
             read_timeout: Duration::from_secs(60),
             h3_max_body: h3send::MAX_BODY,
             pool: std::sync::Arc::default(),
-            egress: EgressHandle::default(),
         })
     }
 
@@ -456,6 +460,11 @@ impl Sender {
         if let Some(e) = &egress {
             e.check_host(&ep.host).map_err(|why| anyhow!("refused before connecting: {why}"))?;
         }
+        // The server's cap on outbound connections (a slot is held for as long as the connection lives).
+        let slot = match &egress {
+            Some(e) => e.open_connection().map_err(|why| anyhow!("refused before connecting: {why}"))?,
+            None => None,
+        };
         // A hostname override replaces DNS (for SOCKS5 too: the proxy gets the address).
         let pinned = self.net.address_for(&ep.host).or(ep.pin);
         let remote_dns = pinned.is_none()
@@ -576,9 +585,15 @@ impl Sender {
                 .context("TLS handshake timed out")?
                 .context("TLS handshake with server")?;
             let negotiated = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-            Ok((Box::new(tls), negotiated))
+            match slot {
+                Some(slot) => Ok((Box::new(net::Slotted::new(tls, slot)), negotiated)),
+                None => Ok((Box::new(tls), negotiated)),
+            }
         } else {
-            Ok((Box::new(tcp), None))
+            match slot {
+                Some(slot) => Ok((Box::new(net::Slotted::new(tcp, slot)), None)),
+                None => Ok((Box::new(tcp), None)),
+            }
         }
     }
 

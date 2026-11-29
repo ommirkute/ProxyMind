@@ -42,7 +42,8 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         | ("POST", "/tools/request-transform" | "/tools/token-analyzer") => Needs(Perm::Info),
         // Account endpoints, the project list and the MCP endpoint: their handlers decide.
         (_, t) if t.starts_with("/auth/") && !t.starts_with("/auth/members") => Open,
-        ("GET", "/projects") => Open,
+        ("GET" | "POST", "/projects") => Open,
+        (_, t) if t.starts_with("/admin/projects") => Open,
         ("POST", "/mcp") => Open,
         (_, "/auth/members" | "/auth/members/{user_id}") => Needs(Perm::MembersManage),
 
@@ -136,6 +137,8 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         ("PUT" | "DELETE", "/devices/{addr}") => Needs(Perm::DevicesWrite),
         ("PUT", "/update") | ("POST", "/update/check") => Needs(Perm::UpdateSettings),
         ("POST", "/project/trust") => Needs(Perm::ProjectTrust),
+        ("PATCH", "/project") | ("POST", "/project/archive" | "/project/unarchive") => Needs(Perm::ProjectArchive),
+        ("DELETE", "/project") => Needs(Perm::ProjectDelete),
         ("PUT", "/plugins/{name}") | ("POST", "/plugins/{name}/accept") | ("GET", "/plugins/{name}/panels/{panel}") => {
             Needs(Perm::PluginsManage)
         }

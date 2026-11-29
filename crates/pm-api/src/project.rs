@@ -77,6 +77,11 @@ impl ProjectCtx {
         }
     }
 
+    /// Whether the project is being archived, suspended or deleted (an event stream then ends).
+    pub(crate) fn retired(&self) -> bool {
+        self.lease.as_ref().is_some_and(|l| l.retired())
+    }
+
     /// A slot for one more event stream on this project, `None` when the project's limit is reached.
     pub(crate) fn stream_slot(&self) -> Option<Option<StreamSlot>> {
         match &self.lease {
@@ -105,6 +110,39 @@ impl<S: Send + Sync> FromRequestParts<S> for ProjectCtx {
                 .into_response()
         })
     }
+}
+
+/// The project a lifecycle request addresses, for the routes that work on a project that is **not open**: unarchiving
+/// an archived project, and deleting one (the host never opens an archived project, and deleting one needs none).
+/// The guard checked the caller's membership; the handler checks the owner's role and everything else. A route that
+/// takes this does not reach the project's `Service`, so a source-scan test (`tests/project_scope.rs`) allows it only
+/// for [`CLOSED_ROUTES`].
+#[derive(Clone)]
+pub struct ProjectRef {
+    pub id: Arc<str>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ProjectRef {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        // Either the guard did not open the project (a closed route) or it did (a token's request): the id is the same.
+        if let Some(r) = parts.extensions.get::<ProjectRef>() {
+            return Ok(r.clone());
+        }
+        parts.extensions.get::<ProjectCtx>().map(|c| ProjectRef { id: c.id.clone() }).ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "no project resolved", "code": "internal" })))
+                .into_response()
+        })
+    }
+}
+
+/// The project routes that do not open the project (see [`ProjectRef`]): `(method, route as the unprefixed path)`.
+pub(crate) const CLOSED_ROUTES: [(&str, &str); 2] =
+    [("POST", "/api/v1/project/unarchive"), ("DELETE", "/api/v1/project")];
+
+pub(crate) fn is_closed_route(method: &str, path: &str) -> bool {
+    CLOSED_ROUTES.iter().any(|(m, p)| *m == method && *p == path)
 }
 
 /// Where the project API starts.
@@ -138,6 +176,10 @@ pub(crate) fn valid_id(seg: &str) -> bool {
 /// list. Must agree with `routes::server_api()` (a test compares them).
 pub(crate) fn is_server_path(path: &str) -> bool {
     if path == PROJECTS || path == "/api/v1/projects/" {
+        return true;
+    }
+    // The server administrator's view and acts on projects (ADR-0023 `/admin/projects`).
+    if path.strip_prefix("/api/v1/admin/projects").is_some_and(|r| r.is_empty() || r.starts_with('/')) {
         return true;
     }
     path.strip_prefix("/api/v1/auth")
@@ -190,9 +232,11 @@ pub(crate) struct ProjectView {
     pub size_bytes: i64,
     pub exchange_count: i64,
     pub last_activity: Option<i64>,
+    /// The size the project's file may reach (its storage quota, in bytes); 0 when there is none (single-user mode).
+    pub max_bytes: i64,
 }
 
-fn role_name(role: Role) -> &'static str {
+pub(crate) fn role_name(role: Role) -> &'static str {
     match role {
         Role::Owner => "owner",
         Role::Tester => "tester",
@@ -221,6 +265,7 @@ pub(crate) async fn projects_list(State(st): State<AppState>, me: Me) -> Json<Ve
             size_bytes: 0,
             exchange_count: 0,
             last_activity: None,
+            max_bytes: 0,
         }]);
     };
     let user = me.auth.as_ref().map(|a| a.user.id.clone()).or_else(|| me.token.as_ref().and_then(|t| t.owner.clone()));
@@ -246,6 +291,7 @@ pub(crate) async fn projects_list(State(st): State<AppState>, me: Me) -> Json<Ve
                 size_bytes: p.size_bytes,
                 exchange_count: p.exchange_count,
                 last_activity: p.last_activity,
+                max_bytes: p.max_bytes,
             })
             .collect(),
     )
@@ -290,8 +336,15 @@ mod tests {
 
     #[test]
     fn server_paths_are_the_account_endpoints_and_the_list() {
-        for p in ["/api/v1/projects", "/api/v1/auth/login", "/api/v1/auth/state", "/api/v1/auth/users", "/api/v1/auth"]
-        {
+        for p in [
+            "/api/v1/projects",
+            "/api/v1/auth/login",
+            "/api/v1/auth/state",
+            "/api/v1/auth/users",
+            "/api/v1/auth",
+            "/api/v1/admin/projects",
+            "/api/v1/admin/projects/0123456789abcdef01234567/suspend",
+        ] {
             assert!(is_server_path(p), "{p}");
         }
         for p in [
@@ -299,6 +352,9 @@ mod tests {
             "/api/v1/auth/members",
             "/api/v1/auth/members/u_1",
             "/api/v1/authx",
+            "/api/v1/administer",
+            "/api/v1/project",
+            "/api/v1/project/archive",
             "/api/v1/mcp",
             "/api/v1/tokens",
         ] {

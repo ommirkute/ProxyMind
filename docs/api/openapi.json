@@ -251,6 +251,79 @@
           }
         ]
       },
+      "AdminProjectView": {
+        "description": "What an administrator sees of a project: metadata, never content.",
+        "properties": {
+          "created_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "default": {
+            "description": "The project the legacy `/api/v1/<route>` form answers for.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_activity": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_backup_at": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_bytes": {
+            "description": "The project's storage quota in bytes.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owners": {
+            "description": "The usernames of the project's active owners.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "quota_level": {
+            "description": "0 under 90% of the quota, 1 at or over 90%, 2 at the quota (recording and writes stopped).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "size_bytes": {
+            "description": "Bytes the project's file takes (cached when it was last open).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "description": "`active`, `archived`, `suspended`, `deleting` or `deleted` (in the trash).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "state",
+          "size_bytes",
+          "max_bytes",
+          "quota_level",
+          "last_activity",
+          "created_at",
+          "last_backup_at",
+          "owners",
+          "default"
+        ],
+        "type": "object"
+      },
       "AiScan": {
         "properties": {
           "actor": {
@@ -10650,6 +10723,104 @@
         },
         "type": "object"
       },
+      "ProjectArchiveBody": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "description": "Must be `true`: archiving stops the project's schedules and closes it for everyone until it is unarchived.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "confirm"
+        ],
+        "type": "object"
+      },
+      "ProjectCreateBody": {
+        "additionalProperties": false,
+        "properties": {
+          "max_bytes": {
+            "description": "The project's storage quota in bytes; the server's default (10 GiB) when left out.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The project's display name (1 to 120 characters).",
+            "type": "string"
+          },
+          "owner": {
+            "description": "The username of the project's first owner; an administrator who leaves it out owns the project themselves.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roe": {
+            "description": "The rules of engagement (YAML) the project starts with. Required: a project without them has no scope, and\nnothing may be sent. It needs at least one `include`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "roe"
+        ],
+        "type": "object"
+      },
+      "ProjectDeleteBody": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm_name": {
+            "description": "The project's name, typed to confirm.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirm_name"
+        ],
+        "type": "object"
+      },
+      "ProjectQuotaBody": {
+        "additionalProperties": false,
+        "properties": {
+          "max_bytes": {
+            "description": "The new storage quota in bytes (more than zero).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_bytes"
+        ],
+        "type": "object"
+      },
+      "ProjectRenameBody": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "ProjectSuspendBody": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "description": "Why (it goes into the security log and the project's chain).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ProjectView": {
         "description": "What `GET /projects` says about a project.",
         "properties": {
@@ -10671,6 +10842,11 @@
               "integer",
               "null"
             ]
+          },
+          "max_bytes": {
+            "description": "The size the project's file may reach (its storage quota, in bytes); 0 when there is none (single-user mode).",
+            "format": "int64",
+            "type": "integer"
           },
           "name": {
             "description": "The engagement's name, or the file's name.",
@@ -10698,7 +10874,8 @@
           "default",
           "size_bytes",
           "exchange_count",
-          "last_activity"
+          "last_activity",
+          "max_bytes"
         ],
         "type": "object"
       },
@@ -17505,6 +17682,171 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/admin/projects": {
+      "get": {
+        "operationId": "admin_projects",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AdminProjectView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, server administrators: every project's id, name, state, size, quota, last activity and active owners. Metadata only, never content or counters. An administrator cannot read, export or delete a project through the API."
+      }
+    },
+    "/api/v1/admin/projects/{id}/quota": {
+      "put": {
+        "operationId": "admin_project_quota",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectQuotaBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, server administrators: set a project's storage quota in bytes. At 90% an event and a security-log entry; at 100% recording and writes stop (`507 storage_quota`) while reads and deletes keep working. Needs a fresh sign-in."
+      }
+    },
+    "/api/v1/admin/projects/{id}/suspend": {
+      "post": {
+        "operationId": "admin_project_suspend",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectSuspendBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, server administrators: suspend a project for an incident: the server closes it and will not open it; its members get the uniform 404. Needs a fresh sign-in; audited in the security log and the project's chain."
+      }
+    },
+    "/api/v1/admin/projects/{id}/unsuspend": {
+      "post": {
+        "operationId": "admin_project_unsuspend",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, server administrators: lift a suspension; the project returns to the state it was in (active or archived). Needs a fresh sign-in."
+      }
+    },
     "/api/v1/ai-scan": {
       "get": {
         "deprecated": true,
@@ -25206,6 +25548,124 @@
         "summary": "The data of a plugin panel."
       }
     },
+    "/api/v1/project": {
+      "delete": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/project`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "project_delete_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectDeleteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Delete the project. Owners only, people only, with a fresh sign-in, and the project's name typed in `confirm_name`. Answers 202 with the state `deleting`: the project closes, a last snapshot is taken, the deletion is written to the server's security log with the chain's last head, and the directory goes to the server's trash for `trash_days` (a server administrator can restore it at the console); at expiry the trash and every backup are removed. Works on an archived project. Server mode."
+      },
+      "patch": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/project`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "project_rename_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectRenameBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Rename the project (its display name; the file is not touched). Owners only, people only, with a fresh sign-in. Server mode; audited in the security log and the project's chain."
+      }
+    },
+    "/api/v1/project/archive": {
+      "post": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/project/archive`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "project_archive_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectArchiveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Archive the project: it closes, its schedules and triggers stop, nothing opens it, and its tokens and requests get the uniform 404 until it is unarchived; it stays listed with its state. Owners only, people only, with a fresh sign-in; `confirm: true` is required. Server mode."
+      }
+    },
     "/api/v1/project/trust": {
       "get": {
         "deprecated": true,
@@ -25274,6 +25734,36 @@
         "summary": "Trust the project's current settings in this installation: listeners start, schedules and triggers run (as the person confirming), rules and network settings apply. Pass the `digest` from the review to confirm exactly what was read. People only; audited, a refusal too."
       }
     },
+    "/api/v1/project/unarchive": {
+      "post": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/project/unarchive`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "project_unarchive_legacy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Make an archived project active again. Owners only, people only, with a fresh sign-in. Works on a project that is not open. Server mode."
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "operationId": "projects_list",
@@ -25303,6 +25793,42 @@
           }
         },
         "summary": "The projects you are a member of (the one this server serves, today) with your role and which one the legacy paths mean. Never opens a project. A token sees the project it belongs to."
+      },
+      "post": {
+        "operationId": "projects_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectCreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, server administrators: create a project and name its first owner (an existing account; the administrator by default). The rules of engagement are required (YAML with at least one `include`). Refused when the server holds its most projects or its disk is below the free-space watermark."
       }
     },
     "/api/v1/projects/{project_id}/ai-scan": {
@@ -32170,6 +32696,154 @@
         "summary": "The data of a plugin panel."
       }
     },
+    "/api/v1/projects/{project_id}/project": {
+      "delete": {
+        "operationId": "project_delete",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectDeleteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Delete the project. Owners only, people only, with a fresh sign-in, and the project's name typed in `confirm_name`. Answers 202 with the state `deleting`: the project closes, a last snapshot is taken, the deletion is written to the server's security log with the chain's last head, and the directory goes to the server's trash for `trash_days` (a server administrator can restore it at the console); at expiry the trash and every backup are removed. Works on an archived project. Server mode."
+      },
+      "patch": {
+        "operationId": "project_rename",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectRenameBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Rename the project (its display name; the file is not touched). Owners only, people only, with a fresh sign-in. Server mode; audited in the security log and the project's chain."
+      }
+    },
+    "/api/v1/projects/{project_id}/project/archive": {
+      "post": {
+        "operationId": "project_archive",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectArchiveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Archive the project: it closes, its schedules and triggers stop, nothing opens it, and its tokens and requests get the uniform 404 until it is unarchived; it stays listed with its state. Owners only, people only, with a fresh sign-in; `confirm: true` is required. Server mode."
+      }
+    },
     "/api/v1/projects/{project_id}/project/trust": {
       "get": {
         "operationId": "project_trust",
@@ -32256,6 +32930,46 @@
           }
         },
         "summary": "Trust the project's current settings in this installation: listeners start, schedules and triggers run (as the person confirming), rules and network settings apply. Pass the `digest` from the review to confirm exactly what was read. People only; audited, a refusal too."
+      }
+    },
+    "/api/v1/projects/{project_id}/project/unarchive": {
+      "post": {
+        "operationId": "project_unarchive",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Make an archived project active again. Owners only, people only, with a fresh sign-in. Works on a project that is not open. Server mode."
       }
     },
     "/api/v1/projects/{project_id}/proofs": {

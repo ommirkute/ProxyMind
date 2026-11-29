@@ -17,11 +17,11 @@ use pm_replay::{Egress, EgressHandle, Network};
 use crate::{Result, Service, ServiceError};
 
 /// The policy's floor as an [`Egress`]: read live, so `Policy::set_floor` reaches senders already running.
-struct PolicyEgress(Arc<Policy>);
+struct PolicyEgress(Arc<Policy>, Arc<crate::hosted::HostedLimits>);
 
 impl Egress for PolicyEgress {
     fn active(&self) -> bool {
-        self.0.floor().is_active()
+        self.0.floor().is_active() || self.1.connections.read().is_some()
     }
 
     fn check_host(&self, host: &str) -> std::result::Result<(), String> {
@@ -35,10 +35,24 @@ impl Egress for PolicyEgress {
     fn check_upstream(&self, host: &str) -> std::result::Result<(), String> {
         self.0.floor().check_upstream(host)
     }
+
+    fn open_connection(&self) -> std::result::Result<Option<pm_replay::ConnectionSlot>, String> {
+        let cap = self.1.connections.read().clone();
+        match cap {
+            None => Ok(None),
+            Some(pool) => match pool.try_acquire() {
+                Some(slot) => Ok(Some(Box::new(slot))),
+                None => Err(format!(
+                    "the server's limit of {} outbound connections at once is reached: retry in a moment",
+                    pool.max()
+                )),
+            },
+        }
+    }
 }
 
-pub(crate) fn attach(net: &Network, policy: &Arc<Policy>) {
-    net.egress_handle().set(Some(Arc::new(PolicyEgress(policy.clone()))));
+pub(crate) fn attach(net: &Network, policy: &Arc<Policy>, limits: &Arc<crate::hosted::HostedLimits>) {
+    net.egress_handle().set(Some(Arc::new(PolicyEgress(policy.clone(), limits.clone()))));
 }
 
 impl Service {

@@ -594,6 +594,58 @@ try {
     check((await call("GET", "/status")).status === 401, "after revoking, the token gets 401");
   });
 
+  await section("Projects: the administrator creates one, its owner renames, archives, unarchives and deletes it", async () => {
+    await go(page, "projects");
+    await page.getByTestId("projects-page").waitFor();
+    await page.getByTestId("projects-table").waitFor();
+    check((await page.getByTestId("admin-projects-table").textContent()).includes("owner"), "the administrator's table lists the projects with their owners");
+    await page.getByTestId("project-create-name").fill("E2E Project");
+    await page.getByTestId("project-create").click();
+    await page.getByTestId("project-E2E Project").waitFor();
+    await page.getByTestId("admin-project-E2E Project").waitFor();
+    check((await page.getByTestId("project-E2E Project").textContent()).includes("owner"), "the new project is listed, and the administrator who made it is its first owner");
+    await page.screenshot({ path: join(SHOTS, "server-9b-projects.png"), fullPage: true });
+    // A bad rule set is refused with the reason, and nothing is made.
+    await page.getByTestId("project-create-roe").fill("not: [valid");
+    await page.getByTestId("project-create-name").fill("Refused");
+    await page.getByTestId("project-create").click();
+    await page.getByRole("alert").waitFor();
+    check((await page.getByTestId("admin-projects-table").textContent()).includes("Refused") === false, "a project with invalid rules is not made");
+
+    // Rename.
+    await page.getByTestId("project-rename-E2E Project").click();
+    await page.getByTestId("project-rename-name").fill("E2E Renamed");
+    await page.getByTestId("project-rename-save").click();
+    await page.getByTestId("project-E2E Renamed").waitFor();
+    check(true, "the owner renames the project");
+
+    // Archive (with a confirmation) and unarchive.
+    page.once("dialog", (d) => void d.accept());
+    await page.getByTestId("project-archive-E2E Renamed").click();
+    await page.locator('[data-testid="project-E2E Renamed"] .chip:text("archived")').waitFor();
+    await page.getByTestId("project-unarchive-E2E Renamed").waitFor();
+    check(true, "an archived project stays listed with its state");
+    await page.getByTestId("project-unarchive-E2E Renamed").click();
+    await page.locator('[data-testid="project-E2E Renamed"] .chip:text("active")').waitFor();
+    check(true, "and comes back");
+
+    // Delete: the name is typed, and the button waits for it.
+    await page.getByTestId("project-delete-E2E Renamed").click();
+    await page.getByTestId("project-delete-form").waitFor();
+    check(await page.getByTestId("project-delete-confirm").isDisabled(), "delete is disabled until the name is typed");
+    await page.getByTestId("project-delete-name").fill("E2E Renamed");
+    await page.getByTestId("project-delete-confirm").click();
+    let gone = false;
+    for (let i = 0; i < 100 && !gone; i++) {
+      await page.reload();
+      await page.getByTestId("projects-page").waitFor();
+      await page.getByTestId("projects-table").waitFor();
+      gone = (await page.getByTestId("project-E2E Renamed").count()) === 0;
+      if (!gone) await sleep(150);
+    }
+    check(gone, "a deleted project leaves its owner's list");
+  });
+
   await section("Roles: a viewer reads redacted traffic, a promotion and a removal take effect without signing in again", async () => {
     const COOKIE = "SECRETCOOKIEVALUE123456";
     // History with a secret in it, imported by the owner.

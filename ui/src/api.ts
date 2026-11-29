@@ -79,7 +79,8 @@ export const api = {
   post: <T>(path: string, body?: unknown) => call<T>("POST", path, body ?? {}),
   patch: <T>(path: string, body: unknown) => call<T>("PATCH", path, body),
   put: <T>(path: string, body: unknown) => call<T>("PUT", path, body),
-  del: <T>(path: string) => call<T>("DELETE", path),
+  /** `body`: for the few DELETE routes that take one (deleting a project asks for its name). */
+  del: <T>(path: string, body?: unknown) => call<T>("DELETE", path, body),
   /** A GET whose body is text (not JSON), e.g. a rendered report. */
   text: async (path: string): Promise<string> => {
     const res = await fetch(`/api/v1${path}`, { credentials: "same-origin" });

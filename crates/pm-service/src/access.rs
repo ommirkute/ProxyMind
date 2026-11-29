@@ -296,6 +296,14 @@ perms! {
     UpdateSettings,
     /// Manage the project's members and their roles.
     MembersManage,
+    /// Create a project on a project server (ADR-0023). The project does not exist yet, so no member's role can be
+    /// asked: the server checks the account (`project_creation = admins`: a server administrator), and the table
+    /// says it is an owner's kind of act, since the person named as first owner becomes its owner.
+    ProjectsCreate,
+    /// Rename, archive and unarchive a project (ADR-0023): its owner's act, with a fresh sign-in.
+    ProjectArchive,
+    /// Delete a project: it goes to the server's trash for a few days, then goes for good with its backups.
+    ProjectDelete,
 }
 
 impl Perm {
@@ -557,6 +565,24 @@ impl Perm {
                 true,
                 "List members; change or remove their roles",
                 "only an owner of the project can manage its members",
+            ),
+            Perm::ProjectsCreate => rule(
+                OWNER,
+                true,
+                "Create a project and name its first owner (on a project server, a server administrator's act; the account side checks who)",
+                "only a server administrator can create projects",
+            ),
+            Perm::ProjectArchive => rule(
+                OWNER,
+                true,
+                "Rename, archive and unarchive the project (fresh sign-in)",
+                "only a person who owns the project can rename or archive it",
+            ),
+            Perm::ProjectDelete => rule(
+                OWNER,
+                true,
+                "Delete the project: it goes to the server's trash, and is removed with its backups when the trash expires",
+                "only a person who owns the project can delete it",
             ),
         }
     }

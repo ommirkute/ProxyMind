@@ -87,6 +87,7 @@ fn files() -> Vec<(&'static str, String)> {
         "passkey_api.rs",
         "project.rs",
         "egress_api.rs",
+        "lifecycle_api.rs",
     ]
     .into_iter()
     .map(|f| (f, src(f)))
@@ -100,8 +101,19 @@ fn every_project_handler_takes_the_project_context() {
     let handlers = handlers_of(&routes, "pub fn project_api() -> Router<AppState> {");
     assert!(handlers.len() > 170, "the scan found only {} project handlers", handlers.len());
     let mut bad = Vec::new();
+    // The routes that work on a project the host does not have open take a `ProjectRef` instead (ADR-0023 step 4):
+    // exactly the two in `project::CLOSED_ROUTES`, which the guard knows by name.
+    let closed = [("/project/unarchive", "project_unarchive"), ("/project", "project_delete")];
+    let mut seen_closed = 0;
     for (path, name) in &handlers {
         let (file, sig, body) = definition(&files, name);
+        if closed.iter().any(|(p, n)| p == path && n == name) {
+            seen_closed += 1;
+            if sig.contains("ProjectCtx") || !sig.contains("ProjectRef") {
+                bad.push(format!("{name} ({path}, {file}) is a closed-project route and must take a ProjectRef only"));
+            }
+            continue;
+        }
         if !sig.contains("ProjectCtx") {
             bad.push(format!("{name} ({path}, {file}) does not take ProjectCtx"));
         }
@@ -111,6 +123,7 @@ fn every_project_handler_takes_the_project_context() {
             }
         }
     }
+    assert_eq!(seen_closed, 2, "the closed-project routes moved: update `project::CLOSED_ROUTES` and this test");
     assert!(bad.is_empty(), "project handlers that do not use the project they were given:\n{}", bad.join("\n"));
 }
 
@@ -125,7 +138,9 @@ fn server_scoped_handlers_have_no_project() {
         assert!(!sig.contains("ProjectCtx"), "{name} ({path}, {file}) is server-scoped but takes a ProjectCtx");
         // The list is the account routes and the project list, nothing that reads a project.
         assert!(
-            path.starts_with("/auth/") && !path.starts_with("/auth/members") || path == "/projects",
+            path.starts_with("/auth/") && !path.starts_with("/auth/members")
+                || path == "/projects"
+                || path.starts_with("/admin/projects"),
             "{path} is on the server-scope list"
         );
     }

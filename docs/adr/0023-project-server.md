@@ -591,6 +591,97 @@ Each step ships alone with tests and keeps single-user mode and every existing c
    memberships; delete removes memberships, tokens, trust, secrets and home and leaves a security-log record with the
    last head; trash expiry removes backups; archive stops schedules; recording stops at the quota and deletes still
    work; a crash after `deleting` finishes at the next start.
+
+   *Done 2026-11-29.* What was built, and where it differs from the text above:
+   - **Routes and permissions.** Server scope (the handler decides, `route_perms` says `Open`): `POST /projects` (create; a server
+     administrator; body `name`, optional `owner` username, `roe` YAML, optional `max_bytes`), `GET /admin/projects` (id, name, state,
+     size, quota, last activity, last backup, owners: metadata only, a test pins the key set and the isolation matrix checks no canary is in
+     it), `POST /admin/projects/{id}/suspend` and `/unsuspend`, `PUT /admin/projects/{id}/quota` (administrator, fresh sign-in).
+     Project scope (also under `/projects/{project_id}/`): `PATCH /project` (rename), `POST /project/archive` (body `confirm: true`),
+     `POST /project/unarchive`, `DELETE /project` (body `confirm_name`, the project's name; answers `202` and `deleting`). Rename,
+     archive, unarchive and delete are `Perm::ProjectArchive` / `Perm::ProjectDelete`: owner, **people only**, a fresh sign-in, a token
+     gets `403 token_not_allowed` (and `401` once its project is not active). `Perm::ProjectsCreate` is in the table as an owner's kind of act
+     (the creator names the first owner) but, the project not existing yet, the account side checks who (`project_creation = admins`
+     only; the `flagged` and `any_user` modes and `max_projects_per_user` are not built: nobody but an administrator creates). The
+     access table (`docs/access.md`), the access matrix and the isolation matrix list all of it.
+   - **Unarchive and delete work on a project that is not open** (an archived project answers the uniform 404 everywhere else). They are
+     the two `project::CLOSED_ROUTES`: the guard checks the membership and that the catalogue says `active` or `archived`
+     (`ProjectHost::lifecycle_state`; suspended, deleting, deleted and unknown are the uniform 404), opens nothing and hands the handler a
+     `ProjectRef`; `perm_layer` checks the same table (`Principal::allows`) for them. `tests/project_scope.rs` allows `ProjectRef` for exactly those two.
+   - **The state machine** is rows in the catalogue (pm-accounts migration 6 adds `state_at`, `prior_state`, `trash_dir`, `deleted_by`,
+     `delete_logged`, `last_backup_at`, `quota_level`, `chain_notes`), in `pm-accounts/src/lifecycle.rs`: `active <-> archived`,
+     `active|archived <-> suspended` (back to the state it came from), `active|archived|suspended -> deleting -> deleted -> row removed`.
+     There is no `archiving` state: archive, unarchive and suspend are **one transaction** (row, security-log record, chain note), the
+     host then reacts to the row (closing is idempotent, and nothing opens a project that is not `active`), so there is nothing half done
+     to finish. `deleting` is the multi-step transition and each step can be run again: close the project, a last snapshot, the
+     **deletion record** (project id, who, name, size, and the chain's **last head and record count** read from the closed file) and the
+     removal of memberships, tokens, invites, trust and the default-project setting in one transaction guarded by `delete_logged`
+     (so it is written once), the directory moved to `trash/<id>-<seconds>/` (an external project's file moves in beside its `home/`),
+     then `deleted`, which starts the trash clock. `ProjectHost::recover` (called by `serve` before anything opens, and every
+     maintenance pass) finds `deleting` rows and finishes them; a test stops after the records step and after only `deleting`.
+     At expiry (`trash_days`, default 7) the trash directory, **every backup of the project** and the row go together
+     (`Lifecycle::purge_expired`; the console can purge at once). The security log keeps `project_deleted` and `project_purged`.
+   - **Chain notes.** A project's own chain cannot be written while it is closed, so each transition leaves a note in the row (`project_created`,
+     `project_renamed`, `project_archived`, `project_unarchived`, `project_suspended`, `project_unsuspended`, `project_restored`,
+     `project_quota_*`, `owner_assigned`) that the host writes into the chain when the project opens and before it closes.
+   - **The host** (`pm-api/src/host.rs`, files in `pm-api/src/lifecycle.rs` as `Lifecycle`, which the console shares) gains `retire`
+     (nothing pins a retired project, its running scans and attacks are asked to stop, it closes when what holds it lets go, event streams
+     end), `archive`, `suspend`, `delete`, `finish_delete`, `maintenance` (every `maintenance_every`, 60 s: states of the open projects, the
+     disk, quotas, backups, the trash, unfinished deletions: a project the console archived, suspended or deleted in another process is
+     taken out of service within a pass) and `recover`. AI scans and workflow runs are not cancelled by archive (they end by themselves);
+     scan tasks and attacks are.
+   - **Quotas.** A quota is SQLite's `max_page_count` on the project's write connection (`Service::set_storage`), so it holds for the
+     recorder, replays, findings, the indexer and everything else that writes, with no per-call check: a write that needs room fails with
+     `ServiceError::StorageFull`, **`507` with code `storage_quota`** over the API, and the recorder drops what it cannot store and counts
+     it (`Recorder::dropped_for_storage`, one log line per episode). Reads and **deletes keep working** (pages freed are reused first).
+     Levels are written once each (security log, chain, event `ProjectNotice` on the new topic `project`): `storage_warning` at 90%,
+     `storage_full` when fewer than 8 pages are left, `storage_ok` when room returns. The limit is applied when a project opens and each
+     maintenance pass; `PUT /admin/projects/{id}/quota` applies it at once. The **free-disk watermark** (default 5 GiB, read with `df -Pk`
+     because the workspace forbids `unsafe`; without `df` it is not enforced and `serve` says so) freezes every open project at its current size
+     (`freeze_growth`) and refuses `POST /projects` with `507 disk_low`; projects opened while it is low start frozen. A transaction that
+     must add an audit row onto a new page fails at the limit too: a delete whose audit record needs a new page is refused until room is made
+     (the audit table's last page usually has room).
+   - **Backups** (`Lifecycle::backup`, `pm_store::snapshot`: `VACUUM INTO` on its own read-only connection, so it neither blocks the project's
+     writer nor needs it open): `backups/<id>/<UTC timestamp>.pmproj`, mode 0600 in 0700 directories, the newest `backup_keep` (7) kept;
+     taken every `backup_interval_secs` (a day) for a project whose file changed since the last one, **before a migration** of a project
+     file (when it opens) and **before delete**. Never served: the API has no route that lists or restores one (a test walks the contract table).
+     **Restore is the console's:** `proxymind server project restore ID [--backup NAME]` needs the project `suspended` or `archived`, keeps the
+     file it replaces among the backups as `<timestamp>-replaced.pmproj`, checks the backup opens, and the chain is told on the next open;
+     `restore ID --trash --owner USER` takes a deleted project out of the trash (its members and trust went with the delete, so it comes back
+     with the named owner and in safe mode until an owner confirms its settings).
+   - **Console:** `server project create|list|archive|unarchive|suspend|unsuspend|delete --yes|restore|backups|backup|purge --yes|quota|set-owner|limits`
+     (`set-owner` is ADR section 3's "assign an owner to an orphaned project": refused while the project has an active owner). A running
+     server takes a console change of state within a maintenance pass.
+   - **UI:** a **Projects** page in the Account group (server mode): your projects with state, role, size and quota; for an owner Rename,
+     Archive (a confirmation), Unarchive and Delete (the name typed); for a server administrator also creating a project (name, first owner,
+     rules, with a template) and every project's metadata with Suspend, Lift and Quota. No new dependency; the project switcher is step 8.
+   - **Items step 3 deferred, done here:** `max_running_scans` (4 per project) and `max_running_scans_total` (8): a `SlotPool` held for as
+     long as a scan task runs, start and resume refused with the limit named; `max_outbound_connections` (256): a slot per outbound
+     connection, taken in `Sender`'s connect path (and held by the QUIC exchange), shared by every project, above the per-host rate limiter;
+     `/admin/projects`; and **"the person who vouched must still be a member at fire time"**: `Service::run_as` (schedules and workflow
+     triggers) asks the host (`RunAsCheck`), and a person who is no longer an active member with at least the tester role skips the run with a
+     note on the schedule, a log line and a `scheduled_run_skipped` event. API and UI creation, archive, delete, quotas, backups: above.
+     The limits are the `project_limits` setting (`proxymind server project limits`).
+   - **A bug found on the way (step 2's floor and every cap):** `Sender::new` made its own `Network` and a *separate* empty egress handle, so
+     what a `Service` attached to `sender.network()` was read by nobody inside that sender's connect path; the floor held for the service's own
+     sends only through the policy's `check_resolved` at the gate. `Sender::new` now makes the sender's egress handle the network's, so the floor and
+     the caps are enforced at the connection for the service's own sender too (as step 2 said they were).
+   - **Not done here, and where the ADR places it:** whole-file export, seal and unseal, the `sealed` state (step 5); import, `incoming/`, the `importing`
+     state, `max_import_bytes` (step 6); the capture upload, its `507`, `max_capture_batch` and the proxy recorder's counter wired to a capture
+     (step 7; the recorder's counter exists and counts); the project switcher, import and export in the UI, members in the Projects page, the egress
+     settings page (step 8); `project_creation` modes beyond `admins` and `max_projects_per_user` (they only matter once non-administrators may
+     create; the ADR lists them in section 3, no step is named); a count of audit-chain notes lost if a project is never opened again (the newest
+     50 notes are kept); the desktop app was not changed.
+   - **Tests.** `pm-accounts` `tests/lifecycle.rs` (the state machine, who may drive it, the deletion's records and their idempotence, trash expiry,
+     quota levels, the membership check); `pm-store` (the page limit stops writes and not reads or deletes, snapshots); `pm-api/tests/lifecycle.rs`
+     (14 tests over the real router: the list shows only memberships and the administrator's view is metadata, create and its chain record, rename,
+     archive and unarchive with the fresh sign-in and a resident schedule stopping and returning, suspend, **delete removes memberships, tokens,
+     trust, invites, secrets and the home and leaves a record with the last head**, **trash expiry removes the backups**, **a crash after
+     `deleting` and after the records step is finished at the next start**, restore from the trash, **recording stops at the quota (`507`, reads and
+     deletes work, the recorder counts)**, the watermark, daily backups kept by count and restored at the console only, a backup before a migration,
+     a person who left skips scheduled work, both scan caps and the outbound-connection cap); `pm-replay/tests/connection_cap.rs`;
+     `pm-cli/tests/server_projects.rs` (the whole life at the console); the access matrix and the isolation matrix with the new routes and a test that
+     no list or administrator view carries a canary; `e2e-server.mjs` (the Projects page).
 5. **Export and seal.** Export with and without secrets, sealed export, seal at rest and unseal, checkpoint in the
    bundle. Test: a round trip opens with the same data; credentials are blank without the flag; the sealed export
    fails with a wrong passphrase; the passphrase is in no log, audit detail or error; fresh sign-in is required; a

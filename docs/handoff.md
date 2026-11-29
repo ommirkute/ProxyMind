@@ -324,7 +324,16 @@ builds the host, `server project create|list`. Tests: `pm-api/tests/{host,isolat
 `pm-cli/tests/serve.rs` (the `HOME` tripwire), `pm-accounts` `tests/catalogue.rs`. Pitfalls: `env::set_var` is unsafe, so the tripwire is a subprocess test; a test that
 needs a project open holds its `Lease` (the sweeper closes idle ones); a managed project needs rules of engagement with at least one `include`. Not done (step 4+):
 create/archive/delete through the API, quotas and backups, `max_running_scans`, an outbound-connection cap, "at fire time the person must still be a member" for
-schedules, the admin `/admin/projects` view, the UI. Next: ADR-0023 step 4 (lifecycle).
+schedules, the admin `/admin/projects` view, the UI. Step 4 is below.
+
+### Project lifecycle (ADR-0023 step 4, done 2026-11-29)
+Catalogue state machine `pm-accounts/src/lifecycle.rs` (migration 6; chain notes written by the host at open and close), files in `pm-api/src/lifecycle.rs`
+(`Lifecycle`: backups, trash, restore, purge; shared with the console), host side in `pm-api/src/host.rs` (`retire`, `archive`, `suspend`, `delete`, `maintenance`,
+`recover`, storage and watermark), routes in `pm-api/src/lifecycle_api.rs` (unarchive and delete are `project::CLOSED_ROUTES`, taking `ProjectRef`), quotas via
+`Store::set_max_bytes` (SQLite `max_page_count`; `ServiceError::StorageFull`, 507), caps via `SlotPool` in `pm-service/src/hosted.rs`, UI `ui/src/pages/Projects.tsx`.
+Pitfalls: scripts that call `maintenance`/`recover` with a manual accounts clock in the past will see the trash as expired; `Sender::new`'s egress handle is now its
+network's. Not done (later steps): export and seal (5), import (6), capture upload (7), project switcher (8), `project_creation` modes other than admins.
+Next: ADR-0023 step 5.
 
 ### Tokens (ADR-0022 step 5, done)
 `pm3_<kind>_<64 hex>` tokens for agents, CI jobs and plugins, both modes; how to use them is `docs/server-mode.md` ("Tokens, login and the MCP bridge") and `docs/agents.md`. Code: `pm-accounts/src/token.rs` (the rules both modes share: format, HMAC, name, ceiling, tier-cap names, lifetime, `UseTracker`), `tokens.rs` (server: table `tokens`, migration 2, `create_token`/`authenticate_token`/`list_tokens`/`revoke_token`, `CONSOLE` for the CLI on the host, cascade on disable and membership removal), `token_file.rs` (single-user `<home>/tokens.json` + `tokens.key`, 0600, lock file, atomic replace); `pm-api/src/tokens_api.rs` (`/api/v1/tokens`, people only, `Perm::TokensManage[Others]`), `mcp_api.rs` (`POST /api/v1/mcp`), `server_mode.rs` (`authenticate_bearer`, `TokenContext`, `Me::role`, `token_restrictions`; bearer without a session cookie skips the browser CSRF layers) and `lib.rs` (single-user guard: `AppState::with_tokens`); `pm-policy` (`Policy::set_tier_cap`, checked first in `evaluate`, by actor id; one live token per actor id makes that sound); `pm-cli/src/{token_cmd,remote}.rs` (`token`, `login`, `logout`, `mcp --server`, `servers.json`); `ui/src/pages/Tokens.tsx` (Account in server mode, About in single-user mode). Tests: `pm-accounts` tokens module, `pm-api/tests/{tokens,server_mode}.rs`, `pm-policy/tests/tier_cap.rs`, `pm-service/tests/tier_cap.rs`, `pm-cli/tests/tokens.rs`, both browser tests. Next (step 6): roles per route and tool for tokens (only the viewer rule and the tier cap are enforced), token id and owner on every project audit record, events filtered by membership. The desktop app (`desktop/`) does not call `AppState::with_tokens` yet, so it refuses `pm3_` bearers.

@@ -65,6 +65,8 @@ pub struct Multi {
     pub home: PathBuf,
     _dir: TempDir,
     pub admin: User,
+    /// The accounts' clock (and the server's): advance it to age a sign-in past "fresh".
+    pub clock: Arc<ManualClock>,
 }
 
 impl Multi {
@@ -98,10 +100,10 @@ impl Multi {
             extra_hosts: &[],
         })
         .unwrap();
-        let sm = ServerMode::multi(accounts.clone(), clock as Arc<dyn Clock>, plan);
+        let sm = ServerMode::multi(accounts.clone(), clock.clone() as Arc<dyn Clock>, plan);
         let state = AppState::for_host(host.clone(), sm).unwrap();
         tokio::spawn(async move { serve_app(listener, pm_api::router(state), None).await.unwrap() });
-        Self { port, accounts, host, home, _dir: dir, admin }
+        Self { port, accounts, host, home, _dir: dir, admin, clock }
     }
 
     /// An account with no membership anywhere.

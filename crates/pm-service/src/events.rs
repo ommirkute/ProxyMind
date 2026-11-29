@@ -46,10 +46,12 @@ pub enum Topic {
     Plugins,
     Streams,
     Workflows,
+    /// The project itself on a project server: a storage warning, a skipped scheduled run, being archived.
+    Project,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 14] = [
+    pub const ALL: [Topic; 15] = [
         Topic::Exchanges,
         Topic::Findings,
         Topic::Scans,
@@ -64,6 +66,7 @@ impl Topic {
         Topic::Plugins,
         Topic::Streams,
         Topic::Workflows,
+        Topic::Project,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -82,6 +85,7 @@ impl Topic {
             Topic::Plugins => "plugins",
             Topic::Streams => "streams",
             Topic::Workflows => "workflows",
+            Topic::Project => "project",
         }
     }
 
@@ -198,6 +202,14 @@ pub enum Event {
         state: String,
         steps: usize,
     },
+    /// Something about the project as a whole that people on it should see: `what` is `storage_warning` (90% of
+    /// the quota), `storage_full` (the quota is reached: recording and writes stop, reads and deletes work),
+    /// `storage_ok` (room again), `scheduled_run_skipped` (the person who vouched is no longer a member who may
+    /// run it) or `archived`. `message` is written by the server, never taken from target traffic.
+    ProjectNotice {
+        what: String,
+        message: String,
+    },
 }
 
 impl Event {
@@ -218,6 +230,7 @@ impl Event {
             Event::PluginsChanged { .. } => Topic::Plugins,
             Event::StreamChanged { .. } => Topic::Streams,
             Event::WorkflowChanged { .. } | Event::WorkflowRunChanged { .. } => Topic::Workflows,
+            Event::ProjectNotice { .. } => Topic::Project,
         }
     }
 }
@@ -450,6 +463,7 @@ impl Service {
             Topic::Findings | Topic::Proofs => Perm::FindingsRead,
             Topic::Scans | Topic::Fuzzer | Topic::AiScan | Topic::Workflows => Perm::RunsRead,
             Topic::Exchanges | Topic::Websockets | Topic::Streams => Perm::HistoryRead,
+            Topic::Project => Perm::Info,
         }
     }
 

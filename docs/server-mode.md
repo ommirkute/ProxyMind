@@ -542,8 +542,8 @@ proxymind server project list [--json]                                          
 
 Creation makes `projects/<id>/project.pmproj` with the rules of engagement (required: a project with none could not open),
 the catalogue row, `alice`'s membership as owner and a trust record `created` (the server made the file, F-2); the first project
-made is the default project. A running server finds the project at once. Creating, archiving, deleting and quotas through the
-API and the UI come with ADR-0023 step 4.
+made is the default project. A running server finds the project at once. Creating, archiving, deleting, quotas and backups
+are in "Project lifecycle" below.
 
 **The default project** (`default_project` in `server.db`) is what the legacy `/api/v1/<route>` form means for a signed-in
 person; a token's legacy path is its own project. With no default project the legacy form is `404 no_default_project`. It is
@@ -582,6 +582,50 @@ against A, B and a project that does not exist (5,490 answers), and each answer 
 role, or the one `404 project_not_found` for anyone who is not a member (byte for byte the same everywhere), or `401`. No allowed
 answer contains the other project's canaries, a stream on one project never carries an event of the other while both are written
 to, and one account with two roles gets each on its own project when its requests interleave.
+
+## Project lifecycle, quotas, backups and restore
+
+ADR-0023 step 4. **Create** (a server administrator: the web UI's Projects page, `POST /api/v1/projects`, or `proxymind server project create`;
+the rules of engagement are required and the administrator names the first owner), **list** (`GET /projects`: only your memberships; an
+administrator also has `GET /admin/projects`: names, states, sizes, quotas and owners, never content), **rename, archive, unarchive and
+delete** (the project's owner, a person, with a fresh sign-in; delete needs the project's name typed and answers `202`), and **suspend**
+(an administrator, for incidents). Archived and suspended projects stay listed with their state, are never opened (no schedules, tokens and
+requests get the uniform 404) and an archive stops running scans and attacks.
+
+**Delete** closes the project, takes a last backup, writes the deletion record to the server's security log (project id, who, name, size,
+the chain's **last head** and record count), removes its memberships, tokens, invites and trust, and moves its directory to `trash/` for
+`trash_days` (7). A stop in the middle is finished at the next start. At expiry the trash **and every backup of the project** are removed
+together. Not a secure wipe: use full-disk encryption.
+
+**Quotas.** Each project has a size limit (`max_bytes`, default 10 GiB; an administrator changes it). At 90% the project gets an event, a
+security-log entry and a chain record; at the limit recording and writes stop (`507` with code `storage_quota`; the proxy recorder drops
+and counts) while reads and deletes keep working. Below the **free-disk watermark** (5 GiB, `free_disk_watermark`; read with `df`) no
+project grows and no project is created.
+
+**Backups** are consistent copies (`VACUUM INTO`) in `backups/<id>/`, taken daily for a project that changed, before a migration of its file
+and before delete; the newest 7 are kept. They are as sensitive as the projects, never served by the API, and **restored only at the
+console**. `proxymind server backup`-style copying of `server.db` is yours to schedule; `server.key` is stored separately.
+
+Console (a running server takes a change of state within a minute):
+
+```bash
+proxymind server project archive|unarchive|suspend|unsuspend ID [--reason TEXT]
+proxymind server project backup ID        # now;  backups ID  lists them
+proxymind server project restore ID [--backup NAME]      # project must be suspended or archived; the replaced file is kept
+proxymind server project delete ID --yes                  # to the trash
+proxymind server project restore ID --trash --owner USER  # out of the trash, in safe mode until an owner confirms its settings
+proxymind server project purge ID --yes   # trash and backups now
+proxymind server project quota ID BYTES
+proxymind server project set-owner ID USER                # a project with no active owner
+proxymind server project limits [--backup-keep N --trash-days N --free-disk-watermark BYTES --max-running-scans N ...]
+```
+
+**Server limits** (setting `project_limits`, shown and changed by `limits`, applied at the next start): `max_running_scans` 4 per project,
+`max_running_scans_total` 8, `max_outbound_connections` 256 (one slot per open connection, shared by all projects), `backup_keep`,
+`backup_interval_secs`, `trash_days`, `free_disk_watermark`, `max_projects`, `default_max_bytes`.
+
+**Scheduled work and membership.** A schedule or workflow trigger runs as the person who vouched for the project; at fire time that person
+must still be an active member with at least the tester role, or the run is skipped with a note on the schedule and a `project` event.
 
 ## Tokens, login and the MCP bridge
 

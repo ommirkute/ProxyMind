@@ -52,7 +52,7 @@ Who may do what in `pm-service` (ADR-0022, migration steps 1 and 6). Every publi
 | `ModelRead` | yes | yes | yes | no | Read the application model, hypotheses and coverage | `pm-api::route_perm`, `pm-mcp::tool_perm`, `workflow_get`, `workflow_list`, `workflow_summaries` |
 | `RunsRead` | yes | yes | yes | no | See the state of scan tasks, attacks, workflow runs and AI scans | `fuzzer_list`, `fuzzer_status`, `pm-api::route_perm`, `pm-mcp::tool_perm`, `scan_task_list`, `scan_task_status`, `topic_perm`, `workflow_run_get`, `workflow_runs` |
 | `RoeRead` | yes | yes | yes | no | Read the rules of engagement | `pm-api::route_perm`, `pm-mcp::handle`, `pm-mcp::tool_perm` |
-| `Info` | yes | yes | yes | no | Public facts: status, setup help, the CA certificate, playbooks | `pm-api::route_perm`, `pm-mcp::tool_perm` |
+| `Info` | yes | yes | yes | no | Public facts: status, setup help, the CA certificate, playbooks | `pm-api::route_perm`, `pm-mcp::tool_perm`, `topic_perm` |
 | `AuditRead` | yes | yes | no | no | Read the audit log and its checkpoints | `pm-api::a_few_rows_say_what_the_adr_says`, `pm-api::route_perm`, `topic_perm` |
 | `ApprovalsRead` | yes | yes | no | no | See approvals and the actions they cover | `approvals_for`, `pm-api::route_perm`, `pm-mcp::tool_perm`, `topic_perm` |
 | `IdentitiesRead` | yes | yes | no | no | List identities (never their credentials) | `pm-api::route_perm`, `pm-mcp::tool_perm` |
@@ -68,3 +68,6 @@ Who may do what in `pm-service` (ADR-0022, migration steps 1 and 6). Every publi
 | `CollaboratorUse` | yes | yes | no | no | Use the Collaborator: payloads, interactions, probes | `collaborator_payload`, `pm-api::route_perm`, `pm-mcp::tool_perm`, `topic_perm` |
 | `UpdateSettings` | yes | no | no | yes | Change update settings and check for updates | `pm-api::route_perm`, `update_check`, `update_set` |
 | `MembersManage` | yes | no | no | yes | List members; change or remove their roles | `pm-api::a_few_rows_say_what_the_adr_says`, `pm-api::members_perm`, `pm-api::route_perm` |
+| `ProjectsCreate` | yes | no | no | yes | Create a project and name its first owner (on a project server, a server administrator's act; the account side checks who) | `pm-api::admin` |
+| `ProjectArchive` | yes | no | no | yes | Rename, archive and unarchive the project (fresh sign-in) | `pm-api::project_archive`, `pm-api::project_rename`, `pm-api::project_unarchive`, `pm-api::route_perm` |
+| `ProjectDelete` | yes | no | no | yes | Delete the project: it goes to the server's trash, and is removed with its backups when the trash expires | `pm-api::project_delete`, `pm-api::route_perm` |

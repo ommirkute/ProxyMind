@@ -24,6 +24,8 @@ mod contract_table;
 pub mod contracts;
 pub mod egress_api;
 pub mod host;
+pub mod lifecycle;
+mod lifecycle_api;
 pub mod listen;
 mod mcp_api;
 mod oidc_api;
@@ -237,7 +239,24 @@ async fn perm_layer(State(st): State<AppState>, req: Request, next: Next) -> Res
     // No `Me`: a public auth route, which the guard let through without a session. No project: a server-scoped route,
     // which is open to any signed-in account and checks what it needs itself.
     let Some(me) = req.extensions().get::<Me>().cloned() else { return next.run(req).await };
-    let Some(ctx) = req.extensions().get::<ProjectCtx>().cloned() else { return next.run(req).await };
+    let Some(ctx) = req.extensions().get::<ProjectCtx>().cloned() else {
+        // A route on a project that is not open (unarchive, delete): there is no `Service` to ask, but the table is
+        // the same pure rule (`Principal::allows`), so the role and the person-only rule are checked here all the same.
+        if req.extensions().get::<project::ProjectRef>().is_some() {
+            let matched = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string());
+            let template = matched.as_deref().map(|m| m.strip_prefix("/api/v1").unwrap_or(m));
+            return match template.and_then(|t| route_perm(req.method().as_str(), t)) {
+                Some(RoutePerm::Needs(perm)) if me.principal().allows(perm) => next.run(req).await,
+                Some(RoutePerm::Open) => next.run(req).await,
+                _ => (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({ "error": "access denied", "code": "forbidden" })),
+                )
+                    .into_response(),
+            };
+        }
+        return next.run(req).await;
+    };
     let matched = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string());
     // The guard rewrote a `/projects/{project_id}/...` path to the unprefixed route before routing, so the template is
     // the same for both forms.

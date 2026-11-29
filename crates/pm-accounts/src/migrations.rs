@@ -222,6 +222,25 @@ CREATE TABLE project_trust (
     basis      TEXT NOT NULL
 );
 "#,
+    // Project lifecycle (ADR-0023 step 4). The state machine's progress lives in the row, so a crash is finished at
+    // the next start: state_at is when the state last changed (for a deleted project, when it went to the trash: the
+    // trash clock), prior_state the state a suspended or deleted project came from (what an unsuspend or a restore
+    // returns to), trash_dir where a deleted project's directory went, deleted_by who asked, delete_logged that the
+    // deletion record is in the security log and the memberships, tokens, invites and trust are gone (the step that
+    // must happen once), last_backup_at the newest snapshot, quota_level 0 under 90% of the size limit, 1 at or over
+    // 90%, 2 at the limit (so the warnings are written once, not on every look), and chain_notes what the project's
+    // own audit chain must be told when the project next opens (a JSON list: the chain cannot be written while the
+    // project is closed).
+    r#"
+ALTER TABLE projects ADD COLUMN state_at INTEGER;
+ALTER TABLE projects ADD COLUMN prior_state TEXT;
+ALTER TABLE projects ADD COLUMN trash_dir TEXT;
+ALTER TABLE projects ADD COLUMN deleted_by TEXT;
+ALTER TABLE projects ADD COLUMN delete_logged INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN last_backup_at INTEGER;
+ALTER TABLE projects ADD COLUMN quota_level INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN chain_notes TEXT;
+"#,
 ];
 
 pub(crate) fn apply(conn: &mut rusqlite::Connection) -> crate::error::Result<()> {

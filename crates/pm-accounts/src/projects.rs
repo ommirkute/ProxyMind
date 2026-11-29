@@ -91,6 +91,18 @@ pub struct Project {
     /// and opens it at start.
     pub resident: bool,
     pub audit_key: AuditKeyScheme,
+    /// When the state last changed (Unix seconds); for a project in the trash, when it went there.
+    pub state_at: Option<i64>,
+    /// The state a suspended or deleted project came from.
+    pub prior_state: Option<String>,
+    /// Where a deleted project's directory is (under the server's `trash/`).
+    pub trash_dir: Option<String>,
+    pub deleted_by: Option<String>,
+    /// The deletion record is in the security log and the memberships, tokens, invites and trust are gone.
+    pub delete_logged: bool,
+    pub last_backup_at: Option<i64>,
+    /// 0 under 90% of the size limit, 1 at or over 90%, 2 at the limit.
+    pub quota_level: i64,
 }
 
 impl Project {
@@ -135,16 +147,50 @@ pub struct HostLimits {
     pub max_inflight_requests: usize,
     /// Event streams open at once in one project. Default 16.
     pub max_event_streams: usize,
+    /// Scan tasks running at once in one project. Default 4.
+    pub max_running_scans: usize,
+    /// Scan tasks running at once on the whole server. Default 8.
+    pub max_running_scans_total: usize,
+    /// Outbound connections open at once on the whole server, above the per-host rate limit. Default 256.
+    pub max_outbound_connections: usize,
+    /// Daily snapshots kept per project. Default 7.
+    pub backup_keep: usize,
+    /// A snapshot is taken when the last one is older than this many seconds and the project changed. Default one day.
+    pub backup_interval_secs: u64,
+    /// Days a deleted project stays in the trash (with its backups) before it is removed for good. Default 7.
+    pub trash_days: u64,
+    /// Recording and writes stop, in every project, while the server's disk has less free space than this. Default
+    /// 5 GiB.
+    pub free_disk_watermark: u64,
+    /// The most projects the catalogue may hold (create refuses beyond it). Default 1000.
+    pub max_projects: usize,
+    /// The size limit a new project gets. Default 10 GiB.
+    pub default_max_bytes: i64,
 }
 
 impl Default for HostLimits {
     fn default() -> Self {
-        Self { max_open_projects: 16, idle_close_secs: 15 * 60, max_inflight_requests: 64, max_event_streams: 16 }
+        Self {
+            max_open_projects: 16,
+            idle_close_secs: 15 * 60,
+            max_inflight_requests: 64,
+            max_event_streams: 16,
+            max_running_scans: 4,
+            max_running_scans_total: 8,
+            max_outbound_connections: 256,
+            backup_keep: 7,
+            backup_interval_secs: 24 * 3600,
+            trash_days: 7,
+            free_disk_watermark: 5 * 1024 * 1024 * 1024,
+            max_projects: 1000,
+            default_max_bytes: DEFAULT_MAX_BYTES,
+        }
     }
 }
 
 const COLS: &str = "id, name, state, created_by, created_at, path_kind, path, max_bytes, last_activity, size_bytes, \
-                    exchange_count, resident, audit_key";
+                    exchange_count, resident, audit_key, state_at, prior_state, trash_dir, deleted_by, delete_logged, \
+                    last_backup_at, quota_level";
 
 fn project_from_row(r: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -161,6 +207,13 @@ fn project_from_row(r: &Row<'_>) -> rusqlite::Result<Project> {
         exchange_count: r.get(10)?,
         resident: r.get::<_, i64>(11)? != 0,
         audit_key: AuditKeyScheme::parse(&r.get::<_, String>(12)?),
+        state_at: r.get(13)?,
+        prior_state: r.get(14)?,
+        trash_dir: r.get(15)?,
+        deleted_by: r.get(16)?,
+        delete_logged: r.get::<_, i64>(17)? != 0,
+        last_backup_at: r.get(18)?,
+        quota_level: r.get(19)?,
     })
 }
 
@@ -169,7 +222,7 @@ pub fn valid_project_id(id: &str) -> bool {
     id.len() == 24 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn clean_name(name: &str) -> Result<String> {
+pub(crate) fn clean_name(name: &str) -> Result<String> {
     let name: String = name.trim().chars().filter(|c| !c.is_control()).collect();
     if name.is_empty() {
         return Err(AccountError::InvalidArgument("a project needs a name"));
@@ -235,6 +288,22 @@ impl Accounts {
                 )?;
             }
             let by = if acting == CONSOLE { CONSOLE.to_string() } else { format!("user:{acting}") };
+            // The first record of a new project's own chain (written when it first opens): who made it and its owner.
+            if new.path_kind == PathKind::Managed
+                && let Some(owner) = new.owner
+            {
+                let username = find_user(tx, owner)?.map(|u| u.username).unwrap_or_default();
+                crate::lifecycle::push_note(
+                    tx,
+                    new.id,
+                    &crate::lifecycle::ChainNote {
+                        at: now,
+                        action: "project_created".into(),
+                        by: by.clone(),
+                        detail: format!("first owner {username} (role owner)"),
+                    },
+                )?;
+            }
             self.audit(
                 tx,
                 "project_created",
@@ -289,7 +358,8 @@ impl Accounts {
             COLS.split(", ").map(|c| format!("p.{c}")).collect::<Vec<_>>().join(", ")
         ))?;
         let rows = stmt.query_map([user_id], |r| {
-            Ok((project_from_row(r)?, Role::parse(&r.get::<_, String>(13)?).unwrap_or(Role::Viewer)))
+            let role = r.as_ref().column_count() - 1;
+            Ok((project_from_row(r)?, Role::parse(&r.get::<_, String>(role)?).unwrap_or(Role::Viewer)))
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
@@ -420,6 +490,19 @@ impl Accounts {
         if let Some(n) = get("max_event_streams") {
             limits.max_event_streams = usize::try_from(n).unwrap_or(usize::MAX).max(1);
         }
+        let count = |k: &str, floor: usize| get(k).map(|n| usize::try_from(n).unwrap_or(usize::MAX).max(floor));
+        limits.max_running_scans = count("max_running_scans", 1).unwrap_or(limits.max_running_scans);
+        limits.max_running_scans_total = count("max_running_scans_total", 1).unwrap_or(limits.max_running_scans_total);
+        limits.max_outbound_connections =
+            count("max_outbound_connections", 1).unwrap_or(limits.max_outbound_connections);
+        limits.backup_keep = count("backup_keep", 1).unwrap_or(limits.backup_keep);
+        limits.max_projects = count("max_projects", 1).unwrap_or(limits.max_projects);
+        limits.backup_interval_secs = get("backup_interval_secs").map_or(limits.backup_interval_secs, |n| n.max(1));
+        limits.trash_days = get("trash_days").unwrap_or(limits.trash_days);
+        limits.free_disk_watermark = get("free_disk_watermark").unwrap_or(limits.free_disk_watermark);
+        if let Some(n) = get("default_max_bytes").and_then(|n| i64::try_from(n).ok()).filter(|n| *n > 0) {
+            limits.default_max_bytes = n;
+        }
         Ok(limits)
     }
 
@@ -430,6 +513,15 @@ impl Accounts {
             "idle_close_secs": limits.idle_close_secs,
             "max_inflight_requests": limits.max_inflight_requests,
             "max_event_streams": limits.max_event_streams,
+            "max_running_scans": limits.max_running_scans,
+            "max_running_scans_total": limits.max_running_scans_total,
+            "max_outbound_connections": limits.max_outbound_connections,
+            "backup_keep": limits.backup_keep,
+            "backup_interval_secs": limits.backup_interval_secs,
+            "trash_days": limits.trash_days,
+            "free_disk_watermark": limits.free_disk_watermark,
+            "max_projects": limits.max_projects,
+            "default_max_bytes": limits.default_max_bytes,
         })
         .to_string();
         self.tx(|tx| {

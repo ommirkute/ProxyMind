@@ -635,6 +635,16 @@ fn busy(code: &'static str, msg: &str) -> Response {
     r
 }
 
+/// Whether a lifecycle request that opens nothing (unarchive, delete) may name project `id`: the host can have it
+/// (the catalogue has it and this host opens files) and it is `active` or `archived`. Anything else (suspended, being
+/// deleted, unknown) is the uniform 404, as it is on every other route.
+async fn closed_project_ok(st: &AppState, id: &str) -> bool {
+    match &st.host {
+        Some(host) => host.lifecycle_state(id).await.is_some_and(|s| s == "active" || s == "archived"),
+        None => false,
+    }
+}
+
 /// Opens (or finds open) the project `id` through the host, as an authorized caller's context. `Err` is the answer:
 /// the uniform 404 for a project that does not exist or is not active, `503 busy` when no slot is free.
 async fn open_project(st: &AppState, id: &str) -> Result<ProjectCtx, Box<Response>> {
@@ -795,13 +805,24 @@ async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Requ
     // gets the one 404 of `project::not_found`, decided before anything is opened or touched; legacy keeps the 403.
     // The account endpoints and the project list answer for themselves and open nothing.
     let mut ctx = None;
+    // The routes that work on a project that is not open (unarchive, delete): the membership is checked above and
+    // nothing is opened; the handler gets a `ProjectRef`.
+    let closed_route = project::is_closed_route(req.method().as_str(), &path);
+    let mut closed = None;
     if let Some(seg) = prefixed {
         if !project::valid_id(seg) || role.is_none() || !project::rewrite(&mut req, &path) {
             return run_next_response(project::not_found());
         }
-        match open_project(st, seg).await {
-            Ok(c) => ctx = Some(c),
-            Err(r) => return run_next_response(*r),
+        if closed_route {
+            if !closed_project_ok(st, seg).await {
+                return run_next_response(project::not_found());
+            }
+            closed = Some(seg.to_string());
+        } else {
+            match open_project(st, seg).await {
+                Ok(c) => ctx = Some(c),
+                Err(r) => return run_next_response(*r),
+            }
         }
     } else if !project::is_server_path(&path) {
         let Some(default) = target.as_deref() else {
@@ -810,12 +831,19 @@ async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Requ
         if role.is_none() {
             return deny(StatusCode::FORBIDDEN, "not_a_member", "you are not a member of this project");
         }
-        match open_project(st, default).await {
-            Ok(c) => ctx = Some(c),
-            Err(r) => return run_next_response(*r),
+        if closed_route {
+            if !closed_project_ok(st, default).await {
+                return run_next_response(project::not_found());
+            }
+            closed = Some(default.to_string());
+        } else {
+            match open_project(st, default).await {
+                Ok(c) => ctx = Some(c),
+                Err(r) => return run_next_response(*r),
+            }
         }
     }
-    if ctx.is_some()
+    if (ctx.is_some() || closed.is_some())
         && let (Some(r), Some(t)) = (req.extensions().get::<Resolved>(), target.as_deref())
     {
         *r.0.lock() = Some(t.to_string());
@@ -827,9 +855,16 @@ async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Requ
         token: None,
         project: None,
     };
-    match ctx {
-        Some(ctx) => run_as(ctx, me, req, next).await,
-        None => {
+    match (ctx, closed) {
+        (Some(ctx), _) => run_as(ctx, me, req, next).await,
+        (None, Some(id)) => {
+            let mut me = me;
+            me.project = Some(id.clone());
+            req.extensions_mut().insert(project::ProjectRef { id: id.into() });
+            req.extensions_mut().insert(me);
+            run_next(req, next, true).await
+        }
+        (None, None) => {
             req.extensions_mut().insert(me);
             run_next(req, next, true).await
         }
@@ -910,6 +945,13 @@ pub(crate) fn token_restrictions(me: &Me, method: &Method, path: &str) -> Result
             StatusCode::FORBIDDEN,
             "token_not_allowed",
             "a token cannot use the account endpoints",
+        )));
+    }
+    if crate::lifecycle_api::is_lifecycle_route(method.as_str(), path) {
+        return Err(Box::new(deny(
+            StatusCode::FORBIDDEN,
+            "token_not_allowed",
+            "a token cannot create, rename, archive, suspend or delete a project: a person does that",
         )));
     }
     if me.role() == Role::Viewer && !viewer_may(method, path) {

@@ -247,6 +247,13 @@ fn body_of(method: &str, template: &str) -> Option<Value> {
         ("PUT", "/api/v1/plugins/{name}/hooks/{kind}") => Some(json!({ "action": "enable" })),
         ("PUT", "/api/v1/update") => Some(json!({ "enabled": false })),
         ("POST", "/api/v1/tokens") => Some(json!({ "kind": "agent", "name": "iso-made" })),
+        // The lifecycle (ADR-0023 step 4): bodies that parse and are then refused, so the role decides and nothing is
+        // made, renamed, archived or deleted (the same as the access matrix test uses).
+        ("POST", "/api/v1/projects") => Some(json!({ "name": "iso", "roe": "not: [valid" })),
+        ("PATCH", "/api/v1/project") => Some(json!({ "name": "" })),
+        ("POST", "/api/v1/project/archive") => Some(json!({ "confirm": false })),
+        ("DELETE", "/api/v1/project") => Some(json!({ "confirm_name": "" })),
+        ("PUT", "/api/v1/admin/projects/{id}/quota") => Some(json!({ "max_bytes": 1 })),
         ("GET" | "DELETE", _) => None,
         _ => Some(json!({})),
     }
@@ -519,4 +526,30 @@ async fn the_legacy_form_means_the_default_project_or_the_tokens_own() {
     let admin = w.m.session_of(&w.m.admin);
     let (_, none) = w.m.call(&admin, "GET", "/api/v1/projects", None).await;
     assert_eq!(list(&none), []);
+}
+
+/// ADR-0023 step 4: the administrator's view (`/admin/projects`) and the member lists are metadata. Neither carries a
+/// canary (a finding title, an exchange host, a note, a snapshot, an audit entry) of any project, and an administrator
+/// who is not a member still cannot open either project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_administrators_view_and_the_lists_carry_no_project_content() {
+    let w = World::start().await;
+    let admin = w.m.session_of(&w.m.admin);
+    let (status, body) = w.m.call(&admin, "GET", "/api/v1/admin/projects", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&w.a) && body.contains(&w.b), "{body}");
+    let lists = [
+        body,
+        w.m.call(&w.who(0), "GET", "/api/v1/projects", None).await.1,
+        w.m.call(&w.who(1), "GET", "/api/v1/projects", None).await.1,
+    ];
+    for text in lists {
+        for canary in w.canary_a.all().into_iter().chain(w.canary_b.all()) {
+            assert!(!text.contains(canary), "a project list or the administrator's view shows {canary}: {text}");
+        }
+    }
+    for p in [&w.a, &w.b] {
+        let (status, body) = w.m.call(&admin, "GET", &prefixed(p, "/api/v1/exchanges"), None).await;
+        assert!(status == 404 && uniform_404(&body), "{status} {body}");
+    }
 }

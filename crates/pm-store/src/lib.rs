@@ -5,6 +5,7 @@
 //! (static files, repeated replays) are stored once.
 
 mod integrations;
+mod storage;
 mod streams;
 mod workflow_runs;
 
@@ -14,6 +15,7 @@ use anyhow::{Context, Result};
 pub use integrations::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+pub use storage::{PageStats, is_storage_full, needs_migration, snapshot};
 pub use streams::*;
 pub use workflow_runs::*;
 
@@ -2839,6 +2841,83 @@ mod tests {
         s.snapshot_to(&copied).unwrap();
         assert!(!Store::open(&copied).unwrap().created_here(), "a copy arrives from outside, whatever it contains");
         assert!(!Store::open_in_memory().unwrap().created_here());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn noisy(n: u64) -> String {
+        // Incompressible and distinct, so each value takes room of its own.
+        let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..20_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                char::from(b'a' + ((x >> 24) % 26) as u8)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_storage_limit_stops_writes_but_not_reads_or_deletes() {
+        let dir = std::env::temp_dir().join(format!("pm-store-quota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("q.pmproj")).unwrap();
+        s.insert_exchange(&sample("/seed", b"x")).unwrap();
+        for i in 0..3 {
+            s.set_setting(&format!("big{i}"), &noisy(i)).unwrap();
+        }
+        let base = s.page_stats().unwrap().used_bytes();
+        let limit = s.set_max_bytes(Some(base + 100_000)).unwrap().unwrap();
+        assert!(limit >= base + 90_000 && limit <= base + 100_000, "{limit} vs {base}");
+        let mut full = None;
+        for i in 100..200 {
+            if let Err(e) = s.set_setting(&format!("big{i}"), &noisy(i)) {
+                full = Some(e);
+                break;
+            }
+        }
+        let e = full.expect("the limit stops a write");
+        assert!(is_storage_full(&e), "{e:#}");
+        assert!(s.page_stats().unwrap().used_bytes() <= limit);
+        // Reads and deletes still work, and deleting makes room again.
+        assert_eq!(s.count_exchanges().unwrap(), 1);
+        assert!(s.get_setting("big0").unwrap().is_some());
+        s.conn.execute("DELETE FROM settings WHERE key IN ('big0', 'big1', 'big2')", []).unwrap();
+        s.set_setting("after-delete", &noisy(7)).unwrap();
+        // Freezing keeps the size where it is; lifting the limit restores growth.
+        s.freeze_growth().unwrap();
+        let used = s.page_stats().unwrap().used_bytes();
+        for i in 300..320 {
+            let _ = s.set_setting(&format!("big{i}"), &noisy(i));
+        }
+        assert_eq!(s.page_stats().unwrap().used_bytes(), used, "frozen: no growth");
+        assert_eq!(s.set_max_bytes(None).unwrap(), None);
+        s.set_setting("free", &noisy(1000)).unwrap();
+        assert!(s.page_stats().unwrap().used_bytes() > used);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_snapshot_of_an_open_project_is_consistent_private_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("pm-store-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("p.pmproj");
+        let mut s = Store::open(&src).unwrap();
+        s.insert_exchange(&sample("/a", b"x")).unwrap();
+        let copy = dir.join("copy.pmproj");
+        snapshot(&src, &copy).unwrap();
+        assert!(snapshot(&src, &copy).is_err(), "an existing file is never overwritten");
+        let c = Store::open_read_only(&copy).unwrap();
+        assert_eq!(c.count_exchanges().unwrap(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert!(!needs_migration(&copy).unwrap());
+        assert!(!dir.join("copy.pmproj.partial").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -185,6 +185,10 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `POST /session/macros/{name}/run` | allow | allow | deny | deny | deny | deny |
 | `GET /project/trust` | allow | allow | deny | allow | deny | deny |
 | `POST /project/trust` | allow | deny | deny | deny | deny | deny |
+| `PATCH /project` | allow | deny | deny | deny | deny | deny |
+| `DELETE /project` | allow | deny | deny | deny | deny | deny |
+| `POST /project/archive` | allow | deny | deny | deny | deny | deny |
+| `POST /project/unarchive` | allow | deny | deny | deny | deny | deny |
 | `GET /integrations` | allow | deny | deny | deny | deny | deny |
 | `GET /integrations/{name}` | allow | deny | deny | deny | deny | deny |
 | `PUT /integrations/{name}` | allow | deny | deny | deny | deny | deny |
@@ -225,6 +229,11 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `DELETE /tokens/{id}` | allow | allow | deny | deny | deny | deny |
 | `POST /mcp` | allow | allow | allow | allow | allow | deny |
 | `GET /projects` | allow | allow | allow | allow | allow | deny |
+| `POST /projects` | allow | deny | deny | deny | deny | deny |
+| `GET /admin/projects` | allow | deny | deny | deny | deny | deny |
+| `POST /admin/projects/{id}/suspend` | allow | deny | deny | deny | deny | deny |
+| `POST /admin/projects/{id}/unsuspend` | allow | deny | deny | deny | deny | deny |
+| `PUT /admin/projects/{id}/quota` | allow | deny | deny | deny | deny | deny |
 | `GET /auth/state` | allow | allow | allow | allow | allow | allow |
 | `POST /auth/setup` | allow | allow | allow | allow | allow | allow |
 | `POST /auth/login` | allow | allow | allow | allow | allow | allow |

@@ -225,6 +225,8 @@ impl Service {
         if let Some(bad) = req.checks.iter().find(|c| !known(c)) {
             return Err(ServiceError::Invalid(format!("unknown check {bad}")));
         }
+        // The project's and the server's caps on running scan tasks (a hosted project only; ADR-0023).
+        let slots = self.acquire_scan_slots()?;
         let task = Arc::new(ScanTask {
             id: pm_oast::new_token()[..12].to_string(),
             actor: actor.id(),
@@ -254,7 +256,7 @@ impl Service {
         task.update(|v| v.task_id = task.id.clone());
         self.keep_task(task.clone());
         self.save_task(&task);
-        self.spawn_task(task.clone(), actor.clone());
+        self.spawn_task(task.clone(), actor.clone(), slots);
         Ok(task.view.lock().clone())
     }
 
@@ -351,7 +353,7 @@ impl Service {
         *self.scan_tasks.lock() = loaded;
     }
 
-    fn spawn_task(self: &Arc<Self>, task: Arc<ScanTask>, actor: Actor) {
+    fn spawn_task(self: &Arc<Self>, task: Arc<ScanTask>, actor: Actor, slots: crate::hosted::ScanSlots) {
         let svc = self.clone();
         let heartbeat = {
             let (svc, task) = (self.clone(), task.clone());
@@ -366,6 +368,8 @@ impl Service {
             })
         };
         tokio::spawn(async move {
+            // The caps' slots are held for as long as the task runs.
+            let _slots = slots;
             let r = svc.scan_task_run(&actor, &task).await;
             heartbeat.abort();
             task.update(|v| {
@@ -624,6 +628,7 @@ impl Service {
         if status.running() || status == ScanTaskStatus::Done {
             return Err(ServiceError::Invalid(format!("scan task {id} is {}; nothing to resume", status.as_str())));
         }
+        let slots = self.acquire_scan_slots()?;
         let stored = Actor::parse(&t.actor).map_err(|e| ServiceError::Invalid(e.to_string()))?;
         // The name stored with a task is data from the project file. A person who continues a person's task takes it
         // over (it runs, and is audited, as them); an agent's task keeps the agent's own limits.
@@ -645,7 +650,7 @@ impl Service {
         });
         self.save_task(&t);
         self.audit(&actor.id(), "scan_task_resume", serde_json::json!({ "task": id }), "allow")?;
-        self.spawn_task(t.clone(), owner);
+        self.spawn_task(t.clone(), owner, slots);
         Ok(t.view.lock().clone())
     }
 
@@ -670,6 +675,22 @@ impl Service {
 
     /// Whether the task is still crawling or auditing.
     /// Is any scan task crawling or auditing now?
+    /// Asks every running scan task to stop after the operation it is on, and ends the paused ones (a project that is
+    /// archived, suspended or deleted must not keep sending).
+    pub(crate) fn cancel_all_scan_tasks(&self) {
+        let tasks: Vec<_> = self.scan_tasks.lock().clone();
+        for t in tasks {
+            if !t.view.lock().status.running() && t.view.lock().status != ScanTaskStatus::Paused {
+                continue;
+            }
+            t.cancelled.store(true, Ordering::Relaxed);
+            if t.view.lock().status == ScanTaskStatus::Paused {
+                t.update(|v| v.status = ScanTaskStatus::Cancelled);
+                self.save_task(&t);
+            }
+        }
+    }
+
     pub(crate) fn any_scan_task_running(&self) -> bool {
         self.scan_tasks.lock().iter().any(|t| t.view.lock().status.running())
     }
