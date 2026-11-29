@@ -143,6 +143,10 @@ impl Service {
     }
 
     fn installed_plugins(&self) -> Vec<pm_plugin::Installed> {
+        // None run on a project server (ADR-0023): not the passive checks, hooks, panels or active checks.
+        if self.hosted() {
+            return Vec::new();
+        }
         match self.plugin_home.get() {
             Some(home) => match pm_plugin::Registry::load(home) {
                 Ok(r) => r.plugins,
@@ -235,6 +239,9 @@ impl Service {
     }
 
     fn registry(&self) -> Option<pm_plugin::Registry> {
+        if self.hosted() {
+            return None;
+        }
         pm_plugin::Registry::load(self.plugin_home.get()?).ok()
     }
 
@@ -327,6 +334,7 @@ impl Service {
             Perm::PluginsManage,
             Self::plugin_denial("plugin_accept_permissions", json!({ "plugin": name })),
         )?;
+        self.refuse_hosted("accepting plugin permissions")?;
         let mut reg = self.registry_for_change()?;
         let perms = reg.accept_permissions(name).map_err(|e| ServiceError::Invalid(e.to_string()))?;
         reg.save().map_err(|e| ServiceError::Invalid(e.to_string()))?;
@@ -345,6 +353,7 @@ impl Service {
     ) -> Result<PluginsView> {
         let detail = json!({ "plugin": name, "hook": kind.as_str(), "action": action });
         self.require_actor_with(actor, Perm::HooksManage, Self::plugin_denial("plugin_hook", detail.clone()))?;
+        self.refuse_hosted("changing plugin hooks")?;
         let mut reg = self.registry_for_change()?;
         let plugin = reg.find(name).ok_or_else(|| ServiceError::NotFound(format!("plugin {name}")))?;
         if plugin.manifest.hook(kind).is_none() {
@@ -453,6 +462,7 @@ impl Service {
             Perm::PluginsManage,
             Self::plugin_denial("plugin_enable", json!({ "plugin": name, "enabled": enabled })),
         )?;
+        self.refuse_hosted("turning plugins on or off")?;
         let mut reg = self.registry_for_change()?;
         reg.set_enabled_checked(name, enabled).map_err(|e| match e {
             pm_plugin::PluginError::Invalid(m) if m.starts_with("no plugin") => {

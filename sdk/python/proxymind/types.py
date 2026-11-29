@@ -1132,6 +1132,18 @@ class EditReplaceText(_EditReplaceTextRequired, total=False):
 # A change to a request. `{{variable}}` works in the values.
 Edit = _t.Union["EditSetHeader", "EditRemoveHeader", "EditSetParam", "EditReplaceText"]
 
+class EgressView(TypedDict):
+    # What `proxymind serve` was started with (`--egress-deny`, `--egress-upstream-allow`): added to the saved lists,
+    # changed only by restarting.
+    command_line: "FloorConfig"
+    # Every network refused now: the built-in ones, the saved and the command line's.
+    networks: _t.List[str]
+    # The server's own addresses the floor refuses (a snapshot taken when the settings were last applied).
+    own_addresses: _t.List[str]
+    # What an administrator saved here.
+    settings: "FloorConfig"
+
+
 class _EngageExchangeRequired(TypedDict):
     # The recorded exchange to work on.
     exchange_id: int
@@ -1435,6 +1447,18 @@ class FindingUpdate(_FindingUpdateRequired, total=False):
     severity: _t.Literal["critical", "high", "medium", "low", "info"]
     # Humans: suspected, confirmed, false_positive, reported, fixed, accepted_risk. Agents: suspected.
     status: _t.Optional[str]
+
+
+class FloorConfig(TypedDict, total=False):
+    """What a server's administrator sets (the server settings `egress.*`)."""
+    # Extra networks to refuse, as CIDRs or single addresses (`10.99.0.0/16`, `192.168.1.5`). Added to the built-in
+    # list; nothing here can remove from it.
+    deny: _t.List[str]
+    # Let an integration's "allow private destinations" setting take effect (an office Jira). Loopback, link-local
+    # and the rest of the floor are refused even then. Off by default.
+    integrations_allow_private: bool
+    # Upstream proxy hosts a project may name. Empty (the default) means no project can use an upstream proxy.
+    upstream_allow: _t.List[str]
 
 
 class _FlowRequired(TypedDict):

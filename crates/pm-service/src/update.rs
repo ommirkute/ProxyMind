@@ -103,6 +103,7 @@ impl Service {
     /// Turns the daily check on or off.
     pub fn update_set(&self, actor: &pm_policy::Actor, enabled: bool) -> Result<UpdateStatus> {
         self.require_actor(actor, Perm::UpdateSettings)?;
+        self.refuse_hosted("changing update settings (a server's updates are its administrator's)")?;
         let mut s = self.update_state()?;
         s.enabled = enabled;
         self.save_update_state(&s)?;
@@ -114,6 +115,7 @@ impl Service {
     /// when the daily check is on and the last answer is older than a day.
     pub async fn update_check(&self, actor: &pm_policy::Actor, force: bool) -> Result<UpdateStatus> {
         self.require_actor(actor, Perm::UpdateSettings)?;
+        self.refuse_hosted("checking for updates (a server's updates are its administrator's)")?;
         let mut s = self.update_state()?;
         let fresh = s.checked_at.is_some_and(|t| now().saturating_sub(t) < MAX_AGE.as_secs());
         if !force && (!s.enabled || fresh) {

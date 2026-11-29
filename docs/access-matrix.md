@@ -16,7 +16,7 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `GET /setup` | allow | allow | allow | allow | allow | deny |
 | `GET /setup/mobile` | allow | allow | allow | allow | allow | deny |
 | `GET /ca.pem` | allow | allow | allow | allow | allow | deny |
-| `POST /browser/open` | allow | allow | deny | deny | deny | deny |
+| `POST /browser/open` | deny | deny | deny | deny | deny | deny |
 | `POST /roe/check` | allow | allow | allow | allow | deny | deny |
 | `GET /events` | allow | allow | allow | allow | allow | deny |
 | `GET /exchanges` | allow | allow | allow | allow | allow | deny |
@@ -89,8 +89,8 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `POST /scan/tasks/{id}/pause` | allow | allow | deny | allow | deny | deny |
 | `POST /scan/tasks/{id}/resume` | allow | allow | deny | allow | deny | deny |
 | `GET /collaborator` | allow | allow | deny | allow | deny | deny |
-| `POST /collaborator/listener` | allow | deny | deny | deny | deny | deny |
-| `POST /collaborator/smtp` | allow | deny | deny | deny | deny | deny |
+| `POST /collaborator/listener` | deny | deny | deny | deny | deny | deny |
+| `POST /collaborator/smtp` | deny | deny | deny | deny | deny | deny |
 | `GET /collaborator/payloads` | allow | allow | deny | allow | deny | deny |
 | `POST /collaborator/payloads` | allow | allow | deny | allow | deny | deny |
 | `GET /collaborator/interactions` | allow | allow | deny | allow | deny | deny |
@@ -107,10 +107,10 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `GET /memory` | allow | allow | allow | allow | allow | deny |
 | `DELETE /memory/{id}` | allow | allow | deny | deny | deny | deny |
 | `GET /update` | allow | allow | allow | allow | allow | deny |
-| `PUT /update` | allow | deny | deny | deny | deny | deny |
+| `PUT /update` | deny | deny | deny | deny | deny | deny |
 | `GET /skills` | allow | allow | allow | allow | allow | deny |
 | `POST /skills/{name}` | allow | allow | allow | allow | deny | deny |
-| `POST /update/check` | allow | deny | deny | deny | deny | deny |
+| `POST /update/check` | deny | deny | deny | deny | deny | deny |
 | `POST /recon/dns` | allow | allow | deny | allow | deny | deny |
 | `POST /recon/wayback` | allow | allow | deny | allow | deny | deny |
 | `POST /engage/analyze` | allow | allow | allow | allow | deny | deny |
@@ -119,9 +119,9 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `POST /engage/clickjacking` | allow | allow | allow | allow | deny | deny |
 | `GET /plugins` | allow | allow | deny | allow | deny | deny |
 | `POST /plugins/check` | allow | allow | deny | deny | deny | deny |
-| `PUT /plugins/{name}` | allow | allow | deny | deny | deny | deny |
-| `POST /plugins/{name}/accept` | allow | allow | deny | deny | deny | deny |
-| `PUT /plugins/{name}/hooks/{kind}` | allow | allow | deny | deny | deny | deny |
+| `PUT /plugins/{name}` | deny | deny | deny | deny | deny | deny |
+| `POST /plugins/{name}/accept` | deny | deny | deny | deny | deny | deny |
+| `PUT /plugins/{name}/hooks/{kind}` | deny | deny | deny | deny | deny | deny |
 | `GET /plugins/{name}/panels/{panel}` | allow | allow | deny | deny | deny | deny |
 | `GET /scan/profiles` | allow | allow | deny | allow | deny | deny |
 | `POST /scan/profiles` | allow | allow | deny | deny | deny | deny |
@@ -172,7 +172,7 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `PUT /network` | allow | deny | deny | deny | deny | deny |
 | `POST /network/upstream/resolve` | allow | deny | deny | deny | deny | deny |
 | `GET /proxy/listeners` | allow | allow | deny | allow | deny | deny |
-| `PUT /proxy/listeners` | allow | deny | deny | deny | deny | deny |
+| `PUT /proxy/listeners` | deny | deny | deny | deny | deny | deny |
 | `GET /history/recording` | allow | allow | deny | allow | deny | deny |
 | `PUT /history/recording` | allow | deny | deny | deny | deny | deny |
 | `GET /devices` | allow | allow | deny | allow | deny | deny |
@@ -268,6 +268,8 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `PUT /auth/passkeys/{id}` | allow | allow | allow | deny | deny | deny |
 | `DELETE /auth/passkeys/{id}` | allow | allow | allow | deny | deny | deny |
 | `PUT /auth/settings/passkey-required` | allow | deny | deny | deny | deny | deny |
+| `GET /auth/settings/egress` | allow | deny | deny | deny | deny | deny |
+| `PUT /auth/settings/egress` | allow | deny | deny | deny | deny | deny |
 | `POST /auth/users/{id}/enrolment-link` | allow | deny | deny | deny | deny | deny |
 | `GET /auth/oidc/callback` | allow | allow | allow | allow | allow | allow |
 | `GET /auth/oidc/identities` | allow | allow | allow | deny | deny | deny |

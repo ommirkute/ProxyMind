@@ -17,6 +17,7 @@ use crate::auth_api::{
     TotpEnrolmentResponse, UserView,
 };
 use crate::contracts::{Operation, op};
+use crate::egress_api::EgressView;
 use crate::oidc_api::{
     OidcCallbackQuery, OidcIdentityView, OidcInviteBody, OidcLinkBody, OidcProviderBody, OidcProviderView,
     OidcStartQuery, OidcStartResponse, OidcTestResponse,
@@ -350,6 +351,8 @@ pub fn operations() -> Vec<Operation> {
         op("put", "/auth/passkeys/{id}", "passkey_rename", "Server mode: rename a passkey.").server().body::<PasskeyRenameBody>().id_is_string().out::<OkResponse>(),
         op("delete", "/auth/passkeys/{id}", "passkey_remove", "Server mode: remove a passkey and end the account's other sessions. Needs a fresh sign-in; refused for the last second factor of an account that needs one, or the last passkey while the server requires one.").server().id_is_string().out::<OkResponse>(),
         op("put", "/auth/settings/passkey-required", "passkey_required_set", "Server mode, server admins: require every account to have a passkey, or stop requiring it. Needs a fresh sign-in and, to turn it on, a passkey on the administrator's own account.").server().body::<PasskeyRequiredBody>().out::<PasskeyRequiredResponse>(),
+        op("get", "/auth/settings/egress", "egress_get", "Server mode, server admins: the egress floor's settings: what an administrator saved, what the command line added, every network refused now and the server's own addresses refused.").server().out::<EgressView>(),
+        op("put", "/auth/settings/egress", "egress_set", "Server mode, server admins: replace the egress floor's settings (`deny` more networks, `upstream_allow` proxy hosts, `integrations_allow_private`). The built-in floor (loopback, link-local and cloud metadata addresses, the server's own addresses) cannot be lifted. Needs a fresh sign-in; audited; applies at once to every sender.").server().body::<pm_service::pm_policy::FloorConfig>().out::<EgressView>(),
         op("post", "/auth/users/{id}/enrolment-link", "user_enrolment_link", "Server mode, server admins and project owners: a one-time link (an hour) that replaces how someone signs in; ends their sessions and revokes their tokens. Needs a fresh sign-in. The token is shown once.").server().id_is_string().out::<EnrolmentLinkCreated>(),
         op("get", "/auth/oidc/callback", "oidc_callback", "Server mode: where an identity provider sends the browser back. Checks the state cookie and the `state`, the `iss` parameter, the code exchange (PKCE) and the ID token, then signs in, links or refuses; answers a redirect, to `next` (with a session cookie) or with `oidc_error=<code>`. Public.").server().query::<OidcCallbackQuery>().json("A 302 redirect; no body."),
         op("get", "/auth/oidc/identities", "oidc_identities", "Server mode: the identities linked to the signed-in account (provider, email as shown, when linked and last used).").server().out::<Vec<OidcIdentityView>>(),

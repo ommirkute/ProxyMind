@@ -78,10 +78,19 @@ fn definition(files: &[(&str, String)], name: &str) -> (String, String, String) 
 }
 
 fn files() -> Vec<(&'static str, String)> {
-    ["routes.rs", "auth_api.rs", "tokens_api.rs", "mcp_api.rs", "oidc_api.rs", "passkey_api.rs", "project.rs"]
-        .into_iter()
-        .map(|f| (f, src(f)))
-        .collect()
+    [
+        "routes.rs",
+        "auth_api.rs",
+        "tokens_api.rs",
+        "mcp_api.rs",
+        "oidc_api.rs",
+        "passkey_api.rs",
+        "project.rs",
+        "egress_api.rs",
+    ]
+    .into_iter()
+    .map(|f| (f, src(f)))
+    .collect()
 }
 
 #[test]

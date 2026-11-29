@@ -2226,3 +2226,96 @@ async fn no_token_reaches_a_log_the_audit_trail_or_an_error() {
     assert!(owner_views[1].contains("token_create"), "{}", owner_views[1]);
     assert!(security.contains("token_failure"));
 }
+
+// ---- the egress floor and hosted mode (ADR-0023 step 2) --------------------------------------------------------------
+
+#[tokio::test]
+async fn egress_settings_are_for_server_admins_with_a_fresh_sign_in_and_reach_the_service() {
+    let h = Harness::start(Kind::Plain).await;
+    let h = &h;
+    let mut owner = h.setup_owner().await;
+    let path = "/api/v1/auth/settings/egress";
+
+    // Anyone not signed in is refused; the admin reads the settings.
+    assert_eq!(h.api(None, "GET", path, None).await.status, 401);
+    let r = h.api(Some(&owner.cookie), "GET", path, None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["settings"]["deny"], json!([]));
+
+    // A bad entry is refused and nothing is saved.
+    let r = h.api(Some(&owner.cookie), "PUT", path, Some(json!({"deny": ["not a network"]}))).await;
+    assert_eq!((r.status, r.code().as_str()), (400, "bad_egress_settings"), "{}", r.body);
+    assert_eq!(h.accounts.egress_settings().unwrap(), None);
+
+    // A stale sign-in is not enough.
+    h.clock.advance(601);
+    let body = json!({
+        "deny": ["10.99.0.0/16", "192.168.1.5"],
+        "upstream_allow": ["Proxy.Corp"],
+        "integrations_allow_private": true
+    });
+    let r = h.api(Some(&owner.cookie), "PUT", path, Some(body.clone())).await;
+    assert_eq!((r.status, r.code().as_str()), (403, "fresh_login_required"));
+    h.relogin(&mut owner).await;
+
+    // Saved, audited, and applied at once to the project's senders.
+    assert!(!h.svc.egress_floor().is_active(), "no floor until a server sets one");
+    let r = h.api(Some(&owner.cookie), "PUT", path, Some(body)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["settings"]["deny"], json!(["10.99.0.0/16", "192.168.1.5/32"]));
+    assert_eq!(v["settings"]["upstream_allow"], json!(["proxy.corp"]));
+    let networks: Vec<String> = serde_json::from_value(v["networks"].clone()).unwrap();
+    for want in ["127.0.0.0/8", "169.254.0.0/16", "::1/128", "fd00:ec2::254/128", "10.99.0.0/16"] {
+        assert!(networks.iter().any(|n| n == want), "{want} in {networks:?}");
+    }
+    assert!(
+        !networks.iter().any(|n| n.starts_with("10.0.0.0") || n.starts_with("192.168.0.0")),
+        "RFC 1918 stays allowed"
+    );
+    let floor = h.svc.egress_floor();
+    assert!(floor.is_active());
+    for ip in ["127.0.0.1", "::ffff:127.0.0.1", "169.254.169.254", "10.99.3.3", "192.168.1.5"] {
+        assert!(floor.denied(ip.parse().unwrap()).is_some(), "{ip}");
+    }
+    for ip in ["10.1.1.1", "192.168.1.6", "93.184.216.34"] {
+        assert!(floor.denied(ip.parse().unwrap()).is_none(), "{ip}");
+    }
+    assert!(floor.check_upstream("proxy.corp").is_ok() && floor.check_upstream("other.corp").is_err());
+    let log = h.accounts.security_log(50).unwrap();
+    assert!(log.iter().any(|l| l.kind == "egress_settings_changed"), "{log:?}");
+
+    // What was saved comes back, and a restart (`start`) builds the same floor from it.
+    let saved = pm_api::egress_api::load_saved(&h.accounts).unwrap();
+    assert_eq!(saved.deny, ["10.99.0.0/16", "192.168.1.5/32"]);
+    let rt = pm_api::egress_api::EgressRuntime {
+        command_line: pm_service::pm_policy::FloorConfig { deny: vec!["172.20.0.0/14".into()], ..Default::default() },
+        ..Default::default()
+    };
+    let again = pm_api::egress_api::start(&h.accounts, &h.svc, &rt).await.unwrap();
+    assert!(again.denied("172.21.0.1".parse().unwrap()).is_some(), "the command line adds to what is saved");
+    assert!(again.denied("10.99.0.1".parse().unwrap()).is_some());
+}
+
+#[tokio::test]
+async fn a_project_server_refuses_host_local_acts_to_its_owner_with_a_clear_error() {
+    let h = Harness::start(Kind::Plain).await;
+    let h = &h;
+    let owner = h.setup_owner().await;
+    assert!(h.svc.hosted(), "serving with accounts is hosted mode");
+    for (method, path, body) in [
+        ("POST", "/api/v1/browser/open", json!({})),
+        ("PUT", "/api/v1/proxy/listeners", json!({"listeners": []})),
+        ("POST", "/api/v1/collaborator/listener", json!({"listen": "127.0.0.1:0"})),
+        ("POST", "/api/v1/collaborator/smtp", json!({"listen": "127.0.0.1:0"})),
+        ("PUT", "/api/v1/plugins/x", json!({"enabled": true})),
+        ("PUT", "/api/v1/plugins/x/hooks/request", json!({"action": "enable"})),
+        ("POST", "/api/v1/plugins/x/accept", json!({})),
+        ("PUT", "/api/v1/update", json!({"enabled": true})),
+        ("POST", "/api/v1/update/check", json!({})),
+    ] {
+        let r = h.api(Some(&owner.cookie), method, path, Some(body)).await;
+        assert_eq!(r.status, 403, "{method} {path}: {}", r.body);
+        assert!(r.body.contains("not available on a project server"), "{method} {path}: {}", r.body);
+    }
+}

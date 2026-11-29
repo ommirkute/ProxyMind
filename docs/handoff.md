@@ -299,7 +299,19 @@ and the audit writer; `Service::project_id` is now a cached field. `docs/api/ope
 a project axis (`docs/access-matrix.md`, `tests/matrix.rs` drives every route and tool under both forms, as a non-member and at a foreign id).
 The `api` and `tokens` suites in `crates/pm-api/tests/*/suite.rs` run twice (`api.rs`/`api_project.rs`, `tokens.rs`/`tokens_project.rs`: the files
 `include!` the suite with `PROJECT_PREFIX` false or true). Not done: the UI and the SDKs' default clients still use the legacy paths (step 8);
-the host, catalogue and several projects are step 3. Next: ADR-0023 step 2 (egress floor and hosted-mode refusals, threat model F-23).
+the host, catalogue and several projects are step 3.
+
+### Egress floor and hosted-mode refusals (ADR-0023 step 2, done; threat model F-23 closed)
+`pm-policy/src/floor.rs` (`Floor`, `FloorConfig`, address normalisation) and `Policy::set_floor`; `pm_replay::Egress` / `EgressHandle` live in the
+`Network` every sender of a project shares and are asked in `Sender::connect_alpn` and the QUIC connect (name, then every resolved address, then an
+upstream proxy and its addresses): that is the one enforcement point, so no send path has its own check. `pm-service/src/egress.rs` wires the
+policy's floor in (`PolicyEgress`), `Service::set_hosted` (a flag of the `TrustGate`) and `refuse_hosted`; `own_addresses.rs` collects the server's
+own addresses. Server settings: `pm-accounts/src/egress.rs` (one JSON text in `server_settings`), `pm-api/src/egress_api.rs` (`GET`/`PUT
+/auth/settings/egress`, `start` builds and applies the floor), `serve --egress-deny` / `--egress-upstream-allow`. Pitfalls: a test that sets
+`Network` overrides must set them after anything that saves settings (those re-read the project's network settings); `with_server_mode` marks the
+service hosted but does not set a floor (only `serve` and the settings API do, so API tests can still send to loopback mocks); an inactive floor is
+skipped entirely (no extra lookups). Not done: the UI page for the egress settings, per-project overrides (step 3+), the shared Collaborator listener
+(3.6). Next: ADR-0023 step 3 (catalogue and host with several projects).
 
 ### Tokens (ADR-0022 step 5, done)
 `pm3_<kind>_<64 hex>` tokens for agents, CI jobs and plugins, both modes; how to use them is `docs/server-mode.md` ("Tokens, login and the MCP bridge") and `docs/agents.md`. Code: `pm-accounts/src/token.rs` (the rules both modes share: format, HMAC, name, ceiling, tier-cap names, lifetime, `UseTracker`), `tokens.rs` (server: table `tokens`, migration 2, `create_token`/`authenticate_token`/`list_tokens`/`revoke_token`, `CONSOLE` for the CLI on the host, cascade on disable and membership removal), `token_file.rs` (single-user `<home>/tokens.json` + `tokens.key`, 0600, lock file, atomic replace); `pm-api/src/tokens_api.rs` (`/api/v1/tokens`, people only, `Perm::TokensManage[Others]`), `mcp_api.rs` (`POST /api/v1/mcp`), `server_mode.rs` (`authenticate_bearer`, `TokenContext`, `Me::role`, `token_restrictions`; bearer without a session cookie skips the browser CSRF layers) and `lib.rs` (single-user guard: `AppState::with_tokens`); `pm-policy` (`Policy::set_tier_cap`, checked first in `evaluate`, by actor id; one live token per actor id makes that sound); `pm-cli/src/{token_cmd,remote}.rs` (`token`, `login`, `logout`, `mcp --server`, `servers.json`); `ui/src/pages/Tokens.tsx` (Account in server mode, About in single-user mode). Tests: `pm-accounts` tokens module, `pm-api/tests/{tokens,server_mode}.rs`, `pm-policy/tests/tier_cap.rs`, `pm-service/tests/tier_cap.rs`, `pm-cli/tests/tokens.rs`, both browser tests. Next (step 6): roles per route and tool for tokens (only the viewer rule and the tier cap are enforced), token id and owner on every project audit record, events filtered by membership. The desktop app (`desktop/`) does not call `AppState::with_tokens` yet, so it refuses `pm3_` bearers.

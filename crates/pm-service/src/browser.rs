@@ -48,6 +48,7 @@ impl Service {
     /// Opens a browser window for a person to test with.
     pub async fn browser_open(&self, actor: &Actor, req: BrowserOpenRequest) -> Result<BrowserOpened> {
         self.require_actor(actor, Perm::BrowserOpen)?;
+        self.refuse_hosted("opening a browser")?;
         let info = self.proxy_info.get().ok_or_else(|| {
             ServiceError::Invalid("no proxy runs in this process: start ProxyMind with `proxymind ui`".into())
         })?;

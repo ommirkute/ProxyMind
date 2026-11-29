@@ -7,6 +7,17 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Egress floor and hosted-mode refusals** (ADR-0023 step 2; threat model F-23, closed). A project server holds a floor under every
+  project's rules of engagement: loopback, link-local and cloud metadata addresses, unspecified, multicast and reserved ranges, the
+  server's own addresses and whatever the admin lists are refused, on the **resolved** address (IPv4-mapped, NAT64, 6to4 and ISATAP forms
+  checked as the IPv4 address they carry), inside the connect path of every sender, so replay, race, scans, crawl, workflows, proofs,
+  identity logins, stream and WebSocket replay, integrations, the assistant and OIDC discovery are all held to it and a redirect, a
+  hostname override or a rules change gets around nothing. RFC 1918 and unique-local ranges stay allowed. Upstream proxy rules name only
+  hosts in `egress.upstream_allow` (none by default). New: `Policy::set_floor`, `pm_replay::Egress`, server settings
+  `GET`/`PUT /api/v1/auth/settings/egress` (server admin, fresh sign-in, audited), `proxymind serve --egress-deny` and
+  `--egress-upstream-allow` (and `--egress-allow ADDRESS`, command line only, to exempt loopback or the server's own address for something such as a local identity provider). On `serve`, listeners, the browser, plugins and plugin hooks, Collaborator listeners and the update settings
+  are refused with a clear `403` (the access matrix shows them denied for everyone). Single-user mode is unchanged: no floor, every one
+  of those works. An integration's "allow private destinations" needs the admin on a server. See `docs/server-mode.md`.
 - **A project is addressed in the URL** (ADR-0023 step 1). Every project route is also served as
   `/api/v1/projects/{project_id}/<route>`; `GET /api/v1/projects` lists the projects you belong to (the one project the server
   serves, today). The legacy `/api/v1/<route>` paths answer as before (the server's project for a session, the token's own for

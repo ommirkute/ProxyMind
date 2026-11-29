@@ -21,7 +21,9 @@ mod pool;
 pub mod race;
 
 pub use h2send::StreamedResponse;
-pub use net::{ClientCert, HostOverride, NetConfig, Network, ProxyKind, UpstreamProxy, UpstreamRule, Via};
+pub use net::{
+    ClientCert, Egress, EgressHandle, HostOverride, NetConfig, Network, ProxyKind, UpstreamProxy, UpstreamRule, Via,
+};
 
 const READ_CHUNK: usize = 16 * 1024;
 /// The most a connection buffers for one message (a hostile peer could
@@ -311,6 +313,8 @@ pub struct Sender {
     h3_max_body: usize,
     /// Connections kept for the proxy (see [`Sender::send_start_pooled`]).
     pool: std::sync::Arc<pool::Pool>,
+    /// The egress floor of a server: checked on every connection, on top of any per-call check.
+    egress: EgressHandle,
 }
 
 impl Sender {
@@ -323,12 +327,22 @@ impl Sender {
             read_timeout: Duration::from_secs(60),
             h3_max_body: h3send::MAX_BODY,
             pool: std::sync::Arc::default(),
+            egress: EgressHandle::default(),
         })
     }
 
-    /// Uses shared, live network settings (upstream proxy, client certificates).
+    /// Uses shared, live network settings (upstream proxy, client certificates) and the egress floor that goes with
+    /// them.
     pub fn with_network(mut self, net: Network) -> Self {
+        self.egress = net.egress_handle();
         self.net = net;
+        self
+    }
+
+    /// Holds every connection to the egress floor of `handle` (see [`Egress`]), without sharing the other network
+    /// settings. For senders that talk to model providers and the like.
+    pub fn with_egress(mut self, handle: EgressHandle) -> Self {
+        self.egress = handle;
         self
     }
 
@@ -436,14 +450,23 @@ impl Sender {
         alpn: Option<&[Vec<u8>]>,
     ) -> Result<(Box<dyn Io>, Option<Vec<u8>>)> {
         let upstream = self.net.upstream_for(&ep.host);
+        // The egress floor of a server (ADR-0023): the name first, then the resolved addresses below, whatever the
+        // caller's own check says. Without one, nothing here changes.
+        let egress = self.egress.get();
+        if let Some(e) = &egress {
+            e.check_host(&ep.host).map_err(|why| anyhow!("refused before connecting: {why}"))?;
+        }
         // A hostname override replaces DNS (for SOCKS5 too: the proxy gets the address).
         let pinned = self.net.address_for(&ep.host).or(ep.pin);
         let remote_dns = pinned.is_none()
             && (upstream.as_ref().is_some_and(|u| u.kind == ProxyKind::Socks5 && u.remote_dns)
                 || upstream.as_ref().is_some_and(|u| u.kind == ProxyKind::Http));
+        // Under the floor the proxy is given the addresses that were checked, never the name: it must not resolve
+        // again and reach an address nobody checked.
+        let pin_ips = pinned.is_some() || egress.is_some();
         // Direct connections and IP-based SOCKS need the target's addresses;
         // checks need them in every case.
-        let addrs: Vec<SocketAddr> = if upstream.is_none() || check.is_some() || !remote_dns {
+        let addrs: Vec<SocketAddr> = if upstream.is_none() || check.is_some() || egress.is_some() || !remote_dns {
             let addrs: Vec<SocketAddr> = match pinned {
                 Some(ip) => vec![SocketAddr::new(ip, ep.port)],
                 None => {
@@ -457,8 +480,11 @@ impl Sender {
             if addrs.is_empty() {
                 bail!("{} did not resolve to any address", ep.host);
             }
+            let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+            if let Some(e) = &egress {
+                e.check_addrs(&ips).map_err(|why| anyhow!("refused before connecting: {why}"))?;
+            }
             if let Some(check) = check {
-                let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
                 check(&ips).map_err(|why| anyhow!("refused before connecting: {why}"))?;
             }
             addrs
@@ -468,12 +494,21 @@ impl Sender {
         let tcp = match &upstream {
             None => self.tcp_any(&addrs).await?,
             Some(p) => {
+                // Only the proxies the administrator allowed, and not at an address the floor refuses.
+                if let Some(e) = &egress {
+                    e.check_upstream(&p.host).map_err(|why| anyhow!("refused before connecting: {why}"))?;
+                    e.check_host(&p.host).map_err(|why| anyhow!("refused before connecting: {why}"))?;
+                }
                 let proxy_addrs: Vec<SocketAddr> =
                     tokio::time::timeout(self.connect_timeout, tokio::net::lookup_host((p.host.as_str(), p.port)))
                         .await
                         .context("DNS lookup of the upstream proxy timed out")?
                         .with_context(|| format!("cannot resolve the upstream proxy {}", p.host))?
                         .collect();
+                if let Some(e) = &egress {
+                    let ips: Vec<IpAddr> = proxy_addrs.iter().map(SocketAddr::ip).collect();
+                    e.check_addrs(&ips).map_err(|why| anyhow!("refused before connecting: {why}"))?;
+                }
                 // SOCKS5 with local DNS tries each checked address in turn,
                 // like a direct connection. So do HTTP CONNECT tunnels whose
                 // addresses were checked (unless `remote_dns` asks the proxy to
@@ -485,9 +520,9 @@ impl Sender {
                 let ips = || addrs.iter().map(|a| net::SocksTarget::Ip(a.ip())).collect();
                 let tunnel = ep.scheme == "https" || ep.scheme == "tcp";
                 let targets: Vec<net::SocksTarget<'_>> = match p.kind {
-                    ProxyKind::Socks5 if (!p.remote_dns || pinned.is_some()) && !addrs.is_empty() => ips(),
+                    ProxyKind::Socks5 if (!p.remote_dns || pin_ips) && !addrs.is_empty() => ips(),
                     ProxyKind::Http
-                        if tunnel && !addrs.is_empty() && (pinned.is_some() || (check.is_some() && !p.remote_dns)) =>
+                        if tunnel && !addrs.is_empty() && (pin_ips || (check.is_some() && !p.remote_dns)) =>
                     {
                         ips()
                     }

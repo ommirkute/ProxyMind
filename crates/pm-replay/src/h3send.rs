@@ -120,6 +120,10 @@ impl Sender {
         ep: &Endpoint,
         check: Option<AddrCheck<'_>>,
     ) -> Result<(quinn::Endpoint, quinn::Connection)> {
+        let egress = self.egress.get();
+        if let Some(e) = &egress {
+            e.check_host(&ep.host).map_err(|why| anyhow!("refused before connecting: {why}"))?;
+        }
         let pinned = self.net.address_for(&ep.host).or(ep.pin);
         let addrs: Vec<SocketAddr> = match pinned {
             Some(ip) => vec![SocketAddr::new(ip, ep.port)],
@@ -132,8 +136,11 @@ impl Sender {
         if addrs.is_empty() {
             bail!("{} did not resolve to any address", ep.host);
         }
+        let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+        if let Some(e) = &egress {
+            e.check_addrs(&ips).map_err(|why| anyhow!("refused before connecting: {why}"))?;
+        }
         if let Some(check) = check {
-            let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
             check(&ips).map_err(|why| anyhow!("refused before connecting: {why}"))?;
         }
 

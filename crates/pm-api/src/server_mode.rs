@@ -66,12 +66,21 @@ pub struct ServerMode {
     pub passkey_rp: Result<pm_accounts::webauthn::RelyingParty, String>,
     /// What is remembered about OIDC providers (discovery, keys) and the client that talks to them.
     pub(crate) oidc: crate::oidc_http::OidcRuntime,
+    /// What the egress floor needs beside the saved settings (ADR-0023): see [`ServerMode::with_egress`].
+    pub egress: crate::egress_api::EgressRuntime,
 }
 
 impl ServerMode {
     pub fn new(accounts: Arc<Accounts>, clock: Arc<dyn Clock>, project_id: String, plan: ListenPlan) -> Self {
         let passkey_rp = plan.passkey_rp();
-        Self { accounts, clock, project_id, plan, passkey_rp, oidc: Default::default() }
+        Self { accounts, clock, project_id, plan, passkey_rp, oidc: Default::default(), egress: Default::default() }
+    }
+
+    /// Tells the settings API where this server listens and what names it is reached by, and what the command line
+    /// added to the egress floor, so that saving the settings recomputes the same floor `proxymind serve` started with.
+    pub fn with_egress(mut self, egress: crate::egress_api::EgressRuntime) -> Self {
+        self.egress = egress;
+        self
     }
 
     /// TLS here, or a proxy that terminates it: cookies are `Secure` and named `__Host-pm_session`.

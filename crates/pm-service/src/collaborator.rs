@@ -133,6 +133,7 @@ impl Service {
             Perm::ListenersWrite,
             Denial::message("only people can start the SMTP listener (it opens a port)"),
         )?;
+        self.refuse_hosted("starting the SMTP listener")?;
         if self.smtp_listening.get().is_some() {
             return Err(ServiceError::Invalid("the SMTP listener already runs in this process".into()));
         }
@@ -191,6 +192,7 @@ impl Service {
             Perm::ListenersWrite,
             Denial::message("only people can start the callback listener (it opens a port)"),
         )?;
+        self.refuse_hosted("starting the callback listener")?;
         if self.oast_listening.get().is_some() {
             return Err(ServiceError::Invalid("the callback listener already runs in this process".into()));
         }

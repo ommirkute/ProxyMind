@@ -242,7 +242,7 @@ try {
   let setupUrl = "";
   const server = spawn(
     BIN,
-    ["-p", project, "--home", home, "serve", "--accounts", "--server-home", join(dir, "server"), "--listen", `127.0.0.1:${port}`],
+    ["-p", project, "--home", home, "serve", "--accounts", "--server-home", join(dir, "server"), "--listen", `127.0.0.1:${port}`, "--egress-allow", "127.0.0.1"],
     { stdio: ["pipe", "pipe", "pipe"] },
   );
   children.push(server);

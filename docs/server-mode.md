@@ -143,6 +143,64 @@ while the server runs.
 - **Not accepted in server mode:** the install token (`/auth?token=` is 404, `Authorization: Bearer <install token>` is 401).
   What replaces it for scripts, CI and agents is a `pm3_` token (next section).
 
+## Where the server may connect: the egress floor
+
+A project owner writes the project's rules of engagement, and the rules decide where the server sends traffic, so the server
+holds a floor under every project that no rules can lift (ADR-0023, threat model F-23). `proxymind serve` turns it on before
+anything connects. It is checked inside the connect path of every sender, on the **resolved** addresses: a name is resolved once,
+every address it gave is checked, and the connection goes to one of exactly those addresses. So replay, race, scans, crawl,
+workflows, proofs, identity logins, stream and WebSocket replay, integrations, the assistant's model calls and OIDC discovery
+are all held to it, whether the target is written as an address, as a name, through a hostname override or after a redirect a
+scan or crawl follows. Allowed traffic is not changed in any way: the floor only refuses a connection.
+
+Refused by default (`address` includes its IPv4-mapped form, and the IPv4 address inside a NAT64, 6to4 or ISATAP address):
+
+- loopback (`127.0.0.0/8`, `::1`), `0.0.0.0/8` and `::`, multicast, the reserved block `240.0.0.0/4` and broadcast;
+- link-local (`169.254.0.0/16`, `fe80::/10`), which holds the cloud metadata service `169.254.169.254`, plus the other metadata
+  addresses `fd00:ec2::254`, `100.100.100.200` and `168.63.129.16`, and the names `metadata.google.internal`, `metadata.goog`,
+  `metadata`, `instance-data`, `localhost` and `*.localhost`;
+- **this server's own addresses**: what it listens on, its interfaces' addresses (read from `/proc/net` on Linux; elsewhere the
+  addresses of the default routes), and what the public origin's host and the machine's host name resolve to. This is a snapshot
+  taken at start and whenever the settings are saved.
+
+**Allowed**: public addresses and RFC 1918, unique-local and shared (100.64/10) ranges, because internal engagements are the
+product. If your management network is one of them, list it.
+
+**Admin settings** (server admins, a fresh sign-in for a change, audited as `egress_settings_changed`; stored in `server.db`):
+
+```bash
+curl -b cookie https://pm.example.com/api/v1/auth/settings/egress                       # what is saved, and every network refused now
+curl -b cookie -X PUT -H 'X-ProxyMind: 1' -H 'Content-Type: application/json' https://pm.example.com/api/v1/auth/settings/egress \
+  -d '{"deny": ["10.99.0.0/16", "192.168.1.5"], "upstream_allow": ["proxy.corp"], "integrations_allow_private": false}'
+proxymind serve --accounts … --egress-deny 10.99.0.0/16 --egress-upstream-allow proxy.corp     # added to the saved lists
+```
+
+- `deny`: more networks to refuse (CIDRs or single addresses). The built-in list cannot be shortened; a saved text that does not
+  parse stops the server from starting.
+- `upstream_allow`: the upstream proxy hosts a project may name. **None by default**: a tester who needs a customer VPN captures
+  locally and uploads. A proxy is also refused when its own address is in the floor. Under a floor the proxy is handed the checked
+  address of the target, never the name, so it cannot resolve again; a name that only the proxy can resolve is refused, and plain HTTP
+  through an HTTP proxy still goes by name (the proxy resolves it on its side).
+- `integrations_allow_private`: lets an integration's "allow private destinations" flag take effect (an office Jira on the
+  private network). Without it the flag cannot be saved. Loopback, link-local and this server's own addresses are refused either way.
+
+- `proxymind serve --egress-allow ADDRESS` (command line only, repeatable) exempts an address for something on this machine that the
+  server must reach, such as an identity provider on loopback. Only loopback and the server's own addresses can be exempted; metadata,
+  link-local, multicast, reserved ranges and your own `deny` entries stay refused. No setting of the API can do this.
+
+A refused connection says `the egress floor refuses <address>: …` in the exchange's error, the scan or the integration's delivery
+log. A name that resolves to a refused address is refused like the address.
+
+### Hosted mode: acts that belong to the machine
+
+On a project server these are refused to everyone, owners included, with `403` and "… is not available on a project server":
+adding or changing proxy listeners (a saved `proxy_listeners` setting is never started), opening a browser window, starting the
+Collaborator HTTP or SMTP listener, turning plugins or plugin hooks on, accepting plugin permissions, and the update settings
+and check. No plugin runs on a server (none is listed, no passive check, hook, panel or active check). Run those on your own
+machine with `proxymind ui` and upload (capture is ADR-0023 step 7), or ask the server's administrator. The access matrix
+(`docs/access-matrix.md`) shows each of these routes as denied for every caller. The single-user commands keep today's behaviour:
+there is no floor and every one of these works.
+
 ## The audit log, its checkpoints and the keys
 
 - The project's audit log is **keyed** on a server: every record carries an HMAC under a key derived from `server.key`, so
@@ -548,4 +606,6 @@ token's: `--actor` means nothing here.
   person's groups apply at their next sign-in, not while a session lives; an email is never an identity, so a person who changes provider
   account is a new identity; deleting a provider unlinks its identities.
 - Checkpoints are only as good as the copy you keep elsewhere (see "The audit log, its checkpoints and the keys").
+- The egress floor's own-address list is a snapshot (see "Where the server may connect"); the web UI has no page for the egress settings yet
+  (the API and `--egress-deny` are there).
 - Open findings of the security review are in `docs/security-review-phase3.md`.

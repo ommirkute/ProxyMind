@@ -78,6 +78,8 @@ struct Inner {
     in_memory: bool,
     home: OnceLock<PathBuf>,
     cache: Mutex<Option<(Instant, bool)>>,
+    /// This process is a project server (ADR-0023): nothing a project file says opens a port or runs a plugin.
+    hosted: std::sync::atomic::AtomicBool,
 }
 
 /// Decides whether the project in a store is trusted in this installation. Cheap to clone; the service, the
@@ -184,7 +186,14 @@ fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
 
 impl TrustGate {
     pub fn new(in_memory: bool) -> Self {
-        Self { inner: Arc::new(Inner { in_memory, home: OnceLock::new(), cache: Mutex::new(None) }) }
+        Self {
+            inner: Arc::new(Inner {
+                in_memory,
+                home: OnceLock::new(),
+                cache: Mutex::new(None),
+                hosted: Default::default(),
+            }),
+        }
     }
 
     /// The home folder, once attached.
@@ -269,6 +278,16 @@ impl TrustGate {
     }
 
     /// Whether the project is trusted, from a verdict at most a second old.
+    /// Marks this process as a project server (see [`Service::set_hosted`]).
+    pub(crate) fn set_hosted(&self, on: bool) {
+        self.inner.hosted.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether this process is a project server.
+    pub fn is_hosted(&self) -> bool {
+        self.inner.hosted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn is_trusted(&self, store: &Store) -> bool {
         if self.inner.in_memory {
             return true;
