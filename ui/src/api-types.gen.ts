@@ -1934,6 +1934,16 @@ export interface IdentityCheck {
   status: string;
 }
 
+/** Body of `PUT /identities/{name}/hosts`. */
+export interface IdentityHostsBody {
+  /**
+   * The complete list of hosts (names or IP addresses; a URL is reduced to its host). Each covers itself and its
+   * subdomains; no wildcards, ports or schemes. At most 64. An empty list stops the identity being applied
+   * anywhere.
+   */
+  hosts: string[];
+}
+
 /** What anyone (including agents) may see about an identity: names, never values. */
 export interface IdentityInfo {
   cookies: string[];
@@ -1941,6 +1951,12 @@ export interface IdentityInfo {
   has_health_check: boolean;
   has_login: boolean;
   headers: string[];
+  /**
+   * The hosts these credentials may be sent to: each also covers its subdomains. A send as this identity toward
+   * any other host is refused (threat model F-18). Empty means nowhere, until a person adds hosts. Agents read
+   * this; only people change it.
+   */
+  hosts: string[];
   /** Whether a learned logged-out signature is set. */
   logged_out: boolean;
   /** Steps in the login recipe. */
@@ -2252,6 +2268,14 @@ export interface ListenBody {
 }
 
 export interface ListenerConfig {
+  /**
+   * Client addresses that may connect: IP addresses and CIDR ranges, IPv4 and IPv6 (`192.168.1.0/24`,
+   * `10.0.0.7`, `fd00::/8`; at most 64). Anyone else is disconnected at accept, before a byte is read or
+   * written, and counted. Empty: every client, which is only allowed for a loopback `bind`; a listener
+   * beyond loopback does not start without at least one entry. `0.0.0.0/0` and `::/0` allow every client on
+   * purpose (the open-proxy risk in docs/threat-model.md, F-4).
+   */
+  allow_clients?: string[];
   /** Address and port, e.g. `127.0.0.1:8081` or `0.0.0.0:8082`. */
   bind?: string;
   /** Listen on this address (false: configured but off). */
@@ -2294,6 +2318,8 @@ export interface ListenerStatus {
   error?: string | null;
   /** `http` or `socks5`. */
   kind: ListenerKind;
+  /** Connections from addresses outside `allow_clients` that were closed at accept since the listener started. */
+  refused_clients: number;
   running: boolean;
   /** Redirected traffic is accepted (see `ListenerConfig::transparent`). */
   transparent: boolean;

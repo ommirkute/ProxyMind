@@ -117,6 +117,7 @@ async fn write_checks_find_the_cross_user_write_and_the_redos_only() {
                 },
                 health: None,
                 logged_out: None,
+                hosts: vec!["127.0.0.1".into()],
                 login: None,
             },
         )

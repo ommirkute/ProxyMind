@@ -195,6 +195,10 @@ that is not set is an error (exit 2) before anything is sent.
 }
 ```
 
+An identity's credentials are sent only to its hosts (threat model F-18). A file that does not list `hosts` gets the run's
+target, plus the hosts of its own `login` and `health` URLs (each host also covers its subdomains); add `"hosts": ["a.example.com", "b.example.com"]` when the
+credentials are for more than one site.
+
 Use test accounts on the test environment. The first `--identity` scans; with two or more, each is crawled and the
 access-control checks (IDOR, missing function-level checks, GraphQL object access) run between them. When a session
 expires during the scan the identity logs in again; if that keeps failing the run stops with "session lost".

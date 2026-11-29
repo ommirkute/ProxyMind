@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 use parking_lot::{Mutex, RwLock};
+use pm_core::allow::{AllowList, ClientFilter};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
@@ -65,6 +66,12 @@ pub struct ListenerConfig {
     pub redirect_port: u16,
     /// With a redirect: connect to it with TLS even for plain-HTTP clients.
     pub force_tls: bool,
+    /// Client addresses that may connect: IP addresses and CIDR ranges, IPv4 and IPv6 (`192.168.1.0/24`,
+    /// `10.0.0.7`, `fd00::/8`; at most 64). Anyone else is disconnected at accept, before a byte is read or
+    /// written, and counted. Empty: every client, which is only allowed for a loopback `bind`; a listener
+    /// beyond loopback does not start without at least one entry. `0.0.0.0/0` and `::/0` allow every client on
+    /// purpose (the open-proxy risk in docs/threat-model.md, F-4).
+    pub allow_clients: Vec<String>,
 }
 
 impl Default for ListenerConfig {
@@ -79,6 +86,7 @@ impl Default for ListenerConfig {
             redirect_host: String::new(),
             redirect_port: 0,
             force_tls: false,
+            allow_clients: Vec::new(),
         }
     }
 }
@@ -114,6 +122,21 @@ impl ListenerConfig {
         c
     }
 
+    /// The allowed clients, parsed.
+    pub fn allow(&self) -> Result<AllowList> {
+        AllowList::parse(&self.allow_clients).map_err(|e| anyhow::anyhow!("listener {}: {e}", self.bind))
+    }
+
+    /// Why this listener must not start, if it must not: it listens beyond this machine and no client is allowed
+    /// (a project saved before `allow_clients` existed, or one edited by hand).
+    pub fn exposure_refusal(&self) -> Option<String> {
+        let addr = self.addr().ok()?;
+        match self.allow() {
+            Ok(list) => list.require_for_bind(addr).err().map(|why| format!("not started: {why}")),
+            Err(e) => Some(format!("not started: {e:#}")),
+        }
+    }
+
     pub fn redirect(&self) -> Option<Redirect> {
         let host = self.redirect_host.trim();
         (!host.is_empty()).then(|| Redirect {
@@ -132,6 +155,10 @@ pub fn validate(list: &[ListenerConfig]) -> Result<()> {
         let addr = l.addr()?;
         ensure!(addr.port() != 0, "listener {}: pick a port", l.bind);
         ensure!(seen.insert(addr), "listener {} is listed twice", l.bind);
+        let allow = l.allow()?;
+        if let Err(why) = allow.require_for_bind(addr) {
+            bail!("listener {}: {why}", l.bind);
+        }
         ensure!(
             l.username.len() <= MAX_LOGIN_LEN && l.password.len() <= MAX_LOGIN_LEN,
             "listener {}: the username and password are at most {MAX_LOGIN_LEN} bytes",
@@ -188,6 +215,8 @@ pub struct ListenerStatus {
     pub running: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Connections from addresses outside `allow_clients` that were closed at accept since the listener started.
+    pub refused_clients: u64,
 }
 
 struct Running {
@@ -197,6 +226,7 @@ struct Running {
     kind: ListenerKind,
     transparent: bool,
     error: Option<String>,
+    filter: ClientFilter,
 }
 
 impl Drop for Running {
@@ -234,6 +264,28 @@ impl Listeners {
         running.retain(|k, _| keys.contains_key(k));
         for (key, cfg) in keys {
             let redirect = cfg.redirect();
+            // Beyond loopback with nobody allowed (an older project, or a file edited by hand): never open it.
+            // A listener that was running is stopped, so removing the last entry does not leave it open.
+            let allow = match (cfg.exposure_refusal(), cfg.allow()) {
+                (None, Ok(list)) => list,
+                (why, _) => {
+                    let why = why.unwrap_or_else(|| "not started: bad allowed clients".into());
+                    tracing::warn!(listener = %key, "{why}");
+                    running.insert(
+                        key,
+                        Running {
+                            task: None,
+                            redirect: Arc::new(RwLock::new(redirect)),
+                            login: Arc::new(RwLock::new(cfg.login())),
+                            kind: cfg.kind,
+                            transparent: cfg.transparent,
+                            error: Some(why),
+                            filter: ClientFilter::default(),
+                        },
+                    );
+                    continue;
+                }
+            };
             if let Some(r) = running.get_mut(&key)
                 && r.task.is_some()
                 && r.kind == cfg.kind
@@ -241,10 +293,12 @@ impl Listeners {
             {
                 *r.redirect.write() = redirect;
                 *r.login.write() = cfg.login();
+                r.filter.set(allow);
                 continue;
             }
             let shared = Arc::new(RwLock::new(redirect));
             let login: SocksLogin = Arc::new(RwLock::new(cfg.login()));
+            let filter = ClientFilter::new(allow);
             let bound = if cfg.transparent { bind_transparent(&key) } else { bind(&key) };
             let (kind, transparent) = (cfg.kind, cfg.transparent);
             let entry = match bound {
@@ -254,28 +308,35 @@ impl Listeners {
                         let proxy = self.proxy.clone();
                         let shared = shared.clone();
                         let login = login.clone();
+                        let filter = filter.clone();
                         async move {
                             let result = match (kind, transparent) {
-                                (ListenerKind::Socks5, _) => proxy.run_socks5(l, shared, login).await,
+                                (ListenerKind::Socks5, _) => proxy.run_socks5_filtered(l, shared, login, filter).await,
                                 (ListenerKind::Http, true) => {
                                     let provider = l.local_addr().map(SystemOriginalDst::new);
                                     match provider {
-                                        Ok(p) => proxy.run_transparent(l, shared, Arc::new(p)).await,
+                                        Ok(p) => proxy.run_transparent_filtered(l, shared, Arc::new(p), filter).await,
                                         Err(e) => Err(e.into()),
                                     }
                                 }
-                                (ListenerKind::Http, false) => proxy.run_with(l, shared).await,
+                                (ListenerKind::Http, false) => proxy.run_filtered(l, shared, filter).await,
                             };
                             if let Err(e) = result {
                                 tracing::warn!(error = %e, "proxy listener stopped");
                             }
                         }
                     });
-                    Running { task: Some(task), redirect: shared, login, kind, transparent, error: None }
+                    Running { task: Some(task), redirect: shared, login, kind, transparent, error: None, filter }
                 }
-                Err(e) => {
-                    Running { task: None, redirect: shared, login, kind, transparent, error: Some(format!("{e:#}")) }
-                }
+                Err(e) => Running {
+                    task: None,
+                    redirect: shared,
+                    login,
+                    kind,
+                    transparent,
+                    error: Some(format!("{e:#}")),
+                    filter,
+                },
             };
             running.insert(key, entry);
         }
@@ -292,6 +353,7 @@ impl Listeners {
                 transparent: r.transparent,
                 running: r.task.as_ref().is_some_and(|t| !t.is_finished()),
                 error: r.error.clone(),
+                refused_clients: r.filter.refused(),
             })
             .collect();
         out.sort_by(|a, b| a.bind.cmp(&b.bind));
@@ -350,6 +412,29 @@ mod tests {
         let redirect = ListenerConfig { redirect_host: "api.test".into(), redirect_port: 443, force_tls: true, ..ok };
         assert!(validate(std::slice::from_ref(&redirect)).is_ok());
         assert_eq!(redirect.redirect(), Some(Redirect { host: "api.test".into(), port: 443, force_tls: true }));
+    }
+
+    #[test]
+    fn allowed_clients_are_parsed_and_required_beyond_loopback() {
+        let lan = ListenerConfig { bind: "0.0.0.0:18090".into(), ..Default::default() };
+        let e = validate(std::slice::from_ref(&lan)).unwrap_err().to_string();
+        assert!(e.contains("0.0.0.0:18090") && e.contains("no allowed clients"), "{e}");
+        assert!(lan.exposure_refusal().is_some_and(|m| m.starts_with("not started")));
+        let with = ListenerConfig { allow_clients: vec!["192.168.1.0/24".into(), "fd00::/8".into()], ..lan.clone() };
+        assert!(validate(std::slice::from_ref(&with)).is_ok() && with.exposure_refusal().is_none());
+        assert!(with.allow().unwrap().contains("192.168.1.9".parse().unwrap()));
+        // Loopback needs none, and may still restrict.
+        let local = ListenerConfig { bind: "127.0.0.1:18091".into(), ..Default::default() };
+        assert!(validate(std::slice::from_ref(&local)).is_ok() && local.exposure_refusal().is_none());
+        let bad = ListenerConfig { allow_clients: vec!["192.168.1.0/99".into()], ..local.clone() };
+        assert!(validate(std::slice::from_ref(&bad)).unwrap_err().to_string().contains("192.168.1.0/99"));
+        assert!(bad.exposure_refusal().is_some());
+        // Old saved settings have no field; the new field round-trips and unknown names are still refused.
+        let old: ListenerConfig = serde_json::from_str(r#"{"bind":"0.0.0.0:9"}"#).unwrap();
+        assert!(old.allow_clients.is_empty());
+        let round: ListenerConfig = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(round, with);
+        assert!(serde_json::from_str::<ListenerConfig>(r#"{"bind":"127.0.0.1:9","allow":["x"]}"#).is_err());
     }
 
     #[test]

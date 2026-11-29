@@ -125,6 +125,8 @@ pub fn operations() -> Vec<Operation> {
         op("get", "/identities", "identities", "Saved identities (sessions to test as).").out::<Vec<IdentityInfo>>(),
         op("post", "/identities/capture", "identity_capture", "Save the credentials of a recorded exchange as an identity.")
             .body::<CaptureBody>().out::<IdentityInfo>(),
+        op("put", "/identities/{name}/hosts", "identity_hosts", "Replace the hosts an identity's credentials may be sent to (people only). Each host covers itself and its subdomains; a send as the identity toward any other host is refused. An empty list stops it being applied anywhere.")
+            .body::<IdentityHostsBody>().out::<IdentityInfo>(),
         op("post", "/identities/{name}/check", "identity_check", "Check whether an identity is still logged in.").out::<IdentityCheck>(),
         op("post", "/identities/record-login", "identity_record_login", "Record a login flow from exchanges so it can be repeated.")
             .body::<RecordLoginBody>().out::<LoginRecording>(),

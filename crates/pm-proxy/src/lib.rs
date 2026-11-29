@@ -37,6 +37,7 @@ pub use capture::{HANDSHAKE_TIMEOUT as SOCKS5_HANDSHAKE_TIMEOUT, RawStats, Socks
 use intercept::{Decision, Kind};
 pub use intercept::{InterceptQueue, InterceptSettings, QueueChange, QueueObserver};
 pub use listeners::{ListenerConfig, ListenerKind, ListenerStatus, Listeners, Redirect};
+pub use pm_core::allow::{Admit, AllowList, ClientFilter};
 pub use pm_store::NewExchange as RecordedExchange;
 use pm_store::{NewExchange, NewWsMessage, Store, StoreHandle, StreamOp, WsTarget};
 use pm_tls::CertAuthority;
@@ -433,7 +434,18 @@ impl Proxy {
         listener: TcpListener,
         redirect: Arc<parking_lot::RwLock<Option<Redirect>>>,
     ) -> Result<()> {
-        self.run_mode(listener, capture::Accept::Http, redirect).await
+        self.run_filtered(listener, redirect, ClientFilter::default()).await
+    }
+
+    /// [`Proxy::run_with`] that disconnects clients the filter does not admit, at accept, before a byte is read
+    /// or written (threat model F-4). The filter's list can change while the listener runs.
+    pub async fn run_filtered(
+        self: Arc<Self>,
+        listener: TcpListener,
+        redirect: Arc<parking_lot::RwLock<Option<Redirect>>>,
+        filter: ClientFilter,
+    ) -> Result<()> {
+        self.run_mode(listener, capture::Accept::Http, redirect, filter).await
     }
 
     pub(crate) async fn handle_client(self: Arc<Self>, tcp: TcpStream, ctx: Ctx) -> Result<()> {

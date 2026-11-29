@@ -552,10 +552,11 @@ mod tests {
                  ALTER TABLE audit_log DROP COLUMN session_id; ALTER TABLE audit_log DROP COLUMN client_addr;
                  ALTER TABLE audit_log DROP COLUMN mac;
                  DROP TABLE integration_deliveries; ALTER TABLE findings DROP COLUMN issue_links;
-                 DROP TABLE workflow_runs; DROP TABLE stream_chunks; DROP TABLE streams;",
+                 DROP TABLE workflow_runs; DROP TABLE stream_chunks; DROP TABLE streams;
+                 ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (crate::MIGRATIONS.len() - 5) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (crate::MIGRATIONS.len() - 6) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         assert_eq!(s.get_setting("keep").unwrap().as_deref(), Some("me"));

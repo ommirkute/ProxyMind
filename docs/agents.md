@@ -112,6 +112,8 @@ proxymind authz check 4 --as bob
 
 Verdicts: `denied`, `same_as_owner` (bob got alice's data: possible IDOR/BOLA), `allowed_different`, `inconclusive`. Timestamps, request IDs and other values that change on every response are learned and ignored, so the comparison is about meaning, not bytes. Agents can do the same with `identity_capture`, `authz_check` and `replay_send` with `identity`.
 
+**An identity's credentials go only to its hosts** (threat model F-18). Capturing records the host of the exchange; the identity's cookies and headers are applied to that host and its subdomains (`app.example.com` covers `api.app.example.com`, not `example.com`), and to no other host, so a login captured on one site cannot be carried to another site that happens to be in scope. A send that would apply an identity toward another host is **refused** (it is not put up for approval, and it is audited as `identity_host_refused`); sending without the identity is unaffected. `identity_list` shows each identity's `hosts`; only a person changes them (`proxymind identity hosts alice app.example.com api.example.com`, the Edit hosts control on the Authz page, `PUT /api/v1/identities/{name}/hosts`): an agent can read the list and cannot widen it, and there is no MCP tool for it. Capturing again on a host the identity already covers keeps the person's additions; capturing on a different host starts the list over with that host alone. An identity with no hosts (one defined by hand with no health check or login recipe to take a host from, or an older identity whose host cannot be found) is applied nowhere until a person adds one, and the error says so. Listeners (`proxymind ui` and `proxymind proxy` beyond loopback, the Setup page) are people-only too: an agent cannot add one or widen its allowed clients.
+
 ## Try it on the demo target
 
 ```bash
@@ -170,7 +172,7 @@ Users are `alice/alice123`, `bob/bob123` and `admin/admin123`. It contains plant
 | `race_send` | Race-condition test: send copies of a request so they arrive together (HTTP/2 single-packet or last-byte sync); responses grouped |
 | `ws_send` | Open a new WebSocket like a recorded one, send messages and get every message both ways (sending needs approval by default) |
 | `replay_send` | Send a request (new, resent or edited) through the policy gate. Write `HTTP/2` in the request line to send it over HTTP/2 |
-| `identity_list` | Test identities and their session status (names only, never values) |
+| `identity_list` | Test identities, their session status and the hosts their credentials go to (names only, never values) |
 | `identity_capture` | Create an identity from the cookies/auth headers of a recorded request |
 | `identity_check` | Check a session, logging in again automatically if a login recipe exists |
 | `authz_check` | Re-send a recorded GET as other identities and anonymously; compare with the owner's response |

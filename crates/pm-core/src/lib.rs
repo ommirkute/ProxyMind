@@ -1,5 +1,7 @@
 //! Small shared helpers used across ProxyMind crates.
 
+pub mod allow;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Milliseconds since the Unix epoch.

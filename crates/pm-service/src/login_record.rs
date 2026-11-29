@@ -424,6 +424,20 @@ impl Service {
             notes.push(format!("health check: {} {}", h.method, h.url));
         }
         ident.auth = auth.clone();
+        // F-18: a person recorded this login, so the credentials are for the site they were seen on and the steps
+        // that gave them; what an identity already had stays.
+        let seen_on: Vec<String> = std::iter::once(recs[last].origin.as_str())
+            .chain(needed.iter().map(|&i| recs[i].origin.as_str()))
+            .chain(ident.health.iter().map(|h| h.url.as_str()))
+            .filter_map(|o| crate::replay::parse_url_endpoint(o).ok().map(|e| e.host))
+            .collect();
+        for h in seen_on {
+            if let Ok(h) = pm_identity::normalize_host(&h)
+                && !ident.hosts.contains(&h)
+            {
+                ident.hosts.push(h);
+            }
+        }
         ident.login = Some(LoginRecipe { steps });
         let created_by =
             self.store.read(|db| db.get_identity(name))?.map(|r| r.created_by).unwrap_or_else(|| actor.id());
@@ -432,7 +446,7 @@ impl Service {
         self.audit(
             &actor.id(),
             "identity_record_login",
-            json!({ "name": name, "from": from, "to": to, "steps": ids }),
+            json!({ "name": name, "from": from, "to": to, "steps": ids, "hosts": ident.hosts }),
             "allow",
         )?;
         Ok(LoginRecording {

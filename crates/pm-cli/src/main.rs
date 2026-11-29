@@ -52,6 +52,11 @@ enum Command {
         /// Speak only HTTP/1.1 to browsers (HTTP/2 is offered by default).
         #[arg(long)]
         no_http2: bool,
+        /// Clients that may use the proxy: an IP address or CIDR range (192.168.1.0/24, fd00::/8); repeat the flag
+        /// or separate with commas. Required when --listen is beyond loopback (0.0.0.0/0 and ::/0 allow every client
+        /// on purpose). Other clients are disconnected before a byte is read.
+        #[arg(long = "allow-client", value_delimiter = ',')]
+        allow_client: Vec<String>,
     },
     /// Manage the interception CA.
     Ca {
@@ -277,9 +282,20 @@ enum Command {
         /// Allow the UI/API to listen on a non-loopback address. Only for a
         /// container whose port is published on the host's loopback
         /// (docker run -p 127.0.0.1:7777:7777); requests must still be
-        /// addressed to localhost and carry the token.
+        /// addressed to localhost and carry the token. Needs --allow-client.
         #[arg(long)]
         bind_any: bool,
+        /// Clients that may connect to the UI/API: an IP address or CIDR range; repeat the flag or separate with
+        /// commas. Required with --bind-any (inside a container, the address the published port arrives from, e.g.
+        /// 172.16.0.0/12). Other clients are disconnected before a byte is read. The token and the localhost Host
+        /// rule still apply.
+        #[arg(long = "allow-client", value_delimiter = ',')]
+        allow_client: Vec<String>,
+        /// Clients that may use the proxy listener (--proxy): an IP address or CIDR range; repeat the flag or
+        /// separate with commas. Required when --proxy is beyond loopback (0.0.0.0/0 and ::/0 allow every client on
+        /// purpose).
+        #[arg(long = "proxy-allow-client", value_delimiter = ',')]
+        proxy_allow_client: Vec<String>,
         /// Also open a browser window that goes through the proxy (its own
         /// profile; trusts ProxyMind's CA without installing it)
         #[arg(long)]
@@ -1088,6 +1104,13 @@ enum IdentityAction {
     /// Define an identity from a JSON file (name, role, auth, health, login).
     Set {
         file: PathBuf,
+    },
+    /// Set the hosts an identity's credentials may be sent to (replaces the list; none removes them all). Each host
+    /// covers itself and its subdomains. Credentials are applied to no other host (threat model F-18).
+    Hosts {
+        name: String,
+        /// Host names or IP addresses, e.g. app.example.com api.example.com
+        hosts: Vec<String>,
     },
     /// Check an identity's session (logs in again if needed).
     Check {
@@ -1960,7 +1983,13 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
     service.audit_system("server_start", serde_json::json!({}))?;
     tokio::spawn(service.clone().run_audit_checkpoints(std::time::Duration::from_secs(3600)));
     let service_at_exit = service.clone();
-    let rt = Runtime { proxy: a.proxy, no_http2: a.no_http2, open_browser_as: None };
+    // The proxy here is loopback only (checked above), so no allow-list is needed.
+    let rt = Runtime {
+        proxy: a.proxy,
+        no_http2: a.no_http2,
+        proxy_filter: pm_proxy::ClientFilter::default(),
+        open_browser_as: None,
+    };
     let setup = start_runtime(cli, &service, &home, rt).await?;
 
     let tls = match tls_kind {
@@ -2050,8 +2079,24 @@ struct Runtime<'a> {
     /// Where the interception proxy listens; `None` runs without it.
     proxy: Option<SocketAddr>,
     no_http2: bool,
+    /// Which clients may use the proxy (threat model F-4); empty only for a loopback address.
+    proxy_filter: pm_proxy::ClientFilter,
     /// Open the built-in browser as this person once the proxy is up.
     open_browser_as: Option<&'a Actor>,
+}
+
+/// Parses `--allow-client` style entries for the listener at `addr` and checks the rule for that address: beyond
+/// loopback at least one entry is needed (threat model F-4). `flag` names the option in the error.
+fn client_filter(addr: SocketAddr, entries: &[String], flag: &str) -> Result<pm_proxy::ClientFilter> {
+    let list = pm_proxy::AllowList::parse(entries).map_err(|e| anyhow::anyhow!("{flag}: {e}"))?;
+    list.require_for_bind(addr).map_err(|why| anyhow::anyhow!("{why}; add {flag} <address or range>"))?;
+    if !addr.ip().is_loopback() && list.allows_any_address() {
+        eprintln!(
+            "warning: {addr} allows every client address ({flag} includes 0.0.0.0/0 or ::/0): anyone who can reach \
+             it can connect"
+        );
+    }
+    Ok(pm_proxy::ClientFilter::new(list))
 }
 
 /// The parts both `ui` and `serve` start around a project's service: plugins, interrupted AI scans, the proxy with its
@@ -2097,7 +2142,7 @@ async fn start_runtime(
         )?;
         let l = tokio::net::TcpListener::bind(proxy).await.with_context(|| format!("binding proxy on {proxy}"))?;
         pm_proxy::listeners::warn_if_exposed(*proxy);
-        tokio::spawn(p.run(l));
+        tokio::spawn(p.run_filtered(l, Arc::default(), rt.proxy_filter.clone()));
         eprintln!("Proxy on http://{proxy} (CA: {})", ca.ca_cert_path().display());
         service.attach_proxy_info(pm_service::ProxyInfo {
             addr: proxy.to_string(),
@@ -2254,7 +2299,9 @@ async fn run() -> Result<()> {
                 std::process::exit(code);
             }
         }
-        Command::Proxy { listen, verify_upstream, no_http2 } => {
+        Command::Proxy { listen, verify_upstream, no_http2, allow_client } => {
+            // Decide before anything is opened: a listener beyond loopback with nobody allowed does not start.
+            let filter = client_filter(*listen, allow_client, "--allow-client")?;
             let ca = Arc::new(CertAuthority::load_or_create(&home_dir(&cli)?)?);
             // With a Service for this project in this process, the recorder shares its write connection
             // (ADR-0017); without rules of engagement there is no Service, so it keeps its own connection.
@@ -2308,7 +2355,7 @@ async fn run() -> Result<()> {
             eprintln!("Project: {}", cli.project.display());
             eprintln!("CA certificate (install in your browser): {}", ca.ca_cert_path().display());
             tokio::select! {
-                r = proxy.run(listener) => r?,
+                r = proxy.run_filtered(listener, Arc::default(), filter) => r?,
                 _ = tokio::signal::ctrl_c() => eprintln!("\nShutting down"),
             }
             // Recorder senders live inside spawned tasks; give in-flight
@@ -3090,12 +3137,29 @@ async fn run() -> Result<()> {
             eprintln!("ProxyMind MCP server for {} on project {}", actor.id(), cli.project.display());
             pm_mcp::McpServer::new(service, actor).serve_stdio().await?;
         }
-        Command::Ui { listen, proxy, no_proxy, no_http2, actor, bind_any, open_browser } => {
+        Command::Ui {
+            listen,
+            proxy,
+            no_proxy,
+            no_http2,
+            actor,
+            bind_any,
+            allow_client,
+            proxy_allow_client,
+            open_browser,
+        } => {
             anyhow::ensure!(
                 listen.ip().is_loopback() || *bind_any,
-                "the UI/API must listen on a loopback address (inside a container, add --bind-any and publish the \
-                 port on 127.0.0.1 only)"
+                "the UI/API must listen on a loopback address (inside a container, add --bind-any and --allow-client, \
+                 and publish the port on 127.0.0.1 only)"
             );
+            // Checked before anything is opened (threat model F-4): beyond loopback, who may connect is explicit.
+            let ui_filter = client_filter(*listen, allow_client, "--allow-client")?;
+            let proxy_filter = if *no_proxy {
+                pm_proxy::ClientFilter::default()
+            } else {
+                client_filter(*proxy, proxy_allow_client, "--proxy-allow-client")?
+            };
             let home = home_dir(&cli)?;
             let token = pm_api::load_or_create_token(&home.join("api-token"))?;
             let tokens = pm_accounts::TokenFile::open(&home)?;
@@ -3104,6 +3168,7 @@ async fn run() -> Result<()> {
             let runtime = Runtime {
                 proxy: (!*no_proxy).then_some(*proxy),
                 no_http2: *no_http2,
+                proxy_filter,
                 open_browser_as: (*open_browser).then_some(&me),
             };
             let setup = start_runtime(&cli, &service, &home, runtime).await?;
@@ -3116,7 +3181,7 @@ async fn run() -> Result<()> {
                 if listen.ip().is_unspecified() { SocketAddr::from(([127, 0, 0, 1], listen.port())) } else { *listen };
             out!("Open: http://{shown}/auth?token={token}");
             tokio::select! {
-                r = axum::serve(l, pm_api::router(state)) => r?,
+                r = axum::serve(pm_api::listen::FilteredListener::new(l, ui_filter), pm_api::router(state)) => r?,
                 _ = tokio::signal::ctrl_c() => eprintln!("\nShutting down"),
             }
         }
@@ -4527,6 +4592,7 @@ async fn run() -> Result<()> {
                     let ident: pm_service::pm_identity::Identity = serde_json::from_str(&text)?;
                     show(&service.identity_set(&me, ident)?)?
                 }
+                IdentityAction::Hosts { name, hosts } => show(&service.identity_hosts_set(&me, name, hosts)?)?,
                 IdentityAction::Check { name } => {
                     let c = service.identity_check(&me, name).await?;
                     out!("{}: {}", c.name, c.status);

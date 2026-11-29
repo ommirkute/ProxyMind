@@ -12,11 +12,12 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use pm_service::api_types::{
     AiScanMessage, AnnotationBody, CaptureBody, ChangesQuery, CheckYaml, CodeBody, CodeQuery, CollabQuery, CompareBody,
-    CoverageQuery, CurlBody, EngageExchange, ExchangeQuery, ExplainBody, ForwardBody, FromQuery, HostQuery, KeyBody,
-    LimitQuery, ListenBody, ListenersBody, OrganizerAdd, OrganizerQuery, PackQuery, PanelQuery, PayloadBody, PluginSet,
-    ProbesQuery, ReconDns, ReconWayback, RecordLoginBody, ReportQuery, RoeBody, RulesBody, ScanQuery, SendBody,
-    SiteQuery, SmtpBody, SnapshotBody, StatusQuery, TokensBody, TriageBody, UpdateCheck, UpdateSet,
-    UpstreamResolveRequest, WorkflowRunBody, WorkflowRunsQuery, WorkflowTriggerBody, WsHistoryQuery, WsQuery,
+    CoverageQuery, CurlBody, EngageExchange, ExchangeQuery, ExplainBody, ForwardBody, FromQuery, HostQuery,
+    IdentityHostsBody, KeyBody, LimitQuery, ListenBody, ListenersBody, OrganizerAdd, OrganizerQuery, PackQuery,
+    PanelQuery, PayloadBody, PluginSet, ProbesQuery, ReconDns, ReconWayback, RecordLoginBody, ReportQuery, RoeBody,
+    RulesBody, ScanQuery, SendBody, SiteQuery, SmtpBody, SnapshotBody, StatusQuery, TokensBody, TriageBody,
+    UpdateCheck, UpdateSet, UpstreamResolveRequest, WorkflowRunBody, WorkflowRunsQuery, WorkflowTriggerBody,
+    WsHistoryQuery, WsQuery,
 };
 use pm_service::pm_ai::View;
 use pm_service::pm_store::HistoryFilter;
@@ -174,6 +175,7 @@ pub fn api() -> Router<AppState> {
         .route("/identities", get(identities))
         .route("/identities/capture", post(identity_capture))
         .route("/identities/{name}/check", post(identity_check))
+        .route("/identities/{name}/hosts", axum::routing::put(identity_hosts))
         .route("/identities/record-login", post(identity_record_login))
         .route("/identities/{name}/learn-logged-out", post(identity_learn_logged_out))
         .route("/history/mark", get(history_mark))
@@ -819,6 +821,15 @@ async fn identities(State(st): State<AppState>) -> ApiResult {
 
 async fn identity_capture(State(st): State<AppState>, me: Me, Json(b): Json<CaptureBody>) -> ApiResult {
     ok(st.service.identity_capture(&me.actor, &b.name, b.role.as_deref().unwrap_or("user"), b.exchange_id)?)
+}
+
+async fn identity_hosts(
+    State(st): State<AppState>,
+    me: Me,
+    Path(name): Path<String>,
+    Json(b): Json<IdentityHostsBody>,
+) -> ApiResult {
+    ok(st.service.identity_hosts_set(&me.actor, &name, &b.hosts)?)
 }
 
 async fn identity_check(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {

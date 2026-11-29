@@ -241,12 +241,14 @@ pub fn tool_definitions() -> Vec<Value> {
         typed_tool::<NoArgs>(
             "identity_list",
             "Test identities (users/roles) whose credentials ProxyMind holds. Shows names, roles, cookie and header \
-             names and session status, never secret values.",
+             names, session status and `hosts`: the hosts its credentials are sent to (each also covers its subdomains). A \
+             send as an identity toward any other host is refused; only a person can add hosts. Never secret values.",
         ),
         typed_tool::<IdentityCaptureArgs>(
             "identity_capture",
             "Create or update an identity from the cookies and auth headers of a recorded request (e.g. a request the \
-             user made while logged in as that user). You never see the values.",
+             user made while logged in as that user). You never see the values. The credentials are then used only toward \
+             that request's host and its subdomains.",
         ),
         typed_tool::<IdentityNameArgs>(
             "identity_check",

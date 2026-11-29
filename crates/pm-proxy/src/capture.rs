@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use parking_lot::RwLock;
+use pm_core::allow::{Admit, ClientFilter};
 use pm_http::socks5;
 use pm_replay::{Conn, Endpoint, Io};
 use pm_store::NewStream;
@@ -78,7 +79,18 @@ impl Proxy {
         redirect: Arc<RwLock<Option<Redirect>>>,
         login: SocksLogin,
     ) -> Result<()> {
-        self.run_mode(listener, Accept::Socks5(login), redirect).await
+        self.run_socks5_filtered(listener, redirect, login, ClientFilter::default()).await
+    }
+
+    /// [`Proxy::run_socks5`] that disconnects clients the filter does not admit, at accept.
+    pub async fn run_socks5_filtered(
+        self: Arc<Self>,
+        listener: TcpListener,
+        redirect: Arc<RwLock<Option<Redirect>>>,
+        login: SocksLogin,
+        filter: ClientFilter,
+    ) -> Result<()> {
+        self.run_mode(listener, Accept::Socks5(login), redirect, filter).await
     }
 
     /// Accepts connections that the operating system redirected here, using `provider` to find where each was going.
@@ -89,7 +101,18 @@ impl Proxy {
         redirect: Arc<RwLock<Option<Redirect>>>,
         provider: Arc<dyn OriginalDst>,
     ) -> Result<()> {
-        self.run_mode(listener, Accept::Transparent(provider), redirect).await
+        self.run_transparent_filtered(listener, redirect, provider, ClientFilter::default()).await
+    }
+
+    /// [`Proxy::run_transparent`] that disconnects clients the filter does not admit, at accept.
+    pub async fn run_transparent_filtered(
+        self: Arc<Self>,
+        listener: TcpListener,
+        redirect: Arc<RwLock<Option<Redirect>>>,
+        provider: Arc<dyn OriginalDst>,
+        filter: ClientFilter,
+    ) -> Result<()> {
+        self.run_mode(listener, Accept::Transparent(provider), redirect, filter).await
     }
 
     /// Non-HTTP streams relayed (see [`RawStats`]).
@@ -97,14 +120,29 @@ impl Proxy {
         self.raw.snapshot()
     }
 
+    /// The accept loop of every listener. The client filter acts here and only here (threat model F-4): a client it
+    /// does not admit is dropped before a byte is read from it or written to it, so allowed connections are
+    /// handled exactly as before (ADR-0002).
     pub(crate) async fn run_mode(
         self: Arc<Self>,
         listener: TcpListener,
         mode: Accept,
         redirect: Arc<RwLock<Option<Redirect>>>,
+        filter: ClientFilter,
     ) -> Result<()> {
+        let bind = listener.local_addr().ok();
         loop {
             let (tcp, peer) = listener.accept().await?;
+            if let Admit::Refused { log } = filter.admit(peer.ip().to_canonical()) {
+                if let Some(n) = log {
+                    tracing::warn!(
+                        listener = ?bind, client = %peer.ip().to_canonical(), refused_since_last_log = n,
+                        "connection refused: the client is not in the listener's allowed clients"
+                    );
+                }
+                drop(tcp);
+                continue;
+            }
             let this = self.clone();
             let mode = mode.clone();
             let ctx = Ctx {

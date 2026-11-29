@@ -153,7 +153,7 @@ impl Service {
         let _permit = self.acquire_slot(&out.endpoint.host).await?;
         let mut wire = self.redactor_of(actor).unredact_for(&out.raw, &out.endpoint.host);
         if let Some(name) = identity {
-            wire = pm_identity::apply(&wire, &self.load_identity(name)?.auth);
+            wire = self.apply_identity(actor, &self.load_identity(name)?, &out.endpoint.host, &wire)?;
         }
         if fix_cl {
             wire = pm_http::fix_content_length(&wire);

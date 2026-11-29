@@ -7,6 +7,24 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Client allow-list for listeners beyond loopback** (threat model F-4; Phase 3 gate). Every proxy listener (HTTP, SOCKS5, transparent; the main one and
+  those added in the UI or API) has `allow_clients`: IP addresses and CIDR ranges, IPv4 and IPv6 (a mapped IPv4 address counts as IPv4). A client
+  outside the list is disconnected at accept, before a byte is read or written, counted in the listener's status (`refused_clients`) and logged
+  once per ten seconds with its address; allowed connections are untouched (byte-exact). The default is explicit: an empty list is accepted for a
+  loopback address only, a listener on `0.0.0.0` or any other reachable address does not start without an entry, and `0.0.0.0/0` / `::/0` allow
+  every client only when written (the Listeners page, the CLI and the audit record all say so). `proxymind proxy --allow-client`,
+  `proxymind ui --allow-client` (the web UI and API listener, which still needs the token and the localhost `Host`) and `--proxy-allow-client`
+  (the proxy of `ui`); `PUT /proxy/listeners` validates it; the Listeners page has an *Allowed clients* column and a warning; the container
+  image allows the private ranges. A project saved before this setting, with a listener beyond loopback, is not started after the upgrade (its
+  status says why) until a person adds allowed clients. Agents cannot change listeners (people only, no MCP tool). New `pm_core::allow`.
+- **Identity credentials are bound to hosts** (threat model F-18; Phase 3 gate). An identity records the hosts its credentials may be sent to
+  (`IdentityInfo.hosts`; pm-store migration 28). Capture fills it from the exchange's host; each entry covers that host and its subdomains
+  (no public-suffix list: a person who wants the parent domain writes it). A send that would apply an identity toward another host is refused
+  (not an approval) at the one place credentials enter a request, `Service::apply_identity`, which every send path uses (replay, scans, crawl,
+  authz checks, fuzzer, workflows, proofs, health checks, AI scan, race, group, WebSocket replay), and early in the gate; it is audited as
+  `identity_host_refused`. Only people edit the list (`PUT /identities/{name}/hosts`, `proxymind identity hosts`, Authz page → Edit hosts); agents
+  read it. Identities saved before are filled in once from their capture exchange, health check and login recipe, and one with no known host
+  applies nowhere until a person adds a host. Capturing again on another host starts the list over with that host.
 - **Sign in with an identity provider (OIDC) on the project server** (ADR-0022 step 8, roadmap 3.1). Any OpenID Connect provider
   (Keycloak, Entra ID, Google, GitLab, Okta, Authentik) can be configured by a server administrator (Users & invites → Identity
   providers, with a Test button; the client secret is sealed under a key derived from the server key and shown as `********`) and
@@ -85,8 +103,9 @@ version may change project files, APIs and the CLI.
   the log has grown and at shutdown (Ctrl-C or `SIGTERM`), keeps its signing key beside `server.key`, requires a keyed chain, and
   `serve --proxy` accepts loopback addresses only. New tests: a CSRF walk over every state-changing route and a check that no `GET`
   route writes to the project, a real HTTP/2 request, burst and flood tests for sign-in, the checkpoint schedule, a serve shutdown
-  test, and a secrets grep that now also reads the whole project store and the exports. Open: identities (cookies and headers) are
-  not bound to a host (F-18), exposed `ui`/`proxy` listeners have no client allow-list (F-4), and the Low findings F-20 to F-22.
+  test, and a secrets grep that now also reads the whole project store and the exports. Open at the review: identities (cookies and
+  headers) were not bound to a host (F-18) and exposed `ui`/`proxy` listeners had no client allow-list (F-4): both are fixed since
+  (see Added), leaving the Low findings F-20 to F-22.
   Not run: `cargo deny` and `cargo audit` are not installed in the build environment.
 
 - **Credentials for agents that are not the human** (threat model B2.2, F-1, F-3; ADR-0022 step 5). Until now a script

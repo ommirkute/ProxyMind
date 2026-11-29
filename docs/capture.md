@@ -22,6 +22,16 @@ for other machines), and optionally a username and password. Or in the API:
 {"listeners": [{"bind": "127.0.0.1:1080", "kind": "socks5", "username": "scout", "password": "s3cret"}]}
 ```
 
+**Who may connect.** Every listener has `allowed clients` (`allow_clients` in the API: IP addresses and CIDR ranges, IPv4
+and IPv6, at most 64). A client outside the list is disconnected at accept, before a byte is read or written; the
+listener's status counts them (`refused_clients`) and the log has one rate-limited line with the address. An empty list is
+accepted only for a loopback address (`127.0.0.1`, `::1`): a listener on `0.0.0.0` or any other address that other machines
+can reach does not start without at least one entry, and `0.0.0.0/0` and `::/0` allow every client when you write them. A
+project saved before this setting existed, with a listener beyond loopback, is not started after the upgrade: its status
+says `not started: ... no allowed clients` until a person adds some. The example above for other machines becomes
+`{"bind": "0.0.0.0:1080", "kind": "socks5", "allow_clients": ["192.168.1.0/24"], "username": "scout", "password": "s3cret"}`.
+The same applies to `proxymind proxy --allow-client` and `proxymind ui --proxy-allow-client`.
+
 What it speaks (RFC 1928, login per RFC 1929):
 
 - `CONNECT` with IPv4, IPv6 and domain-name addresses. `BIND` and `UDP ASSOCIATE` are refused with reply code 7

@@ -236,7 +236,7 @@ impl Service {
         for o in outs {
             let mut w = self.redactor_of(actor).unredact_for(&o.raw, &o.endpoint.host);
             if let Some(id) = &ident {
-                w = pm_identity::apply(&w, &id.auth);
+                w = self.apply_identity(actor, id, &o.endpoint.host, &w)?;
             }
             if fix_cl {
                 w = pm_http::fix_content_length(&w);

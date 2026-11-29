@@ -44,6 +44,7 @@ fn identity(url: &str, user: &str) -> Identity {
             expect_contains: Some(format!("{user}@vulnshop.test")),
         }),
         logged_out: None,
+        hosts: vec![],
         login: Some(LoginRecipe { steps: vec![login_step(url, user)] }),
     }
 }

@@ -103,7 +103,7 @@ fn old_project(file: &std::path::Path, n: usize) {
          ALTER TABLE audit_log DROP COLUMN principal_kind; ALTER TABLE audit_log DROP COLUMN user_id;
          ALTER TABLE audit_log DROP COLUMN token_id; ALTER TABLE audit_log DROP COLUMN project_id;
          ALTER TABLE audit_log DROP COLUMN session_id; ALTER TABLE audit_log DROP COLUMN client_addr;
-         ALTER TABLE audit_log DROP COLUMN mac; PRAGMA user_version = 25;",
+         ALTER TABLE audit_log DROP COLUMN mac; ALTER TABLE identities DROP COLUMN hosts; PRAGMA user_version = 25;",
     )
     .unwrap();
 }

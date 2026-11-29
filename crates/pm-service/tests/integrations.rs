@@ -583,6 +583,7 @@ async fn proven_findings_scan_endings_and_summaries_reach_a_webhook() {
                 auth: AuthMaterial::default(),
                 health: None,
                 logged_out: None,
+                hosts: vec![],
                 login: Some(LoginRecipe {
                     steps: vec![LoginStep {
                         url: url.clone(),

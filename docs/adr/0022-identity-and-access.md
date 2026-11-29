@@ -876,6 +876,9 @@ Each step ships on its own and keeps `pm-service`'s public API unchanged (ADR-00
      event streams: **fixed** (F-15, F-16).
    - No open high-severity finding: **not unconditionally met**; see the review's last section (F-1 needs the owner's acceptance of
      the documented risk, F-4 is High only for an exposed `ui` or `proxy` listener and is open there).
+     **Update 2026-11-29:** the owner chose to fix F-4 and F-18; both are fixed with tests (a per-listener client allow-list enforced at
+     accept, with a listener beyond loopback refusing to start without one; identity credentials bound to hosts, refused and audited at
+     `Service::apply_identity`, edited by people only). F-1's acceptance is the only owner item left and is still `pending owner`.
 
    Decisions and deviations, on purpose:
    - **F-5 as built.** `Redactor::redact_from(text, host)` records the hosts a secret was seen on; `redact` (no host) makes a

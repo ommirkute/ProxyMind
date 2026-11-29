@@ -239,6 +239,10 @@ impl Service {
         tier: Option<Tier>,
         extra: serde_json::Value,
     ) -> Result<Authorization> {
+        // F-18: refused before anyone is asked to approve something that could not be sent.
+        if let Some(name) = identity {
+            self.check_identity_host_named(actor, name, &out.endpoint.host)?;
+        }
         let target = Target::from_parts(&out.endpoint.scheme, &out.endpoint.host, out.endpoint.port, &out.path)
             .map_err(|e| ServiceError::Invalid(e.to_string()))?;
         let mut params = json!({
@@ -286,7 +290,7 @@ impl Service {
         }
         let mut wire = self.redactor_of(actor).unredact_for(&out.raw, &out.endpoint.host);
         if let Some(id) = identity {
-            wire = pm_identity::apply(&wire, &id.auth);
+            wire = self.apply_identity(actor, id, &out.endpoint.host, &wire)?;
         }
         self.transmit(actor, out, wire, identity, fix_cl, source).await
     }
