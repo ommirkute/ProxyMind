@@ -518,8 +518,11 @@ pub(crate) struct RevokeAllBody {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InviteCreateBody {
-    /// The role the invited person gets on the served project.
+    /// The role the invited person gets on the project.
     role: RoleName,
+    /// The project (its id) the invite is for; omit it for the server's default project.
+    #[serde(default)]
+    project_id: Option<String>,
     /// How long the invite lives, in hours (default 72, at most 720).
     #[serde(default)]
     ttl_hours: Option<u32>,
@@ -552,9 +555,13 @@ pub(crate) async fn signed_in_response(
 ) -> AuthResult {
     retire_presented(sm, headers, &ok.user.id).await;
     let cookie = session_set_cookie(sm.cookie_name(), ok.session.id.expose(), sm.cookie_secure());
+    // The role shown is the one on the default project (what the legacy form and the account page mean).
     let role = sm.run({
-        let (uid, project) = (ok.user.id.clone(), sm.project_id.clone());
-        move |a| a.memberships_of_user(&uid).map(|m| m.into_iter().find(|m| m.project_id == project).map(|m| m.role))
+        let uid = ok.user.id.clone();
+        move |a| -> Result<Option<Role>, AccountError> {
+            let Some(project) = a.default_project()? else { return Ok(None) };
+            Ok(a.memberships_of_user(&uid)?.into_iter().find(|m| m.project_id == project).map(|m| m.role))
+        }
     });
     let role = role.await.ok().and_then(Result::ok).flatten();
     let body = LoginResponse {
@@ -648,7 +655,7 @@ pub(crate) async fn auth_setup(
 ) -> AuthResult {
     let sm = server(&st)?;
     limit(&[(&b.username, MAX_USERNAME), (&b.password, MAX_PASSWORD), (&b.setup_token, 256)])?;
-    let (client, project, next) = (conn.client(), sm.project_id.clone(), safe_next(b.next.as_deref()));
+    let (client, next) = (conn.client(), safe_next(b.next.as_deref()));
     let step = sm
         .run(move |a| -> Result<LoginStep, AccountError> {
             let user = a.bootstrap_owner(
@@ -658,8 +665,11 @@ pub(crate) async fn auth_setup(
                 &b.password,
                 &client,
             )?;
-            // The first owner owns the project this server serves (an admin has no project access otherwise).
-            a.set_membership(&user.id, &project, &user.id, Role::Owner)?;
+            // The first owner owns the default project when the server has one (an admin has no project access
+            // otherwise); a server with an empty catalogue gets its projects from `proxymind server project create`.
+            if let Some(project) = a.default_project()? {
+                a.set_membership(&user.id, &project, &user.id, Role::Owner)?;
+            }
             a.login_password(&user.username, &b.password, &client)
         })
         .await??;
@@ -748,7 +758,7 @@ pub(crate) async fn auth_me(State(st): State<AppState>, me: Me) -> AuthResult {
         &MeResponse {
             user: UserView::of(&c.user, c.role),
             actor: me.actor.id(),
-            project_id: sm.project_id.clone(),
+            project_id: sm.default_project().await.unwrap_or_default(),
             role: c.role.map(|r| r.as_str().to_string()),
             session: SessionView::of(&c.session, &c.session.reference),
             fresh: sm.fresh(&c.session),
@@ -893,9 +903,14 @@ pub(crate) async fn auth_users(State(st): State<AppState>, me: Me) -> AuthResult
     let sm = server(&st)?;
     let c = signed_in(&me)?;
     admin(c)?;
-    let project = sm.project_id.clone();
     let (users, members) = sm
-        .run(move |a| -> Result<_, AccountError> { Ok((a.list_users()?, a.members_of_project(&project)?)) })
+        .run(move |a| -> Result<_, AccountError> {
+            let members = match a.default_project()? {
+                Some(project) => a.members_of_project(&project)?,
+                None => Vec::new(),
+            };
+            Ok((a.list_users()?, members))
+        })
         .await??;
     let views: Vec<UserView> =
         users.iter().map(|u| UserView::of(u, members.iter().find(|m| m.user_id == u.id).map(|m| m.role))).collect();
@@ -952,19 +967,20 @@ fn invite_view(i: &pm_accounts::InviteInfo) -> InviteView {
     }
 }
 
-/// Server admins see every invite; an owner of the served project sees that project's.
+/// Server admins see every invite; an owner of projects sees those projects'.
 pub(crate) async fn auth_invites(State(st): State<AppState>, me: Me) -> AuthResult {
     let sm = server(&st)?;
     let c = signed_in(&me)?;
-    let is_owner = c.role == Some(Role::Owner);
-    if !c.user.server_admin && !is_owner {
+    let owned: Vec<&str> =
+        c.memberships.iter().filter(|m| m.role == Role::Owner).map(|m| m.project_id.as_str()).collect();
+    if !c.user.server_admin && owned.is_empty() {
         return Err(AuthError::new(StatusCode::FORBIDDEN, "not_authorised", "not authorised"));
     }
     let all = sm.run(|a| a.list_invites()).await??;
     let admin = c.user.server_admin;
     let views: Vec<InviteView> = all
         .iter()
-        .filter(|i| admin || i.project_id.as_deref() == Some(sm.project_id.as_str()))
+        .filter(|i| admin || i.project_id.as_deref().is_some_and(|p| owned.contains(&p)))
         .map(invite_view)
         .collect();
     Ok(reply(StatusCode::OK, &views, &[]))
@@ -978,13 +994,26 @@ pub(crate) async fn auth_invite_create(
 ) -> AuthResult {
     let sm = server(&st)?;
     let c = signed_in(&me)?;
-    // Server administrators and the project's owners invite; nobody else.
-    if !c.user.server_admin && c.role != Some(Role::Owner) {
+    // The project the invite is for: the one named, else the default project.
+    let project = match b.project_id.clone() {
+        Some(p) => p,
+        None => sm.default_project().await.ok_or_else(|| {
+            AuthError::new(
+                StatusCode::BAD_REQUEST,
+                "no_project",
+                "name the project to invite to: this server has no default",
+            )
+        })?,
+    };
+    // Server administrators and the project's owners invite; nobody else. Not being an owner of the project named
+    // is the same answer as the project not existing.
+    let owns = c.memberships.iter().any(|m| m.project_id == project && m.role == Role::Owner);
+    if !c.user.server_admin && !owns {
         return Err(AuthError::new(StatusCode::FORBIDDEN, "not_authorised", "not authorised"));
     }
     fresh(&sm, c)?;
     let hours = b.ttl_hours.unwrap_or(DEFAULT_INVITE_HOURS).clamp(1, 720);
-    let (uid, project, role) = (c.user.id.clone(), sm.project_id.clone(), Role::from(b.role));
+    let (uid, role) = (c.user.id.clone(), Role::from(b.role));
     let invite = sm
         .run(move |a| a.create_invite(&uid, role, Some(&project), Duration::from_secs(u64::from(hours) * 3600)))
         .await??;

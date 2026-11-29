@@ -208,8 +208,8 @@ fn migrations_apply_to_an_empty_database_and_are_idempotent() {
         })
         .unwrap();
     assert_eq!(
-        tables, 14,
-        "the 11 of the first two migrations, enrolment_links and server_settings, then oidc_providers"
+        tables, 16,
+        "the 11 of the first two migrations, enrolment_links and server_settings, then oidc_providers, then projects and project_trust"
     );
     // Applying again to a migrated connection changes nothing.
     crate::migrations::apply(&mut acc.conn()).unwrap();
@@ -1824,3 +1824,5 @@ mod tokens {
         assert!(matches!(fa.authenticate(t.token.expose()), Err(AccountError::TokenStore(_))));
     }
 }
+
+mod catalogue;

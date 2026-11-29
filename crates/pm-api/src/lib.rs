@@ -23,6 +23,7 @@ mod auth_api;
 mod contract_table;
 pub mod contracts;
 pub mod egress_api;
+pub mod host;
 pub mod listen;
 mod mcp_api;
 mod oidc_api;
@@ -34,10 +35,12 @@ mod routes;
 pub mod server_mode;
 mod tokens_api;
 
+pub use host::{HostConfig, HostError, ProjectHost};
 pub use project::ProjectCtx;
 pub use route_perms::{RoutePerm, Scope, route_perm, route_scope};
 pub use server_mode::{AuthContext, ConnInfo, Me, ServerMode, TokenContext, safe_next};
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -55,15 +58,17 @@ mod assets {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub service: Arc<Service>,
+    /// The one project of single-user mode and of the library path (`with_server_mode`'s adopted project): its service
+    /// and assistant. A project server started with `serve` has none: its projects come from `host`.
+    local: Option<(Arc<Service>, Arc<pm_assistant::Assistant>)>,
+    /// Server mode: where the projects are (ADR-0023).
+    pub host: Option<Arc<ProjectHost>>,
     /// The human the UI acts as.
     pub actor: Actor,
     pub token: Arc<String>,
     pub project: Arc<String>,
     /// The served project's id (setting `project_id`): what `/api/v1/projects/{project_id}/...` names (ADR-0023).
     pub project_id: Arc<String>,
-    /// The built-in assistant (acts as agent:assistant, not as `actor`).
-    pub assistant: Arc<pm_assistant::Assistant>,
     /// How browsers connect: the proxy address and the CA to trust.
     pub setup: Arc<ProxySetup>,
     /// Server mode (accounts, sessions, TLS); `None` is single-user mode, where `actor` and `token` rule.
@@ -98,12 +103,12 @@ impl AppState {
         let assistant = Arc::new(pm_assistant::Assistant::new(service.clone()).map_err(|e| anyhow::anyhow!("{e}"))?);
         let project_id = Arc::new(service.project_id().map_err(|e| anyhow::anyhow!("{e}"))?);
         Ok(Self {
-            service,
+            local: Some((service, assistant)),
+            host: None,
             project_id,
             actor,
             token: Arc::new(token),
             project: Arc::new(project),
-            assistant,
             setup: Arc::new(ProxySetup::default()),
             server: None,
             tokens: None,
@@ -112,15 +117,50 @@ impl AppState {
 
     /// Turns on server mode: the install token stops working, sessions and memberships decide who a request is from.
     /// `actor` and `token` are then never consulted (the token is only a placeholder that nothing accepts).
+    ///
+    /// The project this state was made with becomes a fixed project of a host that opens nothing else (the library
+    /// path and the tests); `proxymind serve` uses [`AppState::with_host`] instead.
     pub fn with_server_mode(mut self, server: ServerMode) -> Self {
-        // Roles come from memberships now: an actor the guard did not register is a viewer (deny by default).
-        self.service.set_access_control(true);
-        // A project server acts for projects, not for the machine: no listeners, browser or plugins (ADR-0023).
-        self.service.set_hosted(true);
+        if let Some((service, assistant)) = self.local.take() {
+            // Roles come from memberships now: an actor the guard did not register is a viewer (deny by default).
+            service.set_access_control(true);
+            // A project server acts for projects, not for the machine: no listeners, browser or plugins (ADR-0023).
+            service.set_hosted(true);
+            let host = ProjectHost::new(server.accounts.clone(), HostConfig::new(PathBuf::new(), Default::default()));
+            let name =
+                service.policy().roe().engagement.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+                    std::path::Path::new(self.project.as_str())
+                        .file_stem()
+                        .map_or_else(|| "project".to_string(), |s| s.to_string_lossy().into_owned())
+                });
+            host.adopt(service, assistant, &name, &self.project);
+            self.host = Some(host);
+        }
         // Memberships are filed under this id, so it is the one the URL names.
         self.project_id = Arc::new(server.project_id.clone());
         self.server = Some(Arc::new(server));
         self
+    }
+
+    /// A project server with a catalogue (`proxymind serve`): no project of its own, the projects are the host's and
+    /// are opened on use. The install token and actor of single-user mode are placeholders nothing accepts.
+    pub fn for_host(host: Arc<ProjectHost>, server: ServerMode) -> anyhow::Result<Self> {
+        Ok(Self {
+            local: None,
+            host: Some(host),
+            actor: Actor::parse("human:server").map_err(|e| anyhow::anyhow!("{e}"))?,
+            token: Arc::new(new_token()?),
+            project: Arc::new(String::new()),
+            project_id: Arc::new(String::new()),
+            setup: Arc::new(ProxySetup::default()),
+            server: Some(Arc::new(server)),
+            tokens: None,
+        })
+    }
+
+    /// The single-user service (`proxymind ui`, the desktop app).
+    pub fn local_service(&self) -> Option<&Arc<Service>> {
+        self.local.as_ref().map(|(s, _)| s)
     }
 
     /// Single-user mode: accepts `pm3_` tokens from this store (`proxymind token create`, the Tokens panel).
@@ -190,11 +230,14 @@ pub fn router(state: AppState) -> Router {
 /// Server mode: the route's permission (`route_perms`), asked of the service before the handler runs. A route without
 /// an entry is refused. Not used in single-user mode, where the service alone holds agents to the access table.
 async fn perm_layer(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    if !st.service.access_control() {
+    // Only server mode has permissions to check here; single-user mode leaves it to the service.
+    if st.server.is_none() {
         return next.run(req).await;
     }
-    // No `Me`: a public auth route, which the guard let through without a session.
+    // No `Me`: a public auth route, which the guard let through without a session. No project: a server-scoped route,
+    // which is open to any signed-in account and checks what it needs itself.
     let Some(me) = req.extensions().get::<Me>().cloned() else { return next.run(req).await };
+    let Some(ctx) = req.extensions().get::<ProjectCtx>().cloned() else { return next.run(req).await };
     let matched = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string());
     // The guard rewrote a `/projects/{project_id}/...` path to the unprefixed route before routing, so the template is
     // the same for both forms.
@@ -204,7 +247,7 @@ async fn perm_layer(State(st): State<AppState>, req: Request, next: Next) -> Res
     };
     match template.and_then(|t| route_perm(req.method().as_str(), t)) {
         Some(RoutePerm::Open) => next.run(req).await,
-        Some(RoutePerm::Needs(perm)) => match st.service.require(&me.principal(), perm) {
+        Some(RoutePerm::Needs(perm)) => match ctx.service.require(&me.principal(), perm) {
             Ok(()) => next.run(req).await,
             Err(e) => refuse(e.to_string()),
         },
@@ -311,8 +354,13 @@ async fn single_user_token(st: &AppState, token: &str, method: &Method, path: &s
     let Ok(actor) = Actor::parse(&auth.info.actor_id()) else { return Err(Box::new(token_refused())) };
     let me = Me::with_token(actor, TokenContext::of(&auth), None);
     server_mode::token_restrictions(&me, method, path)?;
-    st.service.policy().set_tier_cap(&me.actor, me.token.as_ref().and_then(|t| t.tier_cap));
+    single(st).policy().set_tier_cap(&me.actor, me.token.as_ref().and_then(|t| t.tier_cap));
     Ok(me)
+}
+
+/// The service of single-user mode (the guard of that mode only runs when the state was made with one).
+fn single(st: &AppState) -> &Arc<Service> {
+    st.local_service().expect("single-user mode has its service")
 }
 
 /// Resolves the project a request addresses (single-user mode: the one project, by its id) and puts its context in the
@@ -387,9 +435,9 @@ async fn guard(State(st): State<AppState>, mut req: Request, next: Next) -> Resp
                 me.project = Some(st.project_id.to_string());
                 let principal = me.principal();
                 // So that a viewer token's ceiling holds in the service here too.
-                st.service.register_principal(&principal);
+                single(&st).register_principal(&principal);
                 req.extensions_mut().insert(me);
-                let mut resp = st.service.in_request(principal, next.run(req)).await;
+                let mut resp = single(&st).in_request(principal, next.run(req)).await;
                 add_security_headers(resp.headers_mut());
                 resp
             }

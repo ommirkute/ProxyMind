@@ -1,0 +1,228 @@
+//! A project server with a catalogue, for the host and isolation tests (ADR-0023 step 3): real project files under a
+//! temporary server home, a `ProjectHost`, the real router on a real socket, and accounts made directly.
+
+#![allow(dead_code)]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use pm_accounts::{
+    Accounts, ClientInfo, Clock, Config, HostLimits, ManualClock, NewTokenSpec, Role, ServerKey, TokenKind, User,
+};
+use pm_api::host::create_managed;
+use pm_api::listen::{ListenInput, TlsKind, plan, serve_app};
+use pm_api::{AppState, HostConfig, ProjectHost, ServerMode};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+pub const PW: &str = "correct horse battery staple";
+
+/// The scope of every test project: a closed port, so nothing here reaches a real target.
+pub const ROE: &str = "version: 1\nscope:\n  include: [\"http://127.0.0.1:9/\"]\n";
+
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        let mut b = [0u8; 6];
+        ring_fill(&mut b);
+        let p = std::env::temp_dir().join(format!(
+            "pm-api-{name}-{}-{}",
+            std::process::id(),
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+fn ring_fill(b: &mut [u8]) {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    for (i, x) in b.iter_mut().enumerate() {
+        *x = ((t >> (i * 8)) & 0xff) as u8 ^ (i as u8).wrapping_mul(37);
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub enum Who {
+    Session(String),
+    Token(String),
+    Nobody,
+}
+
+pub struct Multi {
+    pub port: u16,
+    pub accounts: Arc<Accounts>,
+    pub host: Arc<ProjectHost>,
+    pub home: PathBuf,
+    _dir: TempDir,
+    pub admin: User,
+}
+
+impl Multi {
+    pub async fn start(limits: HostLimits) -> Self {
+        Self::start_with(limits, |_| {}).await
+    }
+
+    pub async fn start_with(limits: HostLimits, tune: impl FnOnce(&mut HostConfig)) -> Self {
+        let dir = TempDir::new("multi");
+        let home = dir.0.join("server");
+        std::fs::create_dir_all(&home).unwrap();
+        let clock = Arc::new(ManualClock::new(1_700_000_000));
+        let accounts = Arc::new(
+            Accounts::open_in_memory(ServerKey::from_bytes([9; 32]), Config::insecure_for_tests(), clock.clone())
+                .unwrap(),
+        );
+        let setup = accounts.create_setup_token().unwrap();
+        let admin = accounts.bootstrap_owner(setup.token.expose(), "root", "Root", PW, &ClientInfo::default()).unwrap();
+        let mut cfg = HostConfig::new(home.clone(), limits);
+        tune(&mut cfg);
+        let host = ProjectHost::new(accounts.clone(), cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let plan = plan(&ListenInput {
+            listen,
+            tls: TlsKind::None,
+            behind_proxy: false,
+            trusted_proxies: &[],
+            public_url: None,
+            extra_hosts: &[],
+        })
+        .unwrap();
+        let sm = ServerMode::multi(accounts.clone(), clock as Arc<dyn Clock>, plan);
+        let state = AppState::for_host(host.clone(), sm).unwrap();
+        tokio::spawn(async move { serve_app(listener, pm_api::router(state), None).await.unwrap() });
+        Self { port, accounts, host, home, _dir: dir, admin }
+    }
+
+    /// An account with no membership anywhere.
+    pub fn user(&self, name: &str) -> User {
+        let invite =
+            self.accounts.create_invite(&self.admin.id, Role::Viewer, None, Duration::from_secs(3600)).unwrap();
+        self.accounts.accept_invite(invite.token.expose(), name, name, PW, &ClientInfo::default()).unwrap()
+    }
+
+    /// A project owned by `owner`, with the given rules of engagement.
+    pub fn project_with(&self, name: &str, owner: &User, roe: &str) -> String {
+        create_managed(&self.accounts, &self.home, pm_accounts::CONSOLE, name, &owner.id, roe).unwrap().id
+    }
+
+    pub fn project(&self, name: &str, owner: &User) -> String {
+        self.project_with(name, owner, ROE)
+    }
+
+    pub fn member(&self, project: &str, owner: &User, user: &User, role: Role) {
+        self.accounts.set_membership(&owner.id, project, &user.id, role).unwrap();
+    }
+
+    pub fn token(&self, owner: &User, project: &str, name: &str, role: Role) -> String {
+        let mut spec = NewTokenSpec::new(TokenKind::Agent, name);
+        spec.role = role;
+        self.accounts.create_token(&owner.id, &owner.id, project, &spec).unwrap().token.expose().to_string()
+    }
+
+    pub fn session_of(&self, user: &User) -> Who {
+        Who::Session(
+            self.accounts.create_session(&user.id, "test", &ClientInfo::default()).unwrap().id.expose().to_string(),
+        )
+    }
+
+    /// One request. A session is created per call by the caller of [`Multi::session_of`]; here it is only sent.
+    pub async fn call(&self, who: &Who, method: &str, path: &str, body: Option<&Value>) -> (u16, String) {
+        self.call_for(who, method, path, body, Duration::from_secs(60), false).await
+    }
+
+    pub async fn call_for(
+        &self,
+        who: &Who,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        wait: Duration,
+        stream: bool,
+    ) -> (u16, String) {
+        let mut headers = vec![
+            ("Host".to_string(), format!("127.0.0.1:{}", self.port)),
+            ("Connection".to_string(), "close".to_string()),
+        ];
+        match who {
+            Who::Session(s) => {
+                headers.push(("Cookie".into(), format!("pm_session={s}")));
+                headers.push(("X-ProxyMind".into(), "1".into()));
+                headers.push(("Origin".into(), format!("http://127.0.0.1:{}", self.port)));
+            }
+            Who::Token(t) => headers.push(("Authorization".into(), format!("Bearer {t}"))),
+            Who::Nobody => {
+                headers.push(("X-ProxyMind".into(), "1".into()));
+                headers.push(("Origin".into(), format!("http://127.0.0.1:{}", self.port)));
+            }
+        }
+        let body = body.map(Value::to_string).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        for (k, v) in &headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body.is_empty() {
+            req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+        } else if method != "GET" {
+            req.push_str("Content-Length: 0\r\n");
+        }
+        req.push_str("\r\n");
+        req.push_str(&body);
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        // An event stream never ends: with `stream` the answer is whatever arrives within `wait`; without it, an
+        // event-stream path still returns once the headers are in.
+        let events = !stream && (path.ends_with("/events") || path.contains("/events?"));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let read = async {
+            loop {
+                match s.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if events && buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(wait, read).await;
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let status = text.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+        (status, body)
+    }
+
+    /// The `Service` of an open project (opens it, and lets go of it again).
+    pub async fn service(&self, id: &str) -> Arc<pm_service::Service> {
+        self.host.get(id).await.unwrap().service().clone()
+    }
+}
+
+/// A registered owner principal on a service, for seeding data directly.
+pub fn seed_actor(svc: &pm_service::Service) -> pm_service::pm_policy::Actor {
+    let actor = pm_service::pm_policy::Actor::parse("human:seed").unwrap();
+    svc.register_principal(&pm_service::access::Principal::new(actor.clone(), pm_service::access::Role::Owner));
+    actor
+}
+
+pub fn uniform_404(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .is_ok_and(|v| v == json!({ "error": "project not found", "code": "project_not_found" }))
+}
+
+pub fn exists(p: &Path) -> bool {
+    p.exists()
+}

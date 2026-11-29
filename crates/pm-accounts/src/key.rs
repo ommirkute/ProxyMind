@@ -137,10 +137,22 @@ impl ServerKey {
 
     /// The 32-byte key for `purpose`.
     pub fn derive(&self, purpose: KeyPurpose) -> [u8; 32] {
+        self.expand(&[purpose.label().as_bytes()])
+    }
+
+    /// The 32-byte key for `purpose` in one context (a project id): the context follows the purpose's label and a
+    /// zero byte in the HKDF `info`, so the keys of two contexts, and the context-free key, are unrelated. ADR-0023: a
+    /// project's audit chain is keyed with `derive_for(AuditChain, project_id)`, so records copied into another
+    /// project's chain do not verify there.
+    pub fn derive_for(&self, purpose: KeyPurpose, context: &str) -> [u8; 32] {
+        self.expand(&[purpose.label().as_bytes(), &[0], context.as_bytes()])
+    }
+
+    fn expand(&self, info: &[&[u8]]) -> [u8; 32] {
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"proxymind/server-key").extract(&self.0);
         let mut out = [0u8; 32];
         // Expanding 32 bytes from SHA-256 cannot exceed the HKDF limit, so these cannot fail.
-        if let Ok(okm) = prk.expand(&[purpose.label().as_bytes()], Len32) {
+        if let Ok(okm) = prk.expand(info, Len32) {
             let _ = okm.fill(&mut out);
         }
         out

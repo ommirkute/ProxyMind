@@ -7,6 +7,22 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **A catalogue of projects and a host that serves several** (ADR-0023 step 3; threat model F-25 and F-26, mitigated). One
+  `proxymind serve --accounts` process now serves many projects: `server.db` has a `projects` table and a `project_trust` table
+  (F-2's records, no longer `project-trust.json`), a managed project lives in `projects/<id>/project.pmproj` with its own `home/`
+  (integration secrets, model keys, evidence key: a hosted project reads and writes nothing in `~/.proxymind`), and each project's
+  audit chain has its own key. A `ProjectHost` opens a project on first use after the membership check, keeps at most
+  `max_open_projects` (16) open (least recently used idle one closes, `503 busy` with `Retry-After` when all are in use), closes
+  an idle one after 15 minutes unless it has a running scan, attack, AI scan or workflow, or an enabled schedule, trigger or
+  integration (resident: opened at start), and limits each project's in-flight requests (64) and event streams (16). Searches
+  run on the blocking pool: a heavy search in one project leaves another's p95 under 200 ms (measured about 3 ms). `serve
+  --accounts` without `--project` starts with an empty catalogue; with `--project FILE` the file is registered in place under its
+  current id as the default project, so memberships, tokens and trust survive. New console commands `proxymind server project
+  create --name N --owner USERNAME --roe FILE` and `proxymind server project list`. `GET /api/v1/projects` lists the projects you are
+  a member of with state, size and exchange count (never opening one); an invite names its project. The isolation matrix
+  (`crates/pm-api/tests/isolation.rs`) runs every operation and MCP tool as six callers against two projects and a missing one. See
+  `docs/server-mode.md` ("Several projects"). Not yet: creating, archiving and deleting through the API and the UI, quotas, backups
+  (step 4); model keys and integration secrets a one-project server kept in the install home are not carried over.
 - **Egress floor and hosted-mode refusals** (ADR-0023 step 2; threat model F-23, closed). A project server holds a floor under every
   project's rules of engagement: loopback, link-local and cloud metadata addresses, unspecified, multicast and reserved ranges, the
   server's own addresses and whatever the admin lists are refused, on the **resolved** address (IPv4-mapped, NAT64, 6to4 and ISATAP forms

@@ -459,3 +459,118 @@ fn serve_holds_the_egress_floor_under_a_project_that_scopes_loopback() {
         std::panic::resume_unwind(e);
     }
 }
+
+/// ADR-0023 step 3, the tripwire: a project server whose process has `HOME` (and `USERPROFILE`) pointing at an empty
+/// folder, and no `--home`, serves a project, makes a second one at the console, and is used (evidence key, checkpoint,
+/// trust, settings). Afterwards the folder is still empty: a hosted `Service` creates nothing in the install home. What
+/// a project keeps outside its file is in `<server home>/projects/<id>/home/`.
+#[test]
+fn a_hosted_project_creates_nothing_in_the_install_home() {
+    let dir = home("tripwire");
+    with_roe(&dir);
+    let tripwire = dir.join("tripwire");
+    std::fs::create_dir_all(&tripwire).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let sh = dir.join("server");
+    let bare = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_proxymind"));
+        c.env("HOME", &tripwire)
+            .env("USERPROFILE", &tripwire)
+            .env_remove("PROXYMIND_HOME")
+            .env_remove("PROXYMIND_PROJECT");
+        c.args(args);
+        c
+    };
+    let mut child = bare(&[
+        "--project",
+        dir.join("p.pmproj").to_str().unwrap(),
+        "serve",
+        "--accounts",
+        "--server-home",
+        sh.to_str().unwrap(),
+        "--listen",
+        &format!("127.0.0.1:{port}"),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let (tx, lines) = mpsc::channel();
+    let out = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cookie = owner_session(port, &lines);
+        let (st, _, body) = http(port, "GET", "/api/v1/projects", Some(&cookie), None);
+        assert_eq!(st, 200, "{body}");
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = list[0]["id"].as_str().expect("the registered project is listed").to_string();
+        assert_eq!(list[0]["default"], true);
+        // Things that keep files outside the project: the evidence key, a checkpoint, the trust record, the plugin and
+        // integration lists, the assistant's key store.
+        for (method, tail, body) in [
+            ("GET", "/evidence/fingerprint", None),
+            ("POST", "/audit/checkpoint", None),
+            ("GET", "/project/trust", None),
+            ("POST", "/project/trust", Some(serde_json::json!({}))),
+            ("GET", "/integrations", None),
+            ("GET", "/plugins", None),
+            ("GET", "/assistant", None),
+            ("GET", "/status", None),
+        ] {
+            let (st, _, text) = http(port, method, &format!("/api/v1/projects/{id}{tail}"), Some(&cookie), body);
+            assert!(st < 500, "{method} {tail}: {st} {text}");
+        }
+        assert!(sh.join("projects").join(&id).join("home").is_dir(), "the project's own home");
+        // A second project, made at the console, is found by the running server.
+        let roe = dir.join("roe2.yaml");
+        std::fs::write(&roe, "version: 1\nscope:\n  include: [\"https://second.example/\"]\n").unwrap();
+        let made = bare(&[
+            "server",
+            "project",
+            "create",
+            "--name",
+            "Second",
+            "--owner",
+            "owner",
+            "--roe",
+            roe.to_str().unwrap(),
+            "--server-home",
+            sh.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let (_, _, body) = http(port, "GET", "/api/v1/projects", Some(&cookie), None);
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        // The new project's first owner is the account the console named; the setup account is that same "owner".
+        assert_eq!(list.as_array().unwrap().len(), 2, "{body}");
+        let second = list.as_array().unwrap().iter().find(|p| p["name"] == "Second").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, _, body) =
+            http(port, "GET", &format!("/api/v1/projects/{second}/evidence/fingerprint"), Some(&cookie), None);
+        assert!(st < 500, "{st} {body}");
+        assert!(sh.join("projects").join(&second).join("home").is_dir());
+        let listed = bare(&["server", "project", "list", "--server-home", sh.to_str().unwrap()]).output().unwrap();
+        let text = String::from_utf8_lossy(&listed.stdout).to_string();
+        assert!(text.contains(&id) && text.contains(&second) && text.contains("Second"), "{text}");
+    }));
+    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    let _ = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        matches!(child.try_wait(), Ok(Some(_)))
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    let left: Vec<_> = std::fs::read_dir(&tripwire).unwrap().flatten().map(|e| e.file_name()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+    assert!(left.is_empty(), "a hosted project created something in the install home: {left:?}");
+}

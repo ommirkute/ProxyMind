@@ -73,9 +73,23 @@ pub struct Eval {
     pub record: Option<TrustRecord>,
 }
 
+/// Where a project server keeps trust records (ADR-0023): `server.db`'s `project_trust` table, behind this trait so
+/// that `pm-service` knows nothing of accounts. A gate with a backend never reads or writes `project-trust.json`, and
+/// never records a project as trusted just because this process created its file: the server's host records that
+/// itself, with the person it was created for.
+pub trait TrustBackend: Send + Sync {
+    /// The record filed under this project id, if any.
+    fn get(&self, project_id: &str) -> Option<TrustRecord>;
+    /// Files (or replaces) the record.
+    fn put(&self, project_id: &str, record: &TrustRecord) -> std::result::Result<(), String>;
+}
+
 struct Inner {
     /// An in-memory project cannot hold anything foreign: always trusted.
     in_memory: bool,
+    /// A project server's trust table (see [`TrustBackend`]); when set, the home folder and process memory are not
+    /// consulted for trust.
+    backend: Option<Arc<dyn TrustBackend>>,
     home: OnceLock<PathBuf>,
     cache: Mutex<Option<(Instant, bool)>>,
     /// This process is a project server (ADR-0023): nothing a project file says opens a port or runs a plugin.
@@ -186,9 +200,21 @@ fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
 
 impl TrustGate {
     pub fn new(in_memory: bool) -> Self {
+        Self::build(in_memory, None)
+    }
+
+    /// The gate of a project server's project: trust is the server's table, and the gate is hosted from the start.
+    pub fn with_backend(in_memory: bool, backend: Arc<dyn TrustBackend>) -> Self {
+        let gate = Self::build(in_memory, Some(backend));
+        gate.set_hosted(true);
+        gate
+    }
+
+    fn build(in_memory: bool, backend: Option<Arc<dyn TrustBackend>>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 in_memory,
+                backend,
                 home: OnceLock::new(),
                 cache: Mutex::new(None),
                 hosted: Default::default(),
@@ -212,7 +238,23 @@ impl TrustGate {
         }
     }
 
+    /// The record filed under `pid`, from the server's table when there is one.
+    fn record_of(&self, pid: &str) -> Option<TrustRecord> {
+        if pid.is_empty() {
+            return None;
+        }
+        match &self.inner.backend {
+            Some(b) => b.get(pid),
+            None => self.records().remove(pid),
+        }
+    }
+
     fn put(&self, pid: &str, rec: TrustRecord) -> Result<()> {
+        if let Some(b) = &self.inner.backend {
+            b.put(pid, &rec).map_err(|e| ServiceError::Invalid(format!("saving trust: {e}")))?;
+            self.invalidate();
+            return Ok(());
+        }
         match self.file() {
             Some(p) => {
                 let mut m = self.records();
@@ -241,12 +283,13 @@ impl TrustGate {
 
     /// Whether the project has a record in this installation (with the current home, or in memory).
     fn has_record(&self, store: &Store) -> bool {
-        store.get_setting(PROJECT_ID_SETTING).ok().flatten().is_some_and(|pid| self.records().contains_key(&pid))
+        store.get_setting(PROJECT_ID_SETTING).ok().flatten().is_some_and(|pid| self.record_of(&pid).is_some())
     }
 
-    /// Records a project this process created as trusted, once, if this installation has no record of it yet.
+    /// Records a project this process created as trusted, once, if this installation has no record of it yet. A
+    /// project server's gate does not: the host files the record, naming the person the project was made for.
     pub fn note_creation(&self, store: &Store) {
-        if self.inner.in_memory || !store.created_here() || self.has_record(store) {
+        if self.inner.backend.is_some() || self.inner.in_memory || !store.created_here() || self.has_record(store) {
             return;
         }
         let (Some(pid), Ok(d)) = (store.get_setting(PROJECT_ID_SETTING).ok().flatten(), digest_of(store)) else {
@@ -272,7 +315,7 @@ impl TrustGate {
         if self.inner.in_memory {
             return Eval { trusted: true, project_id, digest, record: None };
         }
-        let record = self.records().remove(&project_id).filter(|_| !project_id.is_empty());
+        let record = self.record_of(&project_id);
         let trusted = !digest.is_empty() && record.as_ref().is_some_and(|r| r.digest == digest);
         Eval { trusted, project_id, digest, record }
     }
@@ -337,6 +380,15 @@ pub fn trust_gate_for(store: &mut Store, home: Option<PathBuf>) -> Result<TrustG
         None => gate.note_creation(store),
     }
     Ok(gate)
+}
+
+/// The record `home`'s `project-trust.json` holds for the project `project_id` (a read). A server that starts serving
+/// a project it served before as one project copies this into its trust table (ADR-0023 step 3), so a person's
+/// confirmation survives the move.
+pub fn legacy_trust_record(home: &std::path::Path, project_id: &str) -> Option<TrustRecord> {
+    let text = std::fs::read_to_string(home.join(TRUST_FILE)).ok()?;
+    let mut all: BTreeMap<String, TrustRecord> = serde_json::from_str(&text).ok()?;
+    all.remove(project_id)
 }
 
 /// Whether `home` records the project in `store` as trusted with its current settings (a read; nothing is recorded).

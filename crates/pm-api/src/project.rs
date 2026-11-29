@@ -31,6 +31,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::AppState;
+use crate::host::{Lease, StreamSlot};
 use crate::server_mode::Me;
 
 /// The project a request addresses, resolved and checked. Handlers of project routes take this instead of reaching
@@ -39,14 +40,57 @@ use crate::server_mode::Me;
 pub struct ProjectCtx {
     /// The project's id (24 lower-case hex digits).
     pub id: Arc<str>,
+    /// The catalogue's display name (single-user mode: the file's path).
+    pub name: Arc<str>,
     pub service: Arc<Service>,
     /// The built-in assistant of this project (acts as `agent:assistant`).
     pub assistant: Arc<pm_assistant::Assistant>,
+    /// What the Proxy setup page shows for this project (the proxy this process runs for it, if any).
+    pub setup: Arc<crate::ProxySetup>,
+    /// The hold that keeps the project open while this request, or the event stream it became, lives (server mode).
+    lease: Option<Arc<Lease>>,
 }
 
 impl ProjectCtx {
+    /// Single-user mode and the library path: the one project, which is not leased from anywhere.
     pub(crate) fn of(id: &str, st: &AppState) -> Self {
-        Self { id: id.into(), service: st.service.clone(), assistant: st.assistant.clone() }
+        let (service, assistant) = st.local.clone().expect("single-user mode has its project");
+        Self {
+            id: id.into(),
+            name: st.project.as_str().into(),
+            service,
+            assistant,
+            setup: st.setup.clone(),
+            lease: None,
+        }
+    }
+
+    /// A project of the host, held open for as long as this context (or a clone, such as an event stream's) lives.
+    pub(crate) fn leased(lease: Lease) -> Self {
+        Self {
+            id: lease.id().into(),
+            name: lease.name().into(),
+            service: lease.service().clone(),
+            assistant: lease.assistant().clone(),
+            setup: lease.setup().clone(),
+            lease: Some(Arc::new(lease)),
+        }
+    }
+
+    /// A slot for one more event stream on this project, `None` when the project's limit is reached.
+    pub(crate) fn stream_slot(&self) -> Option<Option<StreamSlot>> {
+        match &self.lease {
+            Some(l) => l.stream_slot().map(Some),
+            None => Some(None),
+        }
+    }
+
+    /// A slot for one request in this project (the limit is `max_inflight_requests`); `Some(None)` outside a host.
+    pub(crate) fn try_inflight(&self) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
+        match &self.lease {
+            Some(l) => l.try_inflight().map(Some),
+            None => Some(None),
+        }
     }
 }
 
@@ -135,41 +179,76 @@ pub(crate) struct ProjectView {
     pub id: String,
     /// The engagement's name, or the file's name.
     pub name: String,
-    /// `active` (the only state this server has until projects have a lifecycle).
-    pub state: &'static str,
+    /// `active`, or why the project cannot be opened (`archived`, `suspended`...).
+    pub state: String,
     /// The caller's role on it: `owner`, `tester` or `viewer`.
     pub role: &'static str,
     /// The project the legacy `/api/v1/<route>` form answers for.
     pub default: bool,
+    /// Cached by the server when the project was last open: the file's size in bytes, the number of exchanges and
+    /// when something was last recorded (Unix seconds). Reading the list never opens a project.
+    pub size_bytes: i64,
+    pub exchange_count: i64,
+    pub last_activity: Option<i64>,
 }
 
-/// `GET /projects`: the projects the caller is a member of (the one project, when they are). Never opens anything.
-/// Single-user mode: the one project, with the role `owner`. A token sees the project it belongs to.
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Tester => "tester",
+        Role::Viewer => "viewer",
+    }
+}
+
+/// `GET /projects`: the projects the caller is a member of, from the catalogue (a join over their memberships): it
+/// never opens a project. A server administrator who is a member of nothing sees none. A token sees the project it
+/// belongs to. Single-user mode: the one project, with the role `owner`.
 pub(crate) async fn projects_list(State(st): State<AppState>, me: Me) -> Json<Vec<ProjectView>> {
-    let role = match (&me.token, &me.auth) {
-        (Some(t), _) => Some(t.role),
-        (None, Some(a)) => a.role.map(crate::server_mode::access_role),
-        // Single-user mode: the person is the implicit owner, any other actor has the machine ceiling.
-        (None, None) => Some(me.role()),
+    let Some(sm) = st.server.clone() else {
+        let Some(service) = st.local_service() else { return Json(Vec::new()) };
+        let roe = service.policy().roe();
+        let name = roe.engagement.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+            std::path::Path::new(st.project.as_str())
+                .file_stem()
+                .map_or_else(|| "project".to_string(), |s| s.to_string_lossy().into_owned())
+        });
+        return Json(vec![ProjectView {
+            id: st.project_id.to_string(),
+            name,
+            state: "active".into(),
+            role: role_name(me.role()),
+            default: true,
+            size_bytes: 0,
+            exchange_count: 0,
+            last_activity: None,
+        }]);
     };
-    let Some(role) = role else { return Json(Vec::new()) };
-    let roe = st.service.policy().roe();
-    let name = roe.engagement.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
-        std::path::Path::new(st.project.as_str())
-            .file_stem()
-            .map_or_else(|| "project".to_string(), |s| s.to_string_lossy().into_owned())
-    });
-    Json(vec![ProjectView {
-        id: st.project_id.to_string(),
-        name,
-        state: "active",
-        role: match role {
-            Role::Owner => "owner",
-            Role::Tester => "tester",
-            Role::Viewer => "viewer",
-        },
-        default: true,
-    }])
+    let user = me.auth.as_ref().map(|a| a.user.id.clone()).or_else(|| me.token.as_ref().and_then(|t| t.owner.clone()));
+    let only = me.token.as_ref().and(me.project.clone());
+    let token_role = me.token.as_ref().map(|t| t.role);
+    let Some(user) = user else { return Json(Vec::new()) };
+    let listed = sm
+        .run(move |a| {
+            let default = a.default_project().ok().flatten();
+            a.projects_of_user(&user).map(|l| (l, default))
+        })
+        .await;
+    let Ok(Ok((list, default))) = listed else { return Json(Vec::new()) };
+    Json(
+        list.into_iter()
+            .filter(|(p, _)| only.as_deref().is_none_or(|o| o == p.id))
+            .map(|(p, role)| ProjectView {
+                role: role_name(token_role.unwrap_or_else(|| crate::server_mode::access_role(role))),
+                default: default.as_deref() == Some(p.id.as_str()),
+                id: p.id,
+                name: p.name,
+                state: p.state,
+                size_bytes: p.size_bytes,
+                exchange_count: p.exchange_count,
+                last_activity: p.last_activity,
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

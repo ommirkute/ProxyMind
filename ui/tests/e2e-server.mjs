@@ -827,6 +827,8 @@ try {
     await go(op, "account");
     await op.getByTestId("account-page").waitFor();
     await op.locator('[data-testid^="oidc-link-"]').click();
+    // The tab bar is already there before the round trip starts: wait for what only the finished one shows.
+    await op.getByText("Identity linked").waitFor();
     await appLoaded(op);
     await go(op, "account");
     await op.getByTestId("identity-row").waitFor();

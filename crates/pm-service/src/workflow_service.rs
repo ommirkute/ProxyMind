@@ -157,6 +157,12 @@ fn state_of(run: &WorkflowRun) -> String {
 }
 
 impl Service {
+    /// Trigger runs and trigger checks in flight (they hold their own `Arc<Service>` until they end).
+    pub(crate) fn workflows_in_flight(&self) -> usize {
+        let rt = self.workflows.lock();
+        rt.running + rt.checking
+    }
+
     // ---- definitions ------------------------------------------------------
 
     pub(crate) fn workflow_invalidate(&self) {

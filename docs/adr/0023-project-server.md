@@ -540,6 +540,51 @@ Each step ships alone with tests and keeps single-user mode and every existing c
    trust survive. Test: the **isolation matrix** (below) for the first time; LRU close and reopen keep state; `503 busy`
    when all are pinned; a heavy search in A does not stall B beyond a stated bound; a hosted `Service` creates nothing
    in the install home (tripwire `HOME`).
+
+   *Done 2026-11-29.* What was built, and where it differs from the text above:
+   - **`ProjectHost` is in `pm-api` (`host.rs`), not `pm-service::host`**, because it opens files, needs the accounts' trust table and the assistant,
+     and `pm-service` must not import `pm-accounts` or `pm-api`. `get(id)` returns a `Lease` (`ProjectCtx` carries it, an event stream keeps it); the
+     fast path pins an open project under one short lock, the slow path takes that project's gate, reads the catalogue row (only `active` projects open),
+     reserves a slot and opens on the blocking pool. At `max_open_projects` it closes the least recently used project that has no lease, is not fixed or
+     resident and has no `busy_work`, choosing only among projects whose gate is free (so two opens cannot wait for each other); none: `HostError::Busy`,
+     which the guard answers `503 busy` + `Retry-After`. A sweeper task closes idle projects (`idle_close`); closing is `Service::shutdown` (step 0) plus a
+     catalogue update (size, exchange count, activity, residency). A request holds a slot of a per-project semaphore (`max_inflight_requests`, `503 busy`) and
+     an event stream a slot of `max_event_streams` (`429 too_many_streams`). `busy_work` and `resident` are new on `Service` (`hosted.rs`).
+   - **Storage.** Migration 5 in `pm-accounts`: `projects` (the ADR's columns, plus `path` for an external file, `resident`, and `audit_key`: `project` or
+     `server`) and `project_trust` (`project_id, digest, by_user, at, basis`). Managed projects are `projects/<id>/project.pmproj` and `.../home/`; the home
+     is the hosted `Service`'s `plugin_home`, so integration secrets and their trust, model keys, the evidence key and skills live there. Trust goes through a
+     `TrustBackend` trait (pm-service) implemented over `project_trust`; a gate with a backend never touches `project-trust.json` or process memory and never
+     records "created" by itself (the host does, naming the owner). `server_settings` holds `default_project` and `project_limits`; `proxymind serve` flags
+     `--max-open-projects` and `--idle-close-minutes` override the limits. Not built: the disk watermark, `max_bytes` enforcement and `backups/`, `trash/`,
+     `incoming/` (step 4).
+   - **Audit key per project:** `ServerKey::derive_for(AuditChain, project_id)`. A project registered with an existing keyed chain (a server that served it
+     before) keeps the server-wide key (`audit_key = server`), because its earlier records only verify under it; re-keying a chain needs the imported-segment
+     mechanism of step 6. New and created projects use the per-project key.
+   - **`--project FILE`** registers the file in place (`path_kind external`, canonical path) under the id it has, as the default project when none is set,
+     copies the trust record from the install home's `project-trust.json` once, and opens the project at once (a broken file stops the start; `server_start`
+     is in its chain). `serve --accounts` without it starts with an empty catalogue (legacy routes answer `404 no_default_project`). `--proxy` needs a default
+     project, which is then fixed open; its CA is made in that project's `home/` (no longer the install home).
+   - **Console:** `proxymind server project create --name N --owner USERNAME --roe FILE` (the rules are required, as the ADR says; the first project made is the
+     default) and `list [--json]`. Creation through the API is step 4.
+   - **Accounts with several projects.** Server-scoped routes get no `ProjectCtx` and open nothing. The first server owner, accounts an identity provider
+     creates and the account page's role mean the **default project**; an invite names its project (`project_id`, default: the default project) and needs a server
+     admin or an owner of that project; the member and token routes use the project of the URL. A principal's change that must reach open projects (enrolment
+     link, group-claim role change) goes through `ProjectHost::for_each_open`. The server's own senders (OIDC) share a `Network` held to the server floor
+     (`ProjectHost::network`). A token's legacy path is its own project (`Accounts::token_project`, then the full check); a token whose project is not an active
+     catalogue row is `401`.
+   - **Library path:** `AppState::new(..).with_server_mode(sm)` still works with one service: it is adopted as a fixed project (registered, made the default when there
+     is none) of a host that opens nothing else. `AppState::for_host(host, sm)` is `serve`'s.
+   - **Heavy work on the blocking pool:** `POST /search`, `/search/ws` and `GET /sitemap` now run in `spawn_blocking` (the ADR said store closures already did; the
+     handlers called them directly). Other long synchronous handlers still run on the async workers (listed in the threat model, F-25).
+   - **Tests.** `pm-api/tests/isolation.rs` (the isolation matrix: 217 REST operations + 88 MCP tools x 6 callers x 3 projects = 5,490 answers compared with
+     `docs/access-matrix.md`, canaries absent from every answer, a stream under concurrent writes to both projects, one account with two roles, the legacy form and
+     the project list), `tests/host.rs` (LRU close and reopen keep state and free the `Service`, `503 busy` when all are pinned, idle close and residency,
+     non-members open nothing, the hosted home and trust table, registering an existing server in place, and the noisy-neighbour bound: B's p95 < 200 ms while A
+     runs a regex search over 12,000 exchanges; measured p95 about 3 ms, A's search about 1.6 s each in a debug build), `pm-service/tests/no_install_home.rs`
+     (the source scan: no home folder is worked out inside `pm-service`, and the handed-over home is the only one used), `pm-cli/tests/serve.rs` (a subprocess with
+     `HOME` at an empty folder: a served project, a console-made project and their use leave it empty), `pm-accounts` catalogue tests. The existing scans
+     (`no_process_globals`, `project_scope`) pass unchanged. The matrix found no cross-project leak; the bugs it and the existing suites caught while building were
+     in the new code (the legacy member routes and the token security log).
 4. **Lifecycle.** Create (API, UI, CLI), list, rename, archive, unarchive, suspend, delete with trash, quotas, daily
    backups, restore at the console; `Perm` entries (`ProjectsCreate`, `ProjectArchive`, `ProjectDelete`) in the access
    table and generated doc; security-log and project-chain records; resumable state machine. Test: list shows only

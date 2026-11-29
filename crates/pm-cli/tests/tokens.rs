@@ -364,7 +364,7 @@ fn login_and_the_bridge_against_a_self_signed_server_need_the_right_pin() {
         run(pm(&dir, &["login", &url, "--pin", &pin, "--token-env", "PM_TEST_TOKEN_TLS"])
             .env("PM_TEST_TOKEN_TLS", &secret));
     assert!(r.ok, "{}", r.stderr);
-    assert!(r.stdout.contains("as agent:claude") && r.stdout.contains("p.pmproj"), "{}", r.stdout);
+    assert!(r.stdout.contains("as agent:claude") && r.stdout.contains("(project p)"), "{}", r.stdout);
     assert!(!r.stdout.contains(&secret));
     #[cfg(unix)]
     {

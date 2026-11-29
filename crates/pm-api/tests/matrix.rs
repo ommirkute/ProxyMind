@@ -363,7 +363,9 @@ fn render(rest: &[(String, [bool; 6])], tools: &[(String, [bool; 6])], axis: &[(
          and every MCP tool at `/api/v1/projects/{project_id}/mcp`: the tables below are the answers on the *legacy* \
          paths, and the test requires the prefixed paths to give every caller the same class of answer. A server route \
          (accounts, the project list) has no prefixed form. The last table says what happens when the project id is \
-         the thing that is wrong.\n\n",
+         the thing that is wrong. `crates/pm-api/tests/isolation.rs` reads these tables as the expectation of a member \
+         and drives every row against two projects with six callers (an owner of one and viewer of the other, an owner \
+         of the other, a member of nothing, an agent token for each, an anonymous client).\n\n",
     );
     for (title, rows, first) in [("REST routes", rest, "Route"), ("MCP tools", tools, "Tool")] {
         s.push_str(&format!(

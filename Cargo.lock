@@ -1455,6 +1455,7 @@ dependencies = [
  "futures-util",
  "h2",
  "http",
+ "parking_lot",
  "pm-accounts",
  "pm-assistant",
  "pm-core",

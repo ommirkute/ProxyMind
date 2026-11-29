@@ -2178,7 +2178,9 @@ export interface InviteAcceptBody {
 }
 
 export interface InviteCreateBody {
-  /** The role the invited person gets on the served project. */
+  /** The project (its id) the invite is for; omit it for the server's default project. */
+  project_id?: string | null;
+  /** The role the invited person gets on the project. */
   role: RoleName;
   /** How long the invite lives, in hours (default 72, at most 720). */
   ttl_hours?: number | null;
@@ -3291,13 +3293,20 @@ export interface ProbesQuery {
 export interface ProjectView {
   /** The project the legacy `/api/v1/<route>` form answers for. */
   default: boolean;
+  exchange_count: number;
   /** The id to use in `/api/v1/projects/{project_id}/...`. */
   id: string;
+  last_activity: number | null;
   /** The engagement's name, or the file's name. */
   name: string;
   /** The caller's role on it: `owner`, `tester` or `viewer`. */
   role: string;
-  /** `active` (the only state this server has until projects have a lifecycle). */
+  /**
+   * Cached by the server when the project was last open: the file's size in bytes, the number of exchanges and
+   * when something was last recorded (Unix seconds). Reading the list never opens a project.
+   */
+  size_bytes: number;
+  /** `active`, or why the project cannot be opened (`archived`, `suspended`...). */
   state: string;
 }
 

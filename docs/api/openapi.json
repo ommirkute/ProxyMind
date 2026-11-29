@@ -7104,9 +7104,17 @@
       "InviteCreateBody": {
         "additionalProperties": false,
         "properties": {
+          "project_id": {
+            "default": null,
+            "description": "The project (its id) the invite is for; omit it for the server's default project.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "role": {
             "$ref": "#/components/schemas/RoleName",
-            "description": "The role the invited person gets on the served project."
+            "description": "The role the invited person gets on the project."
           },
           "ttl_hours": {
             "default": null,
@@ -10649,9 +10657,20 @@
             "description": "The project the legacy `/api/v1/<route>` form answers for.",
             "type": "boolean"
           },
+          "exchange_count": {
+            "format": "int64",
+            "type": "integer"
+          },
           "id": {
             "description": "The id to use in `/api/v1/projects/{project_id}/...`.",
             "type": "string"
+          },
+          "last_activity": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "name": {
             "description": "The engagement's name, or the file's name.",
@@ -10661,8 +10680,13 @@
             "description": "The caller's role on it: `owner`, `tester` or `viewer`.",
             "type": "string"
           },
+          "size_bytes": {
+            "description": "Cached by the server when the project was last open: the file's size in bytes, the number of exchanges and\nwhen something was last recorded (Unix seconds). Reading the list never opens a project.",
+            "format": "int64",
+            "type": "integer"
+          },
           "state": {
-            "description": "`active` (the only state this server has until projects have a lifecycle).",
+            "description": "`active`, or why the project cannot be opened (`archived`, `suspended`...).",
             "type": "string"
           }
         },
@@ -10671,7 +10695,10 @@
           "name",
           "state",
           "role",
-          "default"
+          "default",
+          "size_bytes",
+          "exchange_count",
+          "last_activity"
         ],
         "type": "object"
       },

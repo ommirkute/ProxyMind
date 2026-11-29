@@ -669,6 +669,11 @@ impl Service {
     }
 
     /// Whether the task is still crawling or auditing.
+    /// Is any scan task crawling or auditing now?
+    pub(crate) fn any_scan_task_running(&self) -> bool {
+        self.scan_tasks.lock().iter().any(|t| t.view.lock().status.running())
+    }
+
     pub(crate) fn scan_task_running(&self, id: &str) -> bool {
         self.scan_tasks.lock().iter().any(|t| t.id == id && t.view.lock().status.running())
     }

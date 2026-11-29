@@ -150,6 +150,21 @@ impl Accounts {
         })
     }
 
+    /// The project a well-formed token was made for, by a lookup of its hash and nothing else: no check of expiry,
+    /// revocation or owner, no log entry, no bookkeeping. The server uses it to learn which project a bearer token
+    /// addresses (the legacy `/api/v1/<route>` form means the token's own project) before the full check
+    /// ([`authenticate_token`](Self::authenticate_token)), which decides everything else.
+    pub fn token_project(&self, token: &str) -> Result<Option<String>> {
+        if shape(token).is_none() {
+            return Ok(None);
+        }
+        let presented = digest(&self.keys.api_token, token);
+        Ok(self
+            .conn()
+            .query_row("SELECT project_id FROM tokens WHERE token_hash = ?1", [&presented], |r| r.get(0))
+            .optional()?)
+    }
+
     /// Checks a presented token for `project_id`. `Err(InvalidToken)` for every reason (unknown, malformed, revoked,
     /// expired, another project, owner disabled or no longer a member); the security log says which. On success: the
     /// token, its effective role (the lower of its ceiling and the owner's current role) and the tier cap in force.

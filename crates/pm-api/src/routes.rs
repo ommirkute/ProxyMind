@@ -467,11 +467,11 @@ pub async fn auth(State(st): State<AppState>, Query(q): Query<AuthQuery>) -> Res
     ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response()
 }
 
-async fn status(State(st): State<AppState>, p: ProjectCtx, me: Me) -> ApiResult {
+async fn status(p: ProjectCtx, me: Me) -> ApiResult {
     let roe = p.service.policy().roe();
     ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "project": *st.project,
+        "project": &*p.name,
         "you_are": me.actor.id(),
         "engagement": roe.engagement.name,
         "in_scope": roe.include.iter().map(|p| &p.text).collect::<Vec<_>>(),
@@ -547,6 +547,14 @@ async fn events(
             }
         }
     }
+    // A project allows a few event streams at once (F-25); the slot is held for as long as the stream lives.
+    let Some(slot) = p.stream_slot() else {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "this project has as many event streams open as it allows", "code": "too_many_streams" })),
+        )
+            .into_response());
+    };
     // Subscribe before reading the counters, so nothing published in between is missed.
     let sub = p.service.subscribe();
     let tracker = if counters { Some(p.service.counter_tracker()?) } else { None };
@@ -565,6 +573,7 @@ async fn events(
     let watch =
         (st.server.is_some() || me.token.is_some()).then(|| (me.clone(), tokio::time::Instant::now() + WATCH_EVERY));
     let state = EventStream {
+        _slot: slot,
         role: me.role(),
         p,
         server: st.server.clone(),
@@ -589,6 +598,8 @@ fn resync_event(missed: u64) -> Event {
 }
 
 struct EventStream {
+    /// This stream's place among the project's event streams.
+    _slot: Option<crate::host::StreamSlot>,
     /// The project whose events these are: its `Bus` is the only one this stream reads.
     p: ProjectCtx,
     server: Option<std::sync::Arc<crate::ServerMode>>,
@@ -1338,27 +1349,38 @@ async fn intercept_drop(p: ProjectCtx, me: Me, Path(id): Path<u64>) -> ApiResult
     ok(json!({ "dropped": id }))
 }
 
+/// A search can read the whole project file: it runs on the blocking pool, so one project's heavy search holds one
+/// blocking thread and never an async worker that another project's requests need (ADR-0023, F-25).
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, ServiceError> + Send + 'static,
+) -> Result<T, ApiError> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => Ok(r?),
+        Err(_) => Err(ApiError::Service(ServiceError::Invalid("the request was interrupted".into()))),
+    }
+}
+
 async fn search(p: ProjectCtx, me: Me, Json(r): Json<pm_service::SearchRequest>) -> ApiResult {
-    ok(p.service.history_search_text(&me.actor, &r)?)
+    ok(blocking(move || p.service.history_search_text(&me.actor, &r)).await?)
 }
 
 async fn search_ws(p: ProjectCtx, me: Me, Json(r): Json<pm_service::WsSearchRequest>) -> ApiResult {
-    ok(p.service.ws_search_text(&me.actor, &r)?)
+    ok(blocking(move || p.service.ws_search_text(&me.actor, &r)).await?)
 }
 
 async fn sitemap(p: ProjectCtx, me: Me, Query(q): Query<SiteQuery>) -> ApiResult {
-    ok(p.service.site_map(&me.actor, q.host.as_deref().filter(|h| !h.is_empty()))?)
+    ok(blocking(move || p.service.site_map(&me.actor, q.host.as_deref().filter(|h| !h.is_empty()))).await?)
 }
 
 async fn discover(p: ProjectCtx, me: Me, Json(r): Json<pm_service::DiscoverRequest>) -> ApiResult {
     ok(p.service.discover(&me.actor, r).await?)
 }
 
-async fn setup(State(st): State<AppState>, p: ProjectCtx) -> ApiResult {
+async fn setup(p: ProjectCtx) -> ApiResult {
     ok(json!({
-        "proxy": st.setup.proxy,
-        "ca_available": st.setup.ca_pem.is_some(),
-        "ca_sha256": st.setup.ca_fingerprint(),
+        "proxy": p.setup.proxy,
+        "ca_available": p.setup.ca_pem.is_some(),
+        "ca_sha256": p.setup.ca_fingerprint(),
         "browser_available": p.service.browser_available(),
     }))
 }
@@ -1373,9 +1395,9 @@ async fn browser_open(p: ProjectCtx, me: Me, Json(r): Json<pm_service::BrowserOp
 }
 
 /// The CA certificate, as a download (it is public, but stays behind the API token like everything here).
-async fn ca_pem(_p: ProjectCtx, State(st): State<AppState>) -> Result<Response, ApiError> {
+async fn ca_pem(p: ProjectCtx) -> Result<Response, ApiError> {
     let pem =
-        st.setup.ca_pem.clone().ok_or_else(|| {
+        p.setup.ca_pem.clone().ok_or_else(|| {
             pm_service::ServiceError::NotFound("no CA here: this process doesn't run the proxy".into())
         })?;
     Ok((
