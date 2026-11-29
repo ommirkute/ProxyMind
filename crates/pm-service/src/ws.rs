@@ -1,5 +1,6 @@
 //! WebSocket messages logged by the proxy.
 
+use crate::access::Perm;
 use pm_ai::{UNTRUSTED_NOTICE, prompt_injection_signals, wrap_untrusted};
 use pm_http::ws;
 use pm_policy::Actor;
@@ -57,12 +58,17 @@ impl Service {
         limit: usize,
         max_chars: usize,
     ) -> Result<WsPage> {
+        self.require_actor(actor, Perm::HistoryRead)?;
         let limit = limit.clamp(1, 500);
-        let (rows, total) = self.store.read(|store| -> Result<_> {
-            if store.get_exchange(exchange_id)?.is_none() {
+        let (rows, total, ex_host) = self.store.read(|store| -> Result<_> {
+            let Some(ex) = store.get_exchange(exchange_id)? else {
                 return Err(ServiceError::NotFound(format!("exchange {exchange_id}")));
-            }
-            Ok((store.ws_messages(exchange_id, after_id, limit)?, store.ws_message_count(exchange_id)?))
+            };
+            Ok((
+                store.ws_messages(exchange_id, after_id, limit)?,
+                store.ws_message_count(exchange_id)?,
+                ex.summary.host,
+            ))
         })?;
         let agent = actor.kind != pm_policy::ActorKind::Human;
         let redactor = self.redactor_for(actor);
@@ -73,7 +79,7 @@ impl Service {
                 let mut v = view(&r);
                 if let Some(t) = v.text.as_mut() {
                     if let Some(red) = redactor {
-                        *t = red.redact(t);
+                        *t = red.redact_from(t, &ex_host);
                     }
                     if t.chars().count() > max_chars {
                         *t = t.chars().take(max_chars).collect();
@@ -120,6 +126,7 @@ impl Service {
         limit: usize,
         max_chars: usize,
     ) -> Result<WsHistoryPage> {
+        self.require_actor(actor, Perm::HistoryRead)?;
         let limit = limit.clamp(1, 1000);
         let rows = self.store.read(|db| db.ws_history(host, before_id, limit))?;
         let agent = actor.kind != pm_policy::ActorKind::Human;
@@ -131,7 +138,7 @@ impl Service {
                 let mut v = view(&r.message);
                 if let Some(t) = v.text.as_mut() {
                     if let Some(red) = redactor {
-                        *t = red.redact(t);
+                        *t = red.redact_from(t, &r.host);
                     }
                     if t.chars().count() > max_chars {
                         *t = t.chars().take(max_chars).collect();
@@ -141,7 +148,7 @@ impl Service {
                         *t = wrap_untrusted(t);
                     }
                 }
-                let path = redactor.map_or(r.path.clone(), |red| red.redact(&r.path));
+                let path = redactor.map_or(r.path.clone(), |red| red.redact_from(&r.path, &r.host));
                 WsHistoryItem { exchange_id: r.message.exchange_id, host: r.host, path, message: v }
             })
             .collect();

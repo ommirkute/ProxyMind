@@ -122,6 +122,53 @@ async fn placeholders_are_swapped_for_real_secrets_when_sending() {
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
+/// F-5: a placeholder is filled in only toward a host its secret was seen on (here `127.0.0.1`), never toward
+/// another in-scope host (`localhost`), on every path that sends: replay, race and a replayed group.
+#[tokio::test]
+async fn placeholders_do_not_unredact_toward_another_host() {
+    const TWO_HOSTS: &str = "version: 1\nscope:\n  include: [\"http://127.0.0.1:*/\", \"http://localhost:*/\"]\n";
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let port = server(seen.clone()).await;
+    let s = service(TWO_HOSTS);
+    let sent =
+        |url: String, raw: &str| ReplayRequest { url: Some(url), raw: Some(raw.to_string()), ..Default::default() };
+    // The agent is shown the cookie from 127.0.0.1.
+    let first = s
+        .replay_send(&agent(), sent(format!("http://127.0.0.1:{port}"), "GET /login HTTP/1.1\r\nHost: x\r\n\r\n"))
+        .await
+        .unwrap();
+    let ReplayResult::Sent { view, .. } = first else { panic!("{first:?}") };
+    assert!(serde_json::to_string(&view).unwrap().contains("{{secret:cookie_session_1}}"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // Toward the other host the placeholder is refused, and nothing reaches the network.
+    let with_cookie = "GET /me HTTP/1.1\r\nHost: x\r\nCookie: session={{secret:cookie_session_1}}\r\n\r\n";
+    let err = s.replay_send(&agent(), sent(format!("http://localhost:{port}"), with_cookie)).await.unwrap_err();
+    assert!(err.to_string().contains("were not taken from localhost"), "{err}");
+    let race = pm_service::RaceRequest {
+        url: Some(format!("http://localhost:{port}")),
+        raw: Some(with_cookie.into()),
+        count: Some(2),
+        ..Default::default()
+    };
+    assert!(s.race_send(&agent(), race).await.is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1, "nothing was sent to the other host");
+
+    // The host it came from still works, with the real value; the same name in other case and with a port too.
+    let ok = s.replay_send(&agent(), sent(format!("http://127.0.0.1:{port}"), with_cookie)).await.unwrap();
+    assert!(matches!(ok, ReplayResult::Sent { .. }), "{ok:?}");
+    assert!(seen.lock().unwrap()[1].contains("Cookie: session=SuperSecretSession123\r\n"));
+
+    // Once the other host's own traffic shows the same secret, it may go there as well.
+    let again = s
+        .replay_send(&agent(), sent(format!("http://localhost:{port}"), "GET /login HTTP/1.1\r\nHost: x\r\n\r\n"))
+        .await
+        .unwrap();
+    assert!(matches!(again, ReplayResult::Sent { .. }));
+    let both = s.replay_send(&agent(), sent(format!("http://localhost:{port}"), with_cookie)).await.unwrap();
+    assert!(matches!(both, ReplayResult::Sent { .. }), "{both:?}");
+}
+
 #[tokio::test]
 async fn agent_post_needs_approval_and_runs_once_approved() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -195,6 +242,7 @@ async fn resending_a_recorded_exchange_uses_its_target() {
     let mut store = Store::open_in_memory().unwrap();
     let id = store
         .insert_exchange(&NewExchange {
+            client_addr: None,
             ts_ms: 0,
             duration_ms: None,
             source: "proxy".into(),
@@ -210,6 +258,7 @@ async fn resending_a_recorded_exchange_uses_its_target() {
             error: None,
             identity: None,
             hypothesis_id: None,
+            ..Default::default()
         })
         .unwrap();
     let s = Service::new(store, Policy::new(Roe::parse(ROE).unwrap())).unwrap();

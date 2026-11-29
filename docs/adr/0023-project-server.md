@@ -1,0 +1,458 @@
+# ADR-0023: Project server: many projects in one process, each with its own scope, rules and state
+
+**Status:** Proposed (2026-11-28; roadmap work package 3.3). Nothing here is built. The owner's answers to the open
+questions at the end decide what is built. Finding ids (F-1, F-2…) refer to `docs/threat-model.md`; findings this ADR
+opens are numbered F-23 onward and go into the threat model when the ADR is accepted.
+
+## Context
+`proxymind serve --accounts` (ADR-0022) serves exactly one project: `serve_command` in `pm-cli/src/main.rs` opens one
+`Store` from `--project`, builds one `Service` and one `AppState`, and starts the runtime for it (`start_runtime`:
+scheduler, workflow triggers, integration notifier, checkpoint ticker, project watcher, optionally a loopback proxy).
+`ServerMode.project_id` is that project's `project_id` setting, and the guard (`server_mode.rs`) looks up the caller's
+membership on it. Every route is `/api/v1/<thing>` with no project in the path; the UI, both SDKs, MCP (`POST
+/api/v1/mcp`), the bridge and `servers.json` all assume one project.
+
+What already works for several projects, because ADR-0022 planned for 3.3:
+- Memberships, invites and `pm3_` tokens are filed under a project id; roles are per project.
+- A `Service` holds everything that belongs to one project: `Policy` (ROE, scope, tier caps), `StoreHandle` (one writer
+  and a read pool, ADR-0017), event `Bus`, per-user `Redactor`s, the principal registry (`AccessState`), scan tasks,
+  schedules, workflow runtime, integrations runtime, audit chain and checkpoints, `Sender` with its network settings.
+- Audit v2 records carry `project_id`; checkpoints are signed over the project id.
+
+What does not:
+- No catalogue of projects, no create, list, archive, export, import, delete, backup or quota.
+- `Service` cannot be closed: `start_runtime` spawns tasks that hold an `Arc<Service>` forever, and the per-user
+  redactors are `Box::leak`ed (`&'static Redactor`, `pm-service/src/lib.rs`). Opening and closing projects would leak.
+- Files that single-user mode keeps in the install home (`project-trust.json`, `model-keys.json`, integration secrets,
+  `evidence-key.pk8`, skills) are per install, not per project.
+- A project file is trusted as if the user wrote it, except for F-2's safe open, which keeps its records in the home.
+- A project's ROE is its owner's. On a server that includes `deny_networks`, so an owner can remove the only thing that
+  keeps the server's own network, loopback and cloud metadata out of reach of the server's `Sender`.
+- Capture: F-8 and ADR-0022 say the server stores traffic and the tester's machine intercepts, but nothing yet moves
+  traffic from one to the other.
+
+Constraints: ADR-0002 (bytes unchanged), ADR-0004 and ADR-0013 (a project is one file, copied and sealed), ADR-0005 (one
+service layer; lower crates never import higher ones), ADR-0022 (a server admin has no project access by itself;
+memberships name projects by id; single-user mode does not change), roadmap decision (every feature stays open source).
+
+**Assumption this ADR makes, and the owner confirms (question 2):** one server serves one team or firm whose members
+trust each other not to attack the process, and separates *projects* by authorization, not by operating system. A
+host for mutually distrusting tenants runs one server per tenant (one binary, cheap).
+
+## Decision
+
+### 1. Process model: one process, many open `Service`s
+- A new `pm-service::host` module holds a `ProjectHost`: `get(project_id) -> Arc<ProjectCtx>`, where `ProjectCtx` is
+  `{ id, service: Arc<Service>, assistant: Arc<Assistant>, lease }`. It opens a project's file on first use, keeps it
+  open while it is in use, and closes it when idle. It knows nothing about accounts: callers check membership first.
+- **Lazy open, idle close.** A project closes after `idle_close` (default 15 minutes) when nothing needs it: no request
+  or event stream (each holds a lease), no running scan task, attack, AI scan or workflow run. A project with an enabled
+  schedule, workflow trigger or integration notifier is **resident** (never idle-closed), because those need a live
+  `Service`. Closing runs `Service::shutdown()`: cancel the runtime tasks, write a final audit checkpoint, checkpoint
+  the WAL, drop the handle.
+- **Limits** (all in `server.db` settings, with defaults): `max_open_projects` 16 (an open project costs a writer, up to
+  `readers_per_project` read connections (default 2, not min(4, cores)), an indexer thread, a checkpointer connection and
+  three file descriptors per connection; `serve` checks `ulimit -n` at start); when the cap is reached, the least recently
+  used idle project closes, and if all are in use the request gets `503 busy` with `Retry-After`. Per project:
+  `max_inflight_requests` 64 (a semaphore in the project middleware), `max_event_streams` 16, one AI scan at a time
+  (as today), `max_running_scans` 4. Per server: `max_running_scans_total` 8, `max_outbound_connections` (the replay
+  `RateLimiter` stays per project and per host; a server-wide cap sits above it), and one export or import at a time
+  per project. Store closures run on the blocking pool, so a heavy search in A cannot occupy the async workers B needs.
+- **Process-global state is a bug here.** Step 0 removes the leaks and a source-scan test (like ADR-0022's `require`
+  scan) fails on a `static` with mutable state in `pm-service` and `pm-api` outside a reviewed allow-list.
+- **Not chosen: one process per project behind a router.** It isolates memory, crashes and file access (each child could
+  run as its own OS user) and gives real per-project limits from the OS. It also needs a router that proxies HTTP/1.1,
+  HTTP/2 and SSE, a supervisor, a trusted channel from router to child (the child must not believe a header), a runtime
+  and store pool per process, and a way for the shared `server.db` and audit signing key to reach every child. That
+  cost buys nothing for the assumption above. The seam is `ProjectHost::get`; a later ADR can put a child process
+  behind it for tenants who need OS-level separation.
+- **What in-process isolation is and is not.** It is authorization, separate files, separate `Service` state and tests
+  that prove it. It is not protection from a memory-safety bug (`unsafe` is forbidden in the workspace, so this is
+  mainly a dependency risk) or from someone with a shell on the server host, who has the data anyway (ADR-0022).
+
+### 2. Addressing: the project is in the URL
+- **Canonical form: `/api/v1/projects/{project_id}/<existing route>`.** The router nests the existing `routes::api()`
+  twice: under `/api/v1` (the legacy alias, below) and under `/api/v1/projects/{project_id}`. A `ProjectCtx` extractor
+  replaces `st.service` and `st.assistant` in the handlers (a mechanical edit, like step 4 of ADR-0022 was for
+  `st.actor`). A middleware, before `perm_layer`, resolves the id, **checks the membership on that project**, registers
+  the principal on that project's `Service` and puts the `ProjectCtx` in the request.
+- **Project ids** are the existing random 96-bit hex ids. The path segment is validated (`^[0-9a-f]{24}$`) before any
+  lookup. Names are display data.
+- **Uniform 404.** On prefixed routes a project that does not exist, is archived or is not yours answers the same
+  `404 project_not_found`. There is no existence oracle, and a non-member never causes a project to be opened
+  (membership is checked before `ProjectHost::get`). The legacy alias keeps today's `403 not_a_member`.
+- **Second line.** `Principal` gains `project`; `Service::require` refuses a principal whose project is not this
+  service's (`Forbidden`), and the audit writer checks the record's `project_id` against the service's. A handler that
+  was given the wrong `Service` therefore fails closed instead of reading or writing the wrong project.
+- **Legacy routes keep working unchanged.** `/api/v1/<route>` resolves to: for a `pm3_` token, the token's project (a
+  token has exactly one); for a session, the server's **default project** (setting `default_project` in `server.db`,
+  set when an existing single-project server is migrated, see step 3). It is never "the one project you happen to be
+  in": that would silently change meaning when someone is added to a second project. No default project: `404
+  no_default_project`. Responses carry `Deprecation: true` and a `Link` to the prefixed form. They are removed only by a
+  later ADR (the version number changes only at the Phase 4 gate).
+- **Single-user mode does not change.** `proxymind ui` and the desktop app serve the unprefixed routes as before. The
+  prefixed routes also exist there (the one project, under its id; `GET /api/v1/projects` lists it), so the UI and SDKs
+  can use one scheme. No account or `server.db` appears.
+- **Why not a header or a subdomain.** `EventSource` (the UI's event stream) cannot send headers, a header is easy to
+  omit and invisible in logs and cache keys, and it makes the project a client-chosen parameter of an otherwise
+  identical URL. A subdomain per project needs wildcard DNS and wildcard certificates, conflicts with the single
+  `allowed_hosts` list, the `__Host-` session cookie and the passkey RP id (one host name per server), and would turn
+  every project into another origin for the UI.
+- **Route classes.** The route table (`contract_table.rs`) and `route_perms.rs` gain a scope column: **server**
+  (`/projects` list and create, `/auth/*`, users, invites, server settings, `/admin/projects`), **project**
+  (everything else, including members and tokens, which move under the project with aliases) and **public**. A test
+  fails for a route without a scope. The access matrix (`docs/access-matrix.md`) gains a project axis (below).
+- **Contracts, OpenAPI, SDKs.** `operations()` stays one row per operation with a relative path. The generator emits
+  `/projects/{project_id}/…` for project operations and the old path marked `deprecated`; TypeScript and Python types
+  regenerate; both SDKs get `client.project(id)` (a client with the prefix) and keep the unprefixed default. `cargo
+  xtask contracts --check` keeps the drift check.
+- **MCP: one endpoint per project, no project argument.** `POST /api/v1/projects/{project_id}/mcp`; the legacy
+  `/api/v1/mcp` follows the alias rule. A tool argument naming the project is refused as a design: it would let a
+  model, including one steered by injected target content, choose a project, and it would change all 88 generated tool
+  schemas. An agent is bound to one project by its credential. The bridge keeps `proxymind mcp --server URL`
+  (token's project) and gains `--project ID`, which must equal the token's project or the bridge exits with a message.
+  `servers.json` entries become per (server, project): `proxymind login URL --project ID` saves one, a lookup by URL
+  alone with several entries asks for `--project`. Existing entries keep working (the token carries the project).
+- **Event streams** are per project: `/projects/{project_id}/events`, from that project's own `Bus`, so nothing crosses
+  by construction. The stream holds a lease, re-checks the session or token **and the membership on that project** every
+  two seconds (`still_valid` takes the project id), and ends when it fails.
+- **Access matrix per project.** `Perm`s and roles are unchanged; the role is the member's role on the addressed
+  project, read from `server.db` on every request. The matrix test gains callers (below).
+
+### 3. Project lifecycle on a server
+**Layout** under the server home (all 0700, files 0600):
+```
+server.db  server.key  audit-checkpoint-key.pk8  server-tls.*          (as today)
+projects/<project_id>/project.pmproj      (+ -wal, -shm)
+projects/<project_id>/home/               what single-user mode keeps in ~/.proxymind, per project:
+                                          integration secrets, model-keys.json, evidence-key.pk8, skills/
+backups/<project_id>/<timestamp>.pmproj   snapshots (VACUUM INTO), kept by count
+trash/<project_id>-<timestamp>/           deleted projects, kept for trash_days
+incoming/                                 uploads in progress (swept at start)
+```
+`server.db` gets a `projects` table (pm-accounts migration): `id, name, state, created_by, created_at, path_kind
+(managed|external), max_bytes, last_activity, size_bytes, exchange_count` (the last three cached, so listing never opens
+a project), `project_trust` (F-2 in server mode: `project_id, digest, by_user, at, basis`, replacing
+`<home>/project-trust.json`, as ADR-0022 step 0 announced), and settings (`default_project`, limits, egress policy). A
+project's own `home/` is the `Service`'s home: nothing in hosted mode reads the install's `~/.proxymind`.
+
+**States:** `active`, `archived`, `sealed`, `suspended`, `deleting`, `deleted` (in trash), `importing`. Every
+transition is a row update first, then the file work, so a crash is finished at the next start (resumable state machine).
+
+- **Create.** Default: a **server admin** creates a project and names its first owner (an existing account, possibly
+  themselves). Setting `project_creation`: `admins` (default) | `flagged` (users with a `can_create_projects` flag) |
+  `any_user`. The creator of a project under the last two becomes its owner. New file: ROE required (a template or an
+  uploaded YAML), `Store::open` creates it, the server records `trust` as `created`, the first audit record is
+  `project_created` (user, role). Created by this server means trusted (F-2), as `created_here` does today.
+- **List.** `GET /projects`: only projects the caller is a member of (join over `memberships`), with role, name, state
+  and the cached stats. Never opens a project. A server admin additionally gets `GET /admin/projects`: id, name, state,
+  size, last activity and owner handles, never content or counters. (The admin sees project names; they are metadata a
+  server cannot be run without. Question 1.)
+- **Server admin and project owners.** The admin can: create, set quotas, **suspend** (the host will not open the
+  project; for incidents), purge trash, and at the console restore from a backup or assign an owner to an orphaned project
+  (every owner removed or disabled; audited in the security log and the project's chain). The admin cannot read,
+  export, or delete a project through the API, and cannot add themselves to an existing project. Owners manage members
+  (ADR-0022) and their project's lifecycle below.
+- **Archive and unarchive** (owner, fresh sign-in). The project closes, is not opened by the host (no schedules, no
+  checkpoint task, no tokens work: their requests get the uniform 404), and stays listed with its state. Unarchive reopens.
+- **Export** (owner; fresh sign-in; audited in the project chain and the security log; one at a time per project):
+  - A consistent `VACUUM INTO` snapshot on the read pool (ADR-0017), streamed as a download and deleted after.
+  - **Without secrets** (default): identity credentials, session jar and macros, and upstream proxy passwords are
+    blanked, accounts, tokens, model keys and integration secrets are not in the file anyway. **With secrets**: needs the
+    explicit flag and a second fresh sign-in. Neither changes recorded traffic: cookies in captured requests stay,
+    because ADR-0002 forbids rewriting evidence; the dialog says so.
+  - **Sealed export** (`.pmlock`, ADR-0013) with a passphrase sent in the request body over TLS, held in memory for
+    the Argon2id run (it counts against the hashing semaphore) and never stored or logged.
+  - The file ships with the chain head and the newest signed checkpoint and the checkpoint public key, so the receiver
+    can check the tail.
+  - **Viewers cannot export a project.** They already read redacted reports and evidence packs (`ReportsRead`). A
+    **redacted project file** is not offered: redaction is pattern-based (F-6) and a file that claims to be safe would
+    mislead. Testers keep today's exports (HAR, curl, evidence pack, regression zip). Whole-file export is owner-only;
+    this reads ADR-0022's table row "export only" for testers as traffic export (question 4).
+- **Seal at rest** (owner): archive, then replace the file by a `.pmlock` made with `pm-vault`; state `sealed`; unseal
+  needs the passphrase, from an owner, and checks the integrity of the result before the project can open. This
+  protects a stolen disk, not a running server. Transparent encryption stays Phase 4.3.
+- **Delete** (owner; fresh sign-in; typing the project name). State `deleting`: close the project, revoke its tokens,
+  invites and memberships, remove its `trust` row. Write the **deletion record to the server security log** (project id,
+  name, who, final chain head and count, size): the project's own chain dies with its file, so the record of who
+  deleted what and the last known head live in the server's chain. Move the directory to `trash/` for `trash_days`
+  (default 7); a server admin can restore from trash at the console. At expiry the trash **and every backup of that
+  project** are removed together. Deletion is not a secure wipe (ADR-0013); full-disk encryption is still advised.
+- **Backups.** `backup_keep` (default 7) daily snapshots of every project that changed, taken with `VACUUM INTO`, also
+  before a migration of a project file and before delete. Backups are as sensitive as the projects: same permissions,
+  never served by the API, restored only at the console. `proxymind server backup --to DIR` also copies `server.db`;
+  the docs repeat that `server.key` is stored separately.
+- **Quotas.** Per project `max_bytes` (default 10 GiB). At 90% an event and a security-log entry; at 100% **recording
+  stops** (capture upload answers `507`, the proxy recorder, if any, drops with a counter) while reads and deletes keep
+  working. Server: `max_projects`, `max_projects_per_user` (for `flagged` and `any_user`), refuse create, import and
+  upload when free disk is under a watermark (default 5 GiB), `max_import_bytes` (default 2 GiB), `max_capture_batch`.
+
+### 4. Per-project isolation, item by item
+| What | Where it lives | Decision |
+| --- | --- | --- |
+| Scope, tiers, ROE | project file, one `Policy` per `Service` | Unchanged. The server adds an **egress floor** that no ROE can lift (below) |
+| Redactors, placeholders (F-5) | `Service.redactors`, per user | Already per `Service`, so a placeholder means nothing in another project. Step 0 replaces `&'static` and `Box::leak` with `Arc` so a closed project frees them. Host binding stays per redactor |
+| Audit chain, checkpoints | project file; HMAC key from the server key | The key becomes **per project** (`derive_for(AuditChain, project_id)`), so a chain cannot be spliced into another project even if records are copied. One Ed25519 signing key, with the project id inside the signed checkpoint (already so) |
+| Principal registry | `Service.access` | Per `Service`, so a person who is owner in A and viewer in B is registered with each role on its own `Service`. Confirmed correct if (and only if) the one middleware computes the role for the project it resolved; `Principal.project` and the `require` check enforce it, and a test registers one account in two projects concurrently |
+| Test identities (`pm-identity`) | project file | Per project. Binding to hosts is F-18, unchanged by this ADR |
+| Plugins and hooks | per-user registry | **None run on the server in 3.3** (ADR-0022 already says so for hooks). Hosted mode does not call `attach_plugins`; a project file's plugin settings are ignored |
+| Integrations (3.5) | project settings plus secrets | Secrets in the project's `home/`; "off until a person enables it here" (F-2) is a `project_trust` row. Outbound sends go through the egress floor; an integration's "allow private" needs the admin |
+| Schedules, workflow triggers, notifier | per `Service` | Per project, started by the host, project is resident. They run as the person who vouched. **New:** at fire time that person must still be a member with at least tester; otherwise the run is skipped with a note and an event |
+| Collaborator and OAST | `oast_payloads` per project; one listener per process | A project owner cannot open ports on the server: `collaborator_listen`, `collaborator_smtp` and `listeners_set` are refused in hosted mode until 3.6. 3.6 gets a shared admin-run listener that routes a callback by a random token to its project through `ProjectHost`. Payload tokens stay at least 128 random bits |
+| AI model keys | `model-keys.json` | **Per project** (`home/`), owner-only (`ModelKeysWrite`), bound to the provider host as today (F-2 / B4.1). No server-wide shared key in 3.3 (question 7). The assistant's `base_url` and model endpoints go through the egress floor |
+| Assistant memory, chats, AI scans | project file | Per project. Memory is per host *inside a project*: the same host in two projects does not share notes |
+| Event bus, scan tasks, attacks, session jar | per `Service` | Per project |
+| Host-local acts | `BrowserOpen`, `ListenersWrite`, collaborator listeners, `UpdateSettings` | Refused in hosted mode (a window or port on the server is not a project owner's to open); update settings become server-admin settings |
+| Evidence signing key | `evidence-key.pk8` | Per project, in `home/` |
+
+**The egress floor (F-23).** A project owner controls the ROE, the ROE controls where the server's `Sender` may connect,
+and the `Sender` runs inside the server's network. Server settings `egress.deny` (CIDRs; default: loopback, link-local
+including `169.254.169.254` and `fd00:ec2::254`, unspecified, multicast, the server's own listen and public addresses,
+and the CIDRs the admin adds) are merged into every opened project's `Policy` as a floor: `Policy::set_floor`, an
+optional input that `pm-policy` accepts without knowing about servers (like `Role` in ADR-0022). The check is on the
+**resolved** addresses (`check_resolved`, including IPv4-mapped IPv6), for every send path (replay, race, scans, crawl,
+workflows, proofs, recon, identities, streams, WebSocket), integrations, the assistant, and OIDC discovery fetches. Private
+ranges (RFC 1918, ULA) are allowed by default because internal engagements are the product; the admin can deny
+the management network (question 8). Upstream proxy rules in a project name only hosts in `egress.upstream_allow`
+(default none; a tester who needs a customer VPN captures locally and uploads, section 5).
+
+### 5. Capture: the tester's machine intercepts, the server stores (F-8)
+**Replicate the local project; do not stream live traffic through the server.**
+- The tester runs `proxymind proxy`, `ui` or the desktop app as today. The CA, intercept queue, match-and-replace rules,
+  plugin hooks and live editing stay **local**: they act on live traffic in front of a person, on the tester's network,
+  with the CA key on the tester's machine. The local project file is the buffer.
+- A **capture sync** reads the local store, `exchanges.id > cursor`, and uploads rows to the server project. The cursor
+  is a local setting; offline buffering is free (the rows are already local) and the upload resumes where it stopped.
+  `proxymind capture push|status` and a background task in `ui` and the desktop app; the Setup page shows queue length,
+  last acknowledgement and the last error. Configure with `proxymind login URL --project ID` (the token goes to
+  `servers.json` as now) and `proxymind capture set --server URL --project ID`.
+- **Credential.** A `pm3_capture_…` token (a new token kind; the `tokens.kind` CHECK needs a table-rebuilding migration
+  in pm-accounts), one project, role ceiling tester, and a new permission `TrafficCapture` that is the **only** thing it
+  may do: it can write captured rows and read its own cursor, it cannot read history, send traffic or touch anything
+  else. A stolen laptop token can add noise, not read. It acts as a narrow non-person actor (`capture:<name>`) and so
+  never counts as a human anywhere in the access table.
+- **Transport.** `POST /api/v1/projects/{id}/capture` with a streamed body of length-prefixed frames
+  (`application/vnd.proxymind.capture`): a small JSON header per record (`kind`, `local_id`, `instance`, times, `source`,
+  `client_addr`, the lengths of the byte parts, `changes`) followed by the **raw bytes** of `request`, `response`,
+  `request_original` and `response_delivered`. Raw bytes never pass through JSON or UTF-8, so ADR-0002 holds by
+  construction; HTTP-level gzip is transport only. WebSocket messages and raw streams use the same frames and refer to
+  their exchange by `local_id`, which the server maps through its origin table. Limits: record 64 MiB, batch 32 MiB, a
+  per-token rate; over-limit records are refused whole and reported, never truncated.
+- **Idempotent.** The server keeps `(instance, local_id) -> exchange id` (a table in the project file; a new append-only
+  migration) so a retry after a timeout inserts nothing twice, and answers `acked_through` per instance.
+- **The server does not trust the client's summary.** It derives host, port, method, path and status from the bytes
+  with the same function the recorder uses (`pm-http`, read-only, bytes untouched) and stamps `source = "capture"`,
+  `actor_id` (the token's actor), `client_addr` (the uploader's address) and the received time; the client's own
+  timestamp is kept but clamped to a window. Bytes that do not parse are stored with an error note, as the recorder does.
+- **Scope on upload.** Project setting `capture_in_scope_only`, default **on**: out-of-scope rows (the tester's personal
+  browsing) are dropped on the server and counted in the answer, so third-party traffic is not stored.
+- **Captured rows are leads, not proofs.** Proofs and findings are made by re-sending through the gate (no proof, no
+  finding), so forged rows cannot create a finding by themselves. The row says who uploaded it.
+- **History is the server's; interception is the tester's.** Teammates see uploaded rows live (the `exchanges` event
+  is published after each batch commit, so latency is the batch interval, default 1 s or 100 rows). Intercept queue,
+  rules and plugin hooks have no server counterpart, and only their `changes` notes travel.
+- **Server-side sends** come from the server's network. An engagement whose target is only reachable from the tester's
+  VPN stores and analyzes on the server and sends from the tester's machine; the owner can switch the project's
+  `sending` off (the gate then refuses all tiers beyond `passive`).
+- **The server's own listeners stay loopback only.** `serve --proxy` keeps its loopback-only rule (F-4), applies to the
+  default project only, and is deprecated in favour of `capture`. Server-side capture for devices on a network is a
+  separate decision: it needs a client allow-list and `Proxy-Authorization` (F-4), a per-project CA with
+  the key held per project (F-8's per-project CA option) and its own ADR.
+- **Not chosen: the local proxy writes straight to the server project.** Every request would wait for the network, offline
+  work stops, and the server would sit in the interception path, which F-8 and ADR-0022 keep out.
+
+### 6. Cross-project rules
+- **No data crosses projects.** No server-level search, list of findings, model, coverage or history; no cross-project
+  deduplication; assistant memory, AI scan context and an agent's tools are one project. `GET /projects` and `/admin/projects` return metadata only. Copying a finding from A to B is something a person
+  does with exports, never a server feature.
+- **Tokens are per project.** One token, one project (the column exists); no server-wide token; a token used at another
+  project's path is a uniform 404, and the legacy alias gives a token its own project. A server admin has no token for
+  projects (admin acts use a session or the console, as today).
+- **Sessions are per user**, so one sign-in covers every project the person belongs to (the cookie is host-wide);
+  the project is chosen by URL, and the UI has a project switcher. A stolen session reaches all of that person's projects,
+  as the same person's accounts would elsewhere.
+- **Roles** are per project. A server admin who is not a member sees only the metadata above.
+- **Error text and timing** do not reveal other projects: uniform 404, membership before open, random ids. Resource
+  interference is limited by section 1.
+
+### 7. The open findings, and what 3.3 opens
+- **F-4 (unauthenticated listeners).** 3.3 adds no listener: capture is an authenticated API, hosted mode refuses
+  `listeners_set`, and `--proxy` stays loopback and default-project only. F-4 stays open for `ui` and `proxy`; its
+  allow-list work is independent.
+- **F-18 (identities not bound to hosts).** Identities are per project, so nothing crosses projects; within a project the
+  finding is unchanged. More agents on a server makes it more worth deciding, and capture gives it its data (the hosts an
+  identity was seen on). It does not block 3.3 (question 10).
+- **F-1.** A member's agent has an MCP bridge or a token, never a shell on the server. The laptop side keeps F-1 as
+  documented; a capture token limits what a stolen one can do.
+- **F-2 on a server.** Trust records move to `project_trust` in `server.db`. Created by the server is trusted; an
+  imported project is untrusted, opens in safe mode, and is trusted by a **project owner** confirming the digest
+  (`ProjectTrust`). Hosted mode additionally refuses, whatever the trust, what a project must never do on a server
+  (listeners, browser, plugins, collaborator listeners).
+- **F-6, F-8.** Per-project audit keys (section 4). The server never holds an interception CA.
+- **New, proposed:**
+  - **F-23 (High on a multi-owner server): egress pivot** (section 4).
+  - **F-24 (High until fixed): hostile project file on import.** A SQLite file is an attack surface (corrupt pages,
+    extra triggers and views, virtual tables), its settings are active content, its `project_id` can be another project's
+    id (memberships and trust are keyed by it), and its blobs can decompress large. Fix: import is a rebuild (step 6).
+  - **F-25 (Medium): noisy neighbour.** One project's load starves others (section 1 limits).
+  - **F-26 (Medium): wrong `Service` for a principal,** the cross-project confusion bug (section 2's second line and the
+    isolation matrix).
+  - **F-27 (Low): capture token abuse** (poisoned rows, flooding): write-only, quotas, rate limits, rows are leads.
+  - **F-28 (Low): residue after delete** (backups, trash): removed together at expiry, documented as not a secure wipe.
+
+### 8. Import: a rebuild, not an adoption
+A project file from elsewhere is never opened as a live project. `POST /projects/import` (and `proxymind server project
+import FILE`, the same code) works like this:
+1. **Who:** the same people as create. Streamed to `incoming/` with a size limit (`max_import_bytes`), hashed, 0600.
+2. **Sealed files** (`.pmlock`) need the passphrase; unsealing happens into `incoming/`, never over an existing project.
+3. **Quarantine open.** Read-only, `trusted_schema=OFF` and defensive mode on the connection, `PRAGMA quick_check`, a
+   cap on page count. The `sqlite_master` rows must equal what our migrations produce at the file's `user_version`
+   (computed by migrating an empty database once): an extra table, trigger, view, index or virtual table rejects the
+   file. A newer `user_version` rejects it; an older one is migrated in the copy.
+4. **Rebuild.** A new file is created by this server and rows are copied table by table through `ATTACH` with explicit
+   column lists, so only schema we know enters. A test fails when a new migration adds a table that is neither copied nor
+   listed as deliberately skipped. Decompressed blob sizes are bounded as they are read.
+5. **A fresh project id** is always assigned (the original is recorded as `imported_from`), so a file cannot inherit
+   another project's members, trust or secrets, and a path-like id in a file is never used. (A server **adopting its own
+   already-served project** at migration keeps its id: step 3.)
+6. **Settings are copied but untrusted:** `project_trust` row `untrusted`, safe mode until a project owner confirms the
+   digest. Listener, plugin, integration and schedule settings that hosted mode refuses are copied inert and shown as
+   such.
+7. **Audit.** The imported chain becomes a read-only **imported segment**: the server writes a keyed `project_imported`
+   record (uploader, file SHA-256, the imported head and count, original id); `verify` checks records before it with
+   their original method (v1 or v2, unkeyed) and records after it with the keyed method.
+8. The result is a file this server made, created `imported`, whose owner is the person the creating admin named.
+   The quarantine copy is deleted.
+
+## Alternatives considered
+- **One process per project behind a router.** Strongest isolation, highest cost; kept as a later backend behind
+  `ProjectHost::get` (section 1).
+- **A project chosen by header, cookie or subdomain.** Rejected (section 2).
+- **A `project` argument on every MCP tool.** Rejected: model-chosen project, 88 schemas change, and agents are bound by
+  credential (section 2).
+- **Legacy routes resolving to "your only project".** Rejected: silent change on joining a second project.
+- **Adopting an uploaded file after validating it.** Cheaper, but any validator gap becomes a live hostile file. A rebuild
+  makes the output ours; the validator is then defence in depth (section 8).
+- **Streaming live traffic to the server, or running the interception proxy on the server for all testers.** Puts the
+  CA key and the interception path on the server (F-8) and an unauthenticated listener beyond loopback (F-4).
+- **A server-wide search or cross-project dashboard.** Useful, and exactly what the isolation rule forbids.
+- **Server-wide tokens.** One credential reaching every project is the thing a per-project token avoids.
+- **A shared pool of model keys now.** Cost attribution and key custody need their own design (question 7).
+- **Redacted whole-project export.** A promise the pattern-based redactor cannot keep (F-6).
+- **Process isolation by OS user inside one process.** Not possible without a process per user.
+
+## Consequences
+- Single-user mode, the unprefixed routes, tokens and MCP bridges that exist keep working. Only server mode gains
+  projects, and an existing one-project server migrates by registering its project as the default.
+- `pm-service` grows `host` and a closeable `Service`; `pm-api` handlers change mechanically to `ProjectCtx` (about 145
+  call sites), as step 4 of ADR-0022 changed `st.actor`. The contract table, OpenAPI document, SDKs and access matrix
+  get a project axis.
+- `pm-accounts` gets a `projects` table, `project_trust` and a capture token kind. The install-level files (trust,
+  model keys, integration secrets) have a per-project home on a server; the code path that reads `~/.proxymind` for a
+  hosted `Service` must be found and removed, and a test proves it is gone.
+- The server becomes a place where the data of several clients lives in one process. The mitigations are tests, not
+  walls: the isolation matrix, the second `require` line, uniform 404, per-project keys and limits. A bug in any of them
+  is a cross-client leak, which is why the matrix is a gate for each step.
+- Import costs code (a copy per table, kept in step with migrations by a test) and refuses some files that a plain
+  `proxymind ui` would open. A tester imports locally, then uploads captured traffic, or asks the admin.
+- Capture needs a second UI: the tester's local one for interception, the server's for shared analysis. Server-side sends
+  come from the server's network, which may not reach a customer VPN.
+- Resident projects (schedules, triggers, notifier) are never idle-closed, so `max_open_projects` is also a limit on how
+  many such projects a server can hold.
+- Risks: the process-global leftovers step 0 does not find; SQLite or a decompression bug reached by a hostile file; a
+  server admin with console access has the data (documented in ADR-0022); backups outliving a delete until trash expiry.
+
+## Migration
+Each step ships alone with tests and keeps single-user mode and every existing client working.
+
+0. **A closeable `Service` (no feature).** `redactors` hold `Arc<Redactor>`, not leaked statics. Extract the runtime
+   that `start_runtime` starts (scheduler, triggers, notifier, checkpoint ticker, `ai_scan_recover`, project and ROE
+   watchers) into `pm-service` as `Service::start_background() -> Runtime` with a cancellation token, and
+   `Service::shutdown()`; `ui` and `serve` use it. Test: open, use and close one project 500 times; thread count, open
+   file descriptors and RSS return to the baseline (Linux), the indexer thread exits, nothing still holds the `Arc`.
+1. **Addressing with one project.** `ProjectCtx` extractor, `/api/v1/projects/{id}/…` beside the legacy routes,
+   `Principal.project` and its `require` check, uniform 404, scope column in the contract table and `route_perms`,
+   OpenAPI and SDK `project()`, per-project MCP endpoint and `--project`, `servers.json` per (server, project), events
+   per project, `GET /projects` listing the one project. Test: the existing API suites run once with each prefix; a wrong
+   or foreign id is the same 404 as a missing one; the legacy alias answers as before (`403 not_a_member`); a token
+   at a path of another project fails; a source scan: every handler takes `ProjectCtx` or is on the server-scope list.
+2. **Egress floor and hosted-mode refusals (F-23).** Server settings, `Policy::set_floor`, resolved-address checks in
+   every send path, integrations, assistant and upstream rules; refusals of listeners, browser, plugins and collaborator
+   listeners in hosted mode. Works with one project, so it also protects servers today. Test: a project whose ROE scopes
+   `127.0.0.1`, `[::1]`, `::ffff:127.0.0.1`, `169.254.169.254`, the server's own address, and a name that resolves to
+   each, cannot send through replay, race, scan, crawl, workflow, proof, identity login, stream replay, an integration or
+   the assistant; no redirect or upstream rule gets around it; the public and RFC 1918 targets still work.
+3. **Catalogue and host with several projects.** `projects` and `project_trust` tables, layout, `ProjectHost` with lazy
+   open, idle close, residency and limits, `default_project`, per-project home and audit key, `serve --accounts` without
+   `--project` (empty catalogue), console `proxymind server project create|list`. An existing server started with
+   `--project FILE` registers it in place (`path_kind external`) **under its current id**, as the default project, so memberships and
+   trust survive. Test: the **isolation matrix** (below) for the first time; LRU close and reopen keep state; `503 busy`
+   when all are pinned; a heavy search in A does not stall B beyond a stated bound; a hosted `Service` creates nothing
+   in the install home (tripwire `HOME`).
+4. **Lifecycle.** Create (API, UI, CLI), list, rename, archive, unarchive, suspend, delete with trash, quotas, daily
+   backups, restore at the console; `Perm` entries (`ProjectsCreate`, `ProjectArchive`, `ProjectDelete`) in the access
+   table and generated doc; security-log and project-chain records; resumable state machine. Test: list shows only
+   memberships; delete removes memberships, tokens, trust, secrets and home and leaves a security-log record with the
+   last head; trash expiry removes backups; archive stops schedules; recording stops at the quota and deletes still
+   work; a crash after `deleting` finishes at the next start.
+5. **Export and seal.** Export with and without secrets, sealed export, seal at rest and unseal, checkpoint in the
+   bundle. Test: a round trip opens with the same data; credentials are blank without the flag; the sealed export
+   fails with a wrong passphrase; the passphrase is in no log, audit detail or error; fresh sign-in is required; a
+   viewer and a tester get 403 on whole-file export.
+6. **Import by rebuild (F-24).** Section 8. Test: a corpus of hostile files (extra trigger, view, virtual table, wrong
+   schema for the version, page count lie, a blob that decompresses huge, another project's `project_id`, a forged
+   `created_by`, a `0.0.0.0` listener, enabled schedules and triggers, an absurd assistant `base_url`) is rejected or
+   rebuilt inert, never affects another project or the server, and is in safe mode; the imported audit segment verifies;
+   a table-coverage test fails when a migration adds an uncovered table; a fuzz target `project_import` joins the
+   Nightly matrix.
+7. **Capture upload (F-27).** Token kind `capture`, `TrafficCapture`, the frame format, the endpoint, the origin table,
+   in-scope filtering, quota and rate limits, `proxymind capture push|status|set`, the background sync, the Setup page.
+   Test: a corpus (invalid UTF-8, folded and duplicate headers, HTTP/2 text form, chunked bodies, a 40 MB body, WebSocket
+   messages, raw streams) reads back **byte for byte** from the server; a killed upload resumes without duplicates; a
+   capture token cannot read, send or change anything; a record whose claimed path differs from its bytes is stored under
+   the derived one; out-of-scope rows are dropped and counted; offline for an hour, then catch-up.
+8. **UI.** Project switcher and Projects pages (members, lifecycle, quotas, import, export), capture status, the
+   unprefixed UI routes keep working for the default project. Test: the server browser test (`e2e-server.mjs`) with two
+   projects and three accounts (owner of A and viewer of B, owner of B, a stranger).
+9. **Security review for 3.3.** Review against this ADR, add F-23 to F-28 to the threat model with closed or accepted
+   status and the owner's name, extend `docs/security-review-phase3.md` or a sibling, update the Phase 3 gate status.
+
+**The isolation matrix** (`crates/pm-api/tests/isolation.rs`, from step 3, grown with each step): projects A and B with
+canary data in each (a finding title, an exchange host, a note, a model snapshot, an audit entry); accounts alice
+(owner of A, viewer of B), bob (owner of B), carol (none), tokens for A (agent) and B (capture), an anonymous caller.
+For **every operation of the contract table, every MCP tool and the event stream**, as each caller against each project,
+compare with the committed expectation (`docs/access-matrix.md`, now with a project axis): allowed, denied (403) or
+not found (uniform 404, body identical to a nonexistent project's). For every allowed answer for project A, assert
+B's canaries are absent; with concurrent writes to both, a stream on A never carries an event of B. Source-scan tests
+add: no mutable `static` outside an allow-list; every handler takes `ProjectCtx` or is server-scoped; no path inside
+`pm-service` is built from the install home in hosted mode.
+
+## Open questions for the owner
+Each has a recommended answer; unanswered questions take the recommendation.
+
+1. **Who creates projects?** A server admin only, who names the first owner (recommended); or users with a flag; or any
+   user. And may the admin see project names and sizes in `/admin/projects` (recommended: yes, never content)?
+2. **Isolation level.** One process, projects separated by authorization, for a team or firm whose members trust each
+   other (recommended); or require a process per project now (large, and the router and supervisor become new
+   security-critical code). Mutually distrusting tenants get a server each.
+3. **The legacy routes.** Keep `/api/v1/<route>` working for the default project (sessions) and the token's project
+   (tokens) until a later major version, with a `Deprecation` header (recommended); or stop serving them in server mode
+   one release after the UI moves.
+4. **Whole-file export.** Owner only, with secrets behind a second fresh sign-in (recommended); testers keep HAR, curl,
+   evidence pack and regression zip; viewers get redacted reports. Or let testers export the file too, as ADR-0022's
+   table can be read.
+5. **Import.** Server admin only, by rebuild, 2 GiB limit (recommended); or any owner of a new project; or allow
+   adoption of a validated file without rebuild (faster, weaker).
+6. **Capture.** Replicate the local project to the server, with `capture_in_scope_only` on by default (recommended);
+   or let the local proxy write straight to the server (no offline mode, the server in the interception path).
+7. **Model keys.** Per project, owner-set (recommended); or also an admin-provided server key that projects may opt
+   into, with a cost cap per project (needs its own design).
+8. **Egress floor default.** Deny loopback, link-local and metadata, the server's own addresses and what the admin lists,
+   and allow RFC 1918 ranges because internal engagements are the product (recommended); or also deny private ranges
+   by default and make the admin list what is allowed.
+9. **Defaults.** `max_open_projects` 16, 10 GiB per project, 7 daily backups, 7 days of trash, idle close after 15
+   minutes, 5 GiB free-disk watermark (recommended); or other numbers. Delete removes backups when the trash expires, not
+   at once (recommended).
+10. **F-18 (identity hosts).** Decide it separately, before the Phase 3 gate, and do not make 3.3 wait for it
+    (recommended: record the hosts at capture, default to the capture host and its registrable domain, owner can add,
+    refuse rather than approve, as for F-5); or make it a precondition of the first multi-project release.

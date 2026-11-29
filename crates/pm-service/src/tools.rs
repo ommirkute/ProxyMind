@@ -1,5 +1,6 @@
 //! Codec (encode/decode), Diff and Token analyzer.
 
+use crate::access::Perm;
 use pm_policy::{Actor, ActorKind, Tier};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -108,18 +109,20 @@ impl Service {
     /// Compares two recorded exchanges: a semantic response diff and line
     /// diffs of the requests and responses (secrets hidden for agents).
     pub fn compare_exchanges(&self, actor: &Actor, a: i64, b: i64) -> Result<Value> {
+        self.require_actor(actor, Perm::HistoryRead)?;
         let get = |id: i64| -> Result<pm_store::Exchange> {
             self.store.read(|db| db.get_exchange(id))?.ok_or_else(|| ServiceError::NotFound(format!("exchange {id}")))
         };
         let (ea, eb) = (get(a)?, get(b)?);
-        let redact = |s: String| match self.redactor_for(actor) {
-            Some(r) => r.redact(&s),
+        let redact = |s: String, host: &str| match self.redactor_for(actor) {
+            Some(r) => r.redact_from(&s, host),
             None => s,
         };
-        let req_a = redact(text_of(&ea.request, 200_000));
-        let req_b = redact(text_of(&eb.request, 200_000));
-        let resp_a = redact(ea.response.as_deref().map(|r| text_of(r, 200_000)).unwrap_or_default());
-        let resp_b = redact(eb.response.as_deref().map(|r| text_of(r, 200_000)).unwrap_or_default());
+        let (ha, hb) = (ea.summary.host.as_str(), eb.summary.host.as_str());
+        let req_a = redact(text_of(&ea.request, 200_000), ha);
+        let req_b = redact(text_of(&eb.request, 200_000), hb);
+        let resp_a = redact(ea.response.as_deref().map(|r| text_of(r, 200_000)).unwrap_or_default(), ha);
+        let resp_b = redact(eb.response.as_deref().map(|r| text_of(r, 200_000)).unwrap_or_default(), hb);
         let semantic = match (&ea.response, &eb.response) {
             (Some(x), Some(y)) => {
                 let d = pm_diff::diff(x, y, &Default::default());
@@ -139,6 +142,39 @@ impl Service {
         Ok(out)
     }
 
+    /// Line diffs for an exchange that rules or the intercept editor changed, one entry per changed message:
+    /// `{phase, from_label, to_label, lines}` where `lines` has the shape of `compare_exchanges`. The request goes
+    /// from the client's (`request_original`) to the one sent to the server; the response from the server's to the
+    /// one delivered to the client. Empty when nothing changed. Redacted for agents.
+    pub fn change_diffs(&self, actor: &Actor, ex: &pm_store::Exchange) -> Vec<Value> {
+        if self.require_actor(actor, Perm::HistoryRead).is_err() {
+            return Vec::new();
+        }
+        let host = ex.summary.host.as_str();
+        let redact = |s: String| match self.redactor_for(actor) {
+            Some(r) => r.redact_from(&s, host),
+            None => s,
+        };
+        let mut out = Vec::new();
+        if let Some(orig) = &ex.request_original {
+            let lines =
+                pm_tools::linediff::diff(&redact(text_of(orig, 200_000)), &redact(text_of(&ex.request, 200_000)));
+            out.push(json!({
+                "phase": "request", "from_label": "as the browser sent it", "to_label": "as sent to the server",
+                "lines": lines,
+            }));
+        }
+        if let (Some(server), Some(delivered)) = (&ex.response, &ex.response_delivered) {
+            let lines =
+                pm_tools::linediff::diff(&redact(text_of(server, 200_000)), &redact(text_of(delivered, 200_000)));
+            out.push(json!({
+                "phase": "response", "from_label": "as the server sent it", "to_label": "as delivered to the browser",
+                "lines": lines,
+            }));
+        }
+        out
+    }
+
     /// Analyses pasted tokens (nothing is sent).
     pub fn token_analyzer_analyze(&self, tokens: &[String]) -> Result<pm_tools::token_analyzer::Analysis> {
         if tokens.len() < 2 || tokens.len() > 100_000 {
@@ -149,6 +185,7 @@ impl Service {
 
     /// Re-sends a token-issuing request and analyses the tokens it returns.
     pub async fn token_analyzer_run(&self, actor: &Actor, req: TokenAnalyzerRequest) -> Result<TokenAnalyzerResult> {
+        self.require_actor(actor, Perm::HistoryRead)?;
         let samples = req.samples.unwrap_or(100).clamp(10, 500);
         if !["cookie:", "header:", "json:", "between:"].iter().any(|p| req.locator.starts_with(p)) {
             return Err(ServiceError::Invalid(
@@ -159,9 +196,9 @@ impl Service {
             .store
             .read(|db| db.get_exchange(req.exchange_id))?
             .ok_or_else(|| ServiceError::NotFound(format!("exchange {}", req.exchange_id)))?;
-        let raw = self.redactor.redact(&String::from_utf8_lossy(&ex.request));
+        let raw = self.redactor_of(actor).redact_from(&String::from_utf8_lossy(&ex.request), &ex.summary.host);
         let endpoint = pm_replay::Endpoint::new(&ex.summary.scheme, &ex.summary.host, ex.summary.port);
-        let out = self.outgoing(endpoint, raw.as_bytes(), true)?;
+        let out = self.outgoing(actor, endpoint, raw.as_bytes(), true)?;
         // Many copies of a state-changing request (a login) is intrusive.
         let tier = Tier::for_http_request(&out.raw).0.max(Tier::ActiveSafe);
         let extra = json!({ "token_analyzer": { "samples": samples, "locator": req.locator } });
