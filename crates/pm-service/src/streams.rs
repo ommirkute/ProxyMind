@@ -212,7 +212,8 @@ impl Service {
             Ok((db.stream_chunks(id, after, limit, None)?, s.chunks, s.host))
         })?;
         let agent = actor.kind != ActorKind::Human;
-        let redactor = self.redactor_for(actor);
+        let redactor_arc = self.redactor_for(actor);
+        let redactor = redactor_arc.as_deref();
         let next_after_id = (rows.len() == limit).then(|| rows.last().map(|r| r.id)).flatten();
         let chunks = rows.iter().map(|r| chunk_view(r, agent, redactor, &host, max_chars)).collect();
         Ok(StreamChunkPage { stream_id: id, total, chunks, next_after_id, notice: agent.then_some(UNTRUSTED_NOTICE) })

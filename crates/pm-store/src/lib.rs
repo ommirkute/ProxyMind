@@ -1173,6 +1173,13 @@ impl Store {
         Ok(())
     }
 
+    /// Folds the whole WAL into the main file and truncates it (`wal_checkpoint(TRUNCATE)`): what a closing project
+    /// does so its file is complete on its own. Waits (up to the busy timeout) for readers to finish.
+    pub fn checkpoint_truncate(&mut self) -> Result<()> {
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     /// Turns SQLite's automatic WAL checkpoint (every 1000 pages, inside the committing statement) off or back on.
     /// Off only makes sense when something else calls [`Store::checkpoint_passive`] regularly, or the WAL grows
     /// without bound.
@@ -2564,6 +2571,8 @@ struct PoolState {
     open: usize,
     /// How many connections may be open; lowered to `open` when opening one fails.
     cap: usize,
+    /// Set by [`StoreHandle::close`]: connections are closed as they come back and none is opened again.
+    closed: bool,
 }
 
 /// A borrowed reader; goes back to the pool on drop, also when the closure panics.
@@ -2582,8 +2591,18 @@ impl std::ops::Deref for PooledReader<'_> {
 impl Drop for PooledReader<'_> {
     fn drop(&mut self) {
         if let Some(s) = self.store.take() {
-            self.pool.state.lock().idle.push(s);
-            self.pool.free.notify_one();
+            let mut st = self.pool.state.lock();
+            if st.closed {
+                // A closed pool keeps nothing: this connection is dropped (closed) here.
+                st.open -= 1;
+                drop(st);
+                drop(s);
+                self.pool.free.notify_all();
+            } else {
+                st.idle.push(s);
+                drop(st);
+                self.pool.free.notify_one();
+            }
         }
     }
 }
@@ -2593,10 +2612,25 @@ impl Pool {
         let cap = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
         Self {
             path,
-            state: parking_lot::Mutex::new(PoolState { idle: Vec::new(), open: 0, cap }),
+            state: parking_lot::Mutex::new(PoolState { idle: Vec::new(), open: 0, cap, closed: false }),
             free: parking_lot::Condvar::new(),
             warned: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Closes every idle reader now and each borrowed one as it comes back; later `acquire` calls return None, so
+    /// reads go to the write connection.
+    fn close(&self) {
+        let idle = {
+            let mut st = self.state.lock();
+            st.closed = true;
+            st.cap = 0;
+            let idle = std::mem::take(&mut st.idle);
+            st.open -= idle.len();
+            idle
+        };
+        drop(idle);
+        self.free.notify_all();
     }
 
     /// Borrows a reader, opening one if the pool is below its cap and waiting if all are busy. None when no reader
@@ -2604,6 +2638,9 @@ impl Pool {
     fn acquire(&self) -> Option<PooledReader<'_>> {
         let mut st = self.state.lock();
         loop {
+            if st.closed && st.open == 0 {
+                return None;
+            }
             if let Some(s) = st.idle.pop() {
                 return Some(PooledReader { pool: self, store: Some(s) });
             }
@@ -2681,6 +2718,23 @@ impl StoreHandle {
             on_ws_messages: std::sync::OnceLock::new(),
             on_streams: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Closes the read pool's connections (idle ones now, borrowed ones as they come back) and, on a file project,
+    /// folds the WAL into the main file and truncates it (best effort: a reader elsewhere can make that step
+    /// partial). The handle stays usable: reads then go to the write connection, which closes when the handle is
+    /// dropped. Calling it again does nothing new.
+    pub fn close(&self) {
+        if let Some(pool) = &self.readers {
+            pool.close();
+            // Best effort: a failure leaves the WAL for SQLite to fold in when the last connection closes.
+            let _ = self.write(|s| s.checkpoint_truncate());
+        }
+    }
+
+    /// How many read connections are open (idle or borrowed); 0 for an in-memory store. For tests and diagnostics.
+    pub fn open_readers(&self) -> usize {
+        self.readers.as_ref().map_or(0, |p| p.state.lock().open)
     }
 
     /// Run `f` with shared access to the store. Use this for a call that only needs `&Store` methods. On a file

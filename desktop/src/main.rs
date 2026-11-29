@@ -12,9 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use pm_proxy::{Proxy, Recorder};
-use pm_service::Service;
 use pm_service::pm_policy::{Actor, Policy, Roe};
+use pm_service::{BackgroundOptions, ProxyOptions, Service};
 use pm_store::Store;
 use pm_tls::CertAuthority;
 use tauri::menu::{Menu, MenuItem};
@@ -25,7 +24,12 @@ struct Started {
     url: String,
     proxy: Option<SocketAddr>,
     ca: PathBuf,
+    /// Stopped (`Service::shutdown`) when the app exits.
+    service: Arc<Service>,
 }
+
+/// The running project's service, for the exit handler.
+struct Closer(std::sync::Mutex<Option<Arc<Service>>>);
 
 fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("PROXYMIND_HOME") {
@@ -99,70 +103,35 @@ async fn start(project: &Path, home: &Path) -> Result<Started> {
     let service = Arc::new(Service::new(store, Policy::new(Roe::parse(&roe)?))?);
     // The user's plugins (ADR-0014, ADR-0015), read from their registry when used.
     service.attach_plugin_home(home.to_path_buf());
-    // ROE edits (Engagement page, `proxymind roe use`) apply while the app runs.
-    pm_service::watch_roe(service.clone());
-    // Scheduled scans start while the app is open.
-    tauri::async_runtime::spawn(service.clone().run_scheduler());
-    tauri::async_runtime::spawn(service.clone().run_workflow_triggers());
-    tauri::async_runtime::spawn(service.clone().run_integration_notifier());
     let token = pm_api::load_or_create_token(&home.join("api-token"))?;
 
-    // The proxy, as in `proxymind ui`; the UI still works if 8080 is taken.
+    // The background work, as in `proxymind ui` (`Service::start_background`, ADR-0023 step 0): ROE edits apply
+    // while the app runs, scheduled scans, workflow triggers and notifications run, and the proxy listens on
+    // 127.0.0.1:8080 when free (the UI still works if it is taken).
     let ca = Arc::new(CertAuthority::load_or_create(home)?);
     let proxy_addr: SocketAddr = std::env::var("PROXYMIND_DESKTOP_PROXY")
         .ok()
         .and_then(|a| a.parse().ok())
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8080)));
-    let proxy = match tokio::net::TcpListener::bind(proxy_addr).await {
-        Ok(l) => {
-            // Record through the Service's write connection (ADR-0017).
-            let (recorder, writer) = Recorder::spawn_shared(service.store_handle());
-            service.attach_recorder(&recorder)?;
-            // The recorder's writer thread lives as long as the app.
-            std::mem::forget(writer);
-            let queue = Arc::new(pm_proxy::InterceptQueue::new());
-            service.attach_intercept(queue.clone());
-            let rewriter = Arc::new(pm_proxy::Rewriter::new());
-            service.attach_rewriter(rewriter.clone())?;
-            // Plugin traffic hooks (ADR-0020), as in `proxymind proxy`: the service turns them on and off.
-            let plugin_hooks = Arc::new(pm_service::pm_plugin::hooks::HookEngine::new());
-            service.attach_hooks(plugin_hooks.clone());
-            let hooks = pm_proxy::Hooks {
-                rewrite: Some(rewriter.clone()),
-                intercept: Some(queue),
-                network: Some(service.network().clone()),
+    let running = service
+        .start_background(BackgroundOptions {
+            project: Some(project.to_path_buf()),
+            proxy: Some(ProxyOptions {
+                listen: proxy_addr,
+                ca_home: home.to_path_buf(),
                 http2: true,
-                plugin_hooks: Some(plugin_hooks),
-            };
-            let p = Proxy::with_hooks(ca.clone(), recorder, false, hooks)?;
-            let extra = pm_proxy::Listeners::new(p.clone(), Some(proxy_addr));
-            service.attach_listeners(extra.clone())?;
-            pm_service::watch_project(
-                project,
-                Some(rewriter),
-                service.network().clone(),
-                Some(extra),
-                service.trust_gate(),
-            )?;
-            tokio::spawn(p.run(l));
-            // The built-in browser (Proxy → Open browser) uses this proxy.
-            service.attach_proxy_info(pm_service::ProxyInfo {
-                addr: proxy_addr.to_string(),
-                ca_pem: ca.ca_pem().to_string(),
-                profile_dir: project.with_extension("browser"),
-            });
-            Some(proxy_addr)
-        }
-        Err(e) => {
-            eprintln!("proxy not started on {proxy_addr}: {e}");
-            pm_service::watch_project(project, None, service.network().clone(), None, service.trust_gate())?;
-            None
-        }
-    };
+                required: false,
+                open_browser_as: None,
+                client_filter: Default::default(),
+            }),
+            audit_checkpoint_every: None,
+        })
+        .await?;
+    let proxy = running.proxy().map(|p| p.addr);
 
     let setup = pm_api::ProxySetup { proxy: proxy.map(|p| p.to_string()), ca_pem: Some(ca.ca_pem().to_string()) };
-    let state =
-        pm_api::AppState::new(service, actor()?, token.clone(), project.display().to_string())?.with_setup(setup);
+    let state = pm_api::AppState::new(service.clone(), actor()?, token.clone(), project.display().to_string())?
+        .with_setup(setup);
     remember(project);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = l.local_addr()?.port();
@@ -175,6 +144,7 @@ async fn start(project: &Path, home: &Path) -> Result<Started> {
         url: format!("http://127.0.0.1:{port}/auth?token={token}"),
         proxy,
         ca: ca.ca_cert_path().to_path_buf(),
+        service,
     })
 }
 
@@ -345,6 +315,7 @@ fn main() {
             let (project, home) = (project(), home());
             let started = tauri::async_runtime::block_on(start(&project, &home));
             app.manage(Current(started.is_ok().then(|| project.clone())));
+            app.manage(Closer(std::sync::Mutex::new(started.as_ref().ok().map(|s| s.service.clone()))));
             let (url, title) = match &started {
                 Ok(s) => {
                     let proxy = s.proxy.map_or("proxy off: port busy".to_string(), |p| format!("proxy {p}"));
@@ -397,8 +368,21 @@ fn main() {
             tray.build(app)?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("ProxyMind desktop failed to start");
+        .build(tauri::generate_context!())
+        .expect("ProxyMind desktop failed to start")
+        .run(|app, event| {
+            // Quit, restart (switching project) and the last window closing all end in `Exit`: stop the project's
+            // background work and close its files before the process goes.
+            if let tauri::RunEvent::Exit = event
+                && let Some(closer) = app.try_state::<Closer>()
+                && let Some(service) = closer.0.lock().ok().and_then(|mut g| g.take())
+            {
+                let report = tauri::async_runtime::block_on(service.shutdown());
+                if !report.tasks_aborted.is_empty() {
+                    eprintln!("Background tasks that did not stop in time were aborted: {:?}", report.tasks_aborted);
+                }
+            }
+        });
 }
 
 #[cfg(test)]

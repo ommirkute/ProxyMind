@@ -132,7 +132,8 @@ impl Service {
             }
             Ok(())
         })?;
-        let redactor = self.redactor_for(actor);
+        let redactor_arc = self.redactor_for(actor);
+        let redactor = redactor_arc.as_deref();
         let redact = |b: &[u8], host: &str| -> Vec<u8> {
             match redactor {
                 Some(r) => r.redact_from(&String::from_utf8_lossy(b), host).into_bytes(),

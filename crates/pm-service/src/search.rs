@@ -242,7 +242,8 @@ impl Service {
         let (want_req, want_resp) = parse_part(req.part.as_deref())?;
         let max_hits = req.filter.limit.unwrap_or(50).clamp(1, 500);
         let max_scan = req.max_scan.unwrap_or(5000).clamp(1, MAX_SCAN);
-        let redactor = self.redactor_for(actor);
+        let redactor_arc = self.redactor_for(actor);
+        let redactor = redactor_arc.as_deref();
         let probe = Probe { matcher: &matcher, want_req, want_resp, invert: req.invert, redactor };
         if let Some(candidates) = self.index_candidates(req, redactor.is_some())? {
             return self.search_candidates(actor, req, &probe, candidates, max_hits, max_scan);
@@ -349,7 +350,8 @@ impl Service {
         let max_scan = req.max_scan.unwrap_or(5000).clamp(1, MAX_SCAN);
         let in_scope = req.in_scope.unwrap_or(false);
         let host = req.host.as_deref().filter(|h| !h.is_empty());
-        let redactor = self.redactor_for(actor);
+        let redactor_arc = self.redactor_for(actor);
+        let redactor = redactor_arc.as_deref();
         let mut before = req.before_id;
         let (mut hits, mut scanned, mut last_id, mut exhausted) = (Vec::new(), 0usize, None, false);
         let mut scope_cache: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();

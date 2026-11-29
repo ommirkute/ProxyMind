@@ -37,7 +37,8 @@ impl Lazy<'_> {
     fn load(&mut self) -> &(Vec<u8>, Option<Vec<u8>>) {
         if self.loaded.is_none() {
             let ex = self.svc.store.read(|db| db.get_exchange(self.row.id)).ok().flatten();
-            let redactor = self.svc.redactor_for(self.actor);
+            let redactor_arc = self.svc.redactor_for(self.actor);
+            let redactor = redactor_arc.as_deref();
             let prep = |raw: &[u8]| {
                 let hay = crate::search::searchable(raw);
                 match redactor {
@@ -287,7 +288,7 @@ impl Service {
             .store
             .read(|db| db.get_exchange(id))?
             .ok_or_else(|| ServiceError::NotFound(format!("exchange {id}")))?;
-        Ok(render_exchange(&ex, view, max_tokens, self.redactor_for(actor)))
+        Ok(render_exchange(&ex, view, max_tokens, self.redactor_for(actor).as_deref()))
     }
 
     /// Raw bytes of an exchange's request, with secrets replaced for agents.

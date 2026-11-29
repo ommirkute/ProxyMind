@@ -768,7 +768,7 @@ impl Service {
             if let Some(r) = self.rewriter.get() {
                 crate::rules::sync_rules_gated(db, r, &gate)?;
             }
-            if let Some(l) = self.listeners.get() {
+            if let Some(l) = self.listeners.read().as_ref() {
                 crate::network::sync_listeners_gated(db, l, &gate)?;
             }
             Ok(())

@@ -130,14 +130,18 @@ impl Service {
     }
 }
 
-/// Checks every two seconds for ROE changes saved by another process.
-pub fn watch_roe(service: Arc<Service>) {
+/// Checks every two seconds for ROE changes saved by another process, until `cancel` fires (the task then drops its
+/// `Arc<Service>`). The returned handle is the task.
+pub fn watch_roe(service: Arc<Service>, cancel: crate::CancelToken) -> tokio::task::JoinHandle<()> {
     if let Err(e) = service.sync_roe() {
         tracing::warn!("{e}");
     }
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+            }
             match service.sync_roe() {
                 Ok(true) => eprintln!("Rules of engagement changed; now in force."),
                 Ok(false) => {}
@@ -147,5 +151,5 @@ pub fn watch_roe(service: Arc<Service>) {
                 tracing::warn!("{e}");
             }
         }
-    });
+    })
 }

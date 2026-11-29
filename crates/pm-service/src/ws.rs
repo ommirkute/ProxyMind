@@ -71,7 +71,8 @@ impl Service {
             ))
         })?;
         let agent = actor.kind != pm_policy::ActorKind::Human;
-        let redactor = self.redactor_for(actor);
+        let redactor_arc = self.redactor_for(actor);
+        let redactor = redactor_arc.as_deref();
         let next_after_id = (rows.len() == limit).then(|| rows.last().map(|r| r.id)).flatten();
         let messages = rows
             .into_iter()
@@ -130,7 +131,8 @@ impl Service {
         let limit = limit.clamp(1, 1000);
         let rows = self.store.read(|db| db.ws_history(host, before_id, limit))?;
         let agent = actor.kind != pm_policy::ActorKind::Human;
-        let redactor = self.redactor_for(actor);
+        let redactor_arc = self.redactor_for(actor);
+        let redactor = redactor_arc.as_deref();
         let next_before_id = (rows.len() == limit).then(|| rows.last().map(|r| r.message.id)).flatten();
         let messages = rows
             .into_iter()

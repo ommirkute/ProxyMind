@@ -443,7 +443,7 @@ impl Service {
             &ex,
             req.view.unwrap_or_default(),
             req.max_tokens.unwrap_or(1500),
-            self.redactor_for(actor),
+            self.redactor_for(actor).as_deref(),
         );
         Ok(ReplayResult::Sent {
             exchange_id: sent.exchange_id,
