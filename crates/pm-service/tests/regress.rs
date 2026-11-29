@@ -32,6 +32,7 @@ async fn setup() -> (Arc<Service>, String) {
                 auth: AuthMaterial::default(),
                 health: None,
                 logged_out: None,
+                hosts: vec![],
                 login: Some(LoginRecipe {
                     steps: vec![LoginStep {
                         url: url.clone(),
@@ -249,6 +250,7 @@ async fn credentials_that_stopped_working_are_an_error_not_a_fix() {
             expect_contains: Some("bob".into()),
         }),
         logged_out: None,
+        hosts: vec![],
         login: Some(LoginRecipe { steps: vec![login] }),
     };
     s.identity_set(&human(), bob).unwrap();

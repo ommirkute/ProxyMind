@@ -487,7 +487,8 @@ token's: `--actor` means nothing here.
 - A placeholder of a secret is per user and bound to the hosts its secret was **seen on** (threat model F-5): a send that carries
   a placeholder toward another host is refused before the gate (`secret placeholders ... were not taken from HOST`). Text that
   belongs to no exchange (a finding's description, a stored scanner result) makes placeholders that go nowhere. An identity's
-  cookies and headers are *not* bound to a host yet: an agent that may use an identity can send it to any in-scope host (F-18).
+  cookies and headers are bound to hosts since 2026-11-29 (F-18): an identity is applied to the hosts it was captured on (and their subdomains) and to hosts a member added, and a send that would apply it elsewhere is refused and audited (`identity_host_refused`). Members with a working role can capture; changing an identity's hosts is for people (`PUT /identities/{name}/hosts`); a token reads the list and cannot change it.
+- Listeners beyond loopback need a client allow-list (F-4). `serve` itself is covered by TLS and sign-in and its `--proxy` stays loopback only; `proxymind ui` and `proxymind proxy` take `--allow-client`, `--proxy-allow-client` and the Setup page's Allowed clients (`docs/capture.md`), and hosted mode still refuses `listeners_set`.
 - REST reads by an agent token get the same redacted view as MCP (findings, the model, ...), and `GET /approvals` shows an agent
   token only its own approvals.
 - Export, delete and seal of the project are file operations, not service methods yet (3.3); "viewers comment" waits for 3.4.

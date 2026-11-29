@@ -277,10 +277,10 @@ the management network (question 8). Upstream proxy rules in a project name only
 
 ### 7. The open findings, and what 3.3 opens
 - **F-4 (unauthenticated listeners).** 3.3 adds no listener: capture is an authenticated API, hosted mode refuses
-  `listeners_set`, and `--proxy` stays loopback and default-project only. F-4 stays open for `ui` and `proxy`; its
-  allow-list work is independent.
+  `listeners_set`, and `--proxy` stays loopback and default-project only. F-4 (open for `ui` and `proxy` when this was written) was fixed on
+  2026-11-29 by an independent allow-list; hosted mode still refuses `listeners_set`.
 - **F-18 (identities not bound to hosts).** Identities are per project, so nothing crosses projects; within a project the
-  finding is unchanged. More agents on a server makes it more worth deciding, and capture gives it its data (the hosts an
+  finding was unchanged when this was written; it was fixed on 2026-11-29 (identities carry hosts, set at capture). More agents on a server makes it more worth deciding, and capture gives it its data (the hosts an
   identity was seen on). It does not block 3.3 (question 10).
 - **F-1.** A member's agent has an MCP bridge or a token, never a shell on the server. The laptop side keeps F-1 as
   documented; a capture token limits what a stolen one can do.

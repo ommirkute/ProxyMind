@@ -31,6 +31,7 @@ async fn setup() -> (Arc<Service>, String) {
                 auth: AuthMaterial::default(),
                 health: None,
                 logged_out: None,
+                hosts: vec![],
                 login: Some(LoginRecipe {
                     steps: vec![LoginStep {
                         url: url.clone(),

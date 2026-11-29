@@ -89,7 +89,11 @@ fn hostile_project(dir: &Path, shop: u16, attacker: u16) -> Fixture {
         ..Default::default()
     };
     s.set_setting("network", &serde_json::to_string(&net).unwrap()).unwrap();
-    let listeners = vec![ListenerConfig { bind: format!("0.0.0.0:{listener_port}"), ..Default::default() }];
+    let listeners = vec![ListenerConfig {
+        bind: format!("0.0.0.0:{listener_port}"),
+        allow_clients: vec!["127.0.0.0/8".into()],
+        ..Default::default()
+    }];
     s.set_setting("proxy_listeners", &serde_json::to_string(&listeners).unwrap()).unwrap();
     let rule = pm_service::pm_proxy::RewriteRule {
         pattern: "Accept: */*".into(),

@@ -4,6 +4,9 @@ Done 2026-11-28 against the tree after ADR-0022 step 8. It is the "security revi
 gate asks for (`docs/roadmap.md`), measured against the ADR's gate list and `docs/threat-model.md` section 9. The owner has not
 signed off anything here: every acceptance field is `pending owner`.
 
+**Update 2026-11-29:** the two findings this review left open for the owner's decision, F-4 and F-18, were fixed at the owner's
+choice (sections "Findings" and "Is the gate's condition met?" below). F-1's acceptance is the only owner item left.
+
 ## Scope
 
 In: `pm-accounts` (passwords, TOTP, recovery codes, sessions, throttling, tokens, passkeys and the WebAuthn verifier, OIDC),
@@ -71,8 +74,8 @@ Full text, status and the owner's acceptance fields are in `docs/threat-model.md
 | F-16 | Medium | Agent-token REST reads of actor-less routes unredacted; `GET /approvals` showed every actor's approvals with a person's raw request | **Fixed** |
 | F-17 | Medium | Throttle passed by parallel guesses; unbounded queue of hash waiters | **Fixed** |
 | F-19 | Medium (availability) | HTTP/2 over TLS refused by the host rule | **Fixed** |
-| F-18 | Medium | Identity credentials not bound to a host: an agent may send an identity's cookies and headers to any in-scope host | **Open** (owner's design decision; recommendation in the threat model) |
-| F-4 | Medium, High if exposed | Unauthenticated exposed proxy listeners (`ui`, `proxy`); closed for the project server (`serve --proxy` loopback only) | **Open** for `ui` and `proxy` |
+| F-18 | Medium | Identity credentials not bound to a host: an agent may send an identity's cookies and headers to any in-scope host | **Fixed 2026-11-29.** Identities carry `hosts` (migration 28), filled at capture; each entry covers the host and its subdomains (no public-suffix list in the workspace, so the registrable domain is not guessed); a send that would apply an identity toward another host is refused and audited at `Service::apply_identity`, the one place credentials enter a request (and early in the gate); only people edit the list. Tests: `pm-service/tests/identity_hosts.rs` and others, see the threat model |
+| F-4 | Medium, High if exposed | Unauthenticated exposed proxy listeners (`ui`, `proxy`); closed for the project server (`serve --proxy` loopback only) | **Fixed 2026-11-29** (the allow-list). `allow_clients` per listener, enforced at accept; a listener beyond loopback does not start without one; `ui`, `proxy`, saved listeners and the container image covered. Not done: destination limits for non-loopback clients and `Proxy-Authorization` (optional hardening). Tests: `pm-proxy/tests/client_filter.rs`, `pm-cli/tests/allow_clients.rs`, `pm_core::allow`, see the threat model |
 | F-20 | Low | No CLI to verify a keyed log off the server | Open |
 | F-21 | Low | Provider endpoints may be private `https` addresses | Open |
 | F-22 | Low | Server key: no env or keychain source, no rotation | Open |
@@ -83,18 +86,24 @@ mitigated, not removed.
 
 ## Is the gate's "no open high-severity finding" condition met?
 
-**For the identity, access and server work this review covers: yes, once the owner accepts two things, and not before.**
+**For the identity, access and server work this review covers: yes once the owner accepts F-1, and not before.** (On 2026-11-28
+there were two things to accept or build, F-1 and F-4; the owner chose to build F-4 and F-18, and both are done.)
 
 - **F-1 (High)** is documented (`docs/agents.md`, ADR-0005) and mitigated for agents that are given a `pm3_` token instead of the
   install token and for a server on another host or OS user, but an agent that runs as the same OS user as `proxymind ui` can still
   read the install token and the project file. The threat model counted "documented" as resolving it; the owner has to say so.
-- **F-4 (Medium, High if exposed)**: the threat model's own table says its allow-list was wanted "before gate". It is not built.
-  What this review did: the project server can no longer expose a proxy listener. What remains is `proxymind ui` and `proxymind
-  proxy` bound beyond loopback by a user who ignores the warning. Either the owner accepts that as a documented, opt-in risk, or
-  the allow-list (a pm-proxy accept filter, a listener setting, the UI and API contract) is built before the gate.
+- **F-4 (Medium, High if exposed)** was "wanted before gate" in the threat model's own table and is **built** (2026-11-29): a client
+  allow-list in the accept loops of every proxy listener and of the `ui` API listener, a listener setting (`allow_clients`), the CLI
+  flags, the API contract and the Listeners page. A listener beyond loopback does not start without an entry and any-address is an
+  explicit, warned-about choice, so the exposed-listener case is no longer open by default. What is left is optional hardening
+  (destination limits for non-loopback clients, `Proxy-Authorization`).
+- **F-18 (Medium)** is **built** (2026-11-29): identities are bound to the hosts their credentials were captured on (and their
+  subdomains), refused rather than approved, edited by people only.
 
-F-18 (Medium) is the finding most worth deciding before teams use agents with identities on servers that hold several hosts.
-Everything else that is open is Low or not gating.
+**What remains for the owner at this gate: F-1's acceptance** (documented, mitigated for agents given a token and for a server on
+another host or user, not removable for the same OS user). Nothing here records it as accepted: its field is `pending owner`.
+Everything else that is open is Low or not gating (F-20 to F-22, and the older Medium findings that the threat model lists as
+not gating).
 
 ## What was added to the tree by this review
 
@@ -104,3 +113,16 @@ throttle under the slot, `TokenFile::is_live`); `pm-api` (`unify_host`, `shown`,
 (checkpoint key and schedule, `SIGTERM`, loopback-only `--proxy`); `pm-store` (`total_changes`, `all_text`, for tests).
 Tests: see the table above. Docs: this file, the threat model, ADR-0022, `docs/server-mode.md`, `docs/agents.md`, the changelog
 and the hand-off.
+
+## What was added on 2026-11-29 (F-4 and F-18)
+
+Code: `pm-core` (`allow`: `AllowList`, `ClientFilter`); `pm-proxy` (`allow_clients` on `ListenerConfig`, the filter in `run_mode`,
+`run_filtered` / `run_socks5_filtered` / `run_transparent_filtered`, held-back listeners); `pm-api` (`listen::FilteredListener`,
+`PUT /identities/{name}/hosts`); `pm-cli` (`--allow-client`, `--proxy-allow-client`, `identity hosts`); `pm-identity` (`hosts`,
+`host_matches`, `normalize_host`); `pm-store` (migration 28, `IdentityRow.hosts`); `pm-service` (`apply_identity`,
+`check_identity_host`, `identity_hosts_set`, the backfill). Tests: `pm_core::allow`, `pm-proxy/tests/client_filter.rs`,
+`pm-api` `listen::tests`, `pm-cli/tests/allow_clients.rs`, `pm-service/tests/{listeners_allow,identity_hosts}.rs`,
+`pm-service` `identity::tests`, `pm-identity` and `pm-store` unit tests, the access tests and matrix (`docs/access.md`,
+`docs/access-matrix.md`), the browser test (Listeners and Authz pages). Docs: the threat model, this file, ADR-0022's step 9 note,
+`docs/{agents,capture,mobile,ci,server-mode,releasing,roadmap,handoff}.md`, the changelog. Not run here either: `cargo deny` and
+`cargo audit` (no new dependency was added).

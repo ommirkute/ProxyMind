@@ -32,7 +32,7 @@ docker run -d --name proxymind -v proxymind:/data -p 127.0.0.1:7777:7777 -p 127.
 docker logs proxymind   # prints the login link
 ```
 
-The image includes Chromium for XSS proofs (about 1.1 GB in all; build with `--build-arg WITH_CHROMIUM=false` to leave it out). The UI listens on all interfaces *inside* the container (`--bind-any`); publish it on `127.0.0.1` only. Requests must still be addressed to localhost and carry the token. Behind a TLS-intercepting proxy, pass its CA to the build: `--secret id=extra_ca,src=ca.pem`.
+The image includes Chromium for XSS proofs (about 1.1 GB in all; build with `--build-arg WITH_CHROMIUM=false` to leave it out). The UI listens on all interfaces *inside* the container (`--bind-any`); publish it on `127.0.0.1` only. Requests must still be addressed to localhost and carry the token. A listener beyond loopback needs an explicit client allow-list (threat model F-4): the image allows the private ranges a published port arrives from (`--allow-client` for the UI and API, `--proxy-allow-client` for the proxy on 8080); give your own command to narrow them. Behind a TLS-intercepting proxy, pass its CA to the build: `--secret id=extra_ca,src=ca.pem`.
 
 ## Nightly checks
 

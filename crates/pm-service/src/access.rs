@@ -293,8 +293,8 @@ impl Perm {
             Perm::IdentitiesWrite => rule(
                 WORKERS,
                 true,
-                "Define, change and delete identities and login recipes; record logins",
-                "only humans can define identities with credentials",
+                "Define, change and delete identities and login recipes; record logins; set the hosts an identity may be sent to",
+                "only humans can define identities with credentials or change their hosts",
             ),
             Perm::ScanConfigWrite => rule(
                 WORKERS,

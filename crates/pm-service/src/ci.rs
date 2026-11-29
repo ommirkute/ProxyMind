@@ -512,8 +512,16 @@ impl Service {
                 incomplete.push(format!("bad identity name {:?}", ci::clean(&ident.name, 40)));
                 return Vec::new();
             }
+            // F-18: an identity file that names no hosts applies to the run's target (and the hosts of its own health
+            // check and login recipe): the pipeline's author wrote both the file and the target.
+            let mut ident = ident.clone();
+            if ident.hosts.is_empty() {
+                let mut hosts = crate::identity::hosts_named_by(&ident);
+                crate::identity::add_hosts(&mut hosts, crate::identity::host_of_url(&opts.target));
+                ident.hosts = hosts;
+            }
             // Created by the CI actor, so a login recipe in it is gated as CI.
-            if let Err(e) = self.save_identity(ident, &actor.id(), "unknown") {
+            if let Err(e) = self.save_identity(&ident, &actor.id(), "unknown") {
                 incomplete.push(format!("could not load identity {}: {}", ident.name, scrub(&e.to_string())));
                 return Vec::new();
             }

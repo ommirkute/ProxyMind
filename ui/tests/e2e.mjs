@@ -1746,6 +1746,35 @@ match:
       if (!refused) await sleep(100);
     }
     check(refused, "a removed listener stops");
+
+    // F-4: a listener beyond this computer needs allowed clients; any address is a warned-about choice.
+    const lan2 = await freePort();
+    await page.getByTestId("add-listener").click();
+    await page.getByLabel("Listener 1 address").fill(`0.0.0.0:${lan2}`);
+    check(await page.getByLabel("Listener 1 allowed clients").isVisible(), "the listener editor shows an allowed clients field");
+    await page.getByTestId("listeners-save").click();
+    await page.getByText(/no allowed clients/).first().waitFor({ timeout: 5000 });
+    check(true, "a listener on all interfaces is refused while no client is allowed");
+    await page.getByLabel("Listener 1 allowed clients").fill("0.0.0.0/0");
+    await page.getByTestId("listeners-open-warning").waitFor({ timeout: 5000 });
+    check(await page.getByTestId("listener-any-client").isVisible(), "allowing every address is warned about on the listener and above the table");
+    await page.getByLabel("Listener 1 allowed clients").fill("not-an-address");
+    await page.getByTestId("listeners-save").click();
+    await page.getByText(/not-an-address/).first().waitFor({ timeout: 5000 });
+    check(true, "an entry that is not an address or range is refused with its text");
+    await page.getByLabel("Listener 1 allowed clients").fill("127.0.0.2/32, ::1");
+    await page.getByTestId("listeners-open-warning").waitFor({ state: "detached", timeout: 5000 });
+    await page.getByTestId("listeners-save").click();
+    await page.locator('[data-testid="listener-status"]', { hasText: "listening" }).waitFor({ timeout: 5000 });
+    check((await page.getByLabel("Listener 1 allowed clients").inputValue()) === "127.0.0.2/32,::1", "the allowed clients are saved");
+    const closed = await rawTo(lan2, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").catch(() => "");
+    check(closed === "", "a client outside the list (127.0.0.1) is disconnected without a byte");
+    await page.reload();
+    await page.getByTestId("listener-refused").waitFor({ timeout: 5000 });
+    check(true, "the refused connection is counted in the listener's status");
+    await page.getByLabel("Delete listener 1").click();
+    await page.getByTestId("listeners-save").click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="listener-status"]'));
   });
 
   await section("Capture modes: SOCKS5 and transparent listeners", async () => {
@@ -1888,6 +1917,7 @@ match:
     const lan = await freePort();
     await page.getByTestId("add-listener").click();
     await page.getByLabel("Listener 1 address").fill(`0.0.0.0:${lan}`);
+    await page.getByLabel("Listener 1 allowed clients").fill("127.0.0.0/8");
     await page.getByTestId("listeners-save").click();
     await page.locator('[data-testid="listener-status"]', { hasText: "listening" }).waitFor({ timeout: 5000 });
     await page.reload();
@@ -2099,6 +2129,30 @@ match:
     await page.locator("td", { hasText: "knows its logged-out look" }).first().waitFor({ timeout: 5000 });
     check(true, "the identity list shows the learned logged-out look");
     await page.screenshot({ path: join(SHOTS, "3b-record-login.png"), fullPage: true });
+
+    // F-18: each identity shows the hosts its credentials may go to, and only a person changes them.
+    const hostsOf = (n) => page.getByTestId(`identity-hosts-${n}`);
+    check((await hostsOf("alice").textContent()).includes("127.0.0.1"), "alice's credentials are bound to the host they were captured on");
+    check((await hostsOf("carol").textContent()).includes("127.0.0.1"), "a recorded login's identity is bound to the site it was recorded on");
+    const asAlice = (host) =>
+      page.evaluate(async (host) => {
+        const r = await fetch("/api/v1/replay", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-ProxyMind": "1" },
+          body: JSON.stringify({ url: `http://${host}`, raw: `GET / HTTP/1.1\r\nHost: ${host}\r\n\r\n`, identity: "alice" }),
+        });
+        return [r.status, await r.text()];
+      }, host);
+    const [refusedStatus, refusedBody] = await asAlice("elsewhere.invalid");
+    check(refusedStatus >= 400 && refusedBody.includes("identity alice is not applied to elsewhere.invalid"), "an identity is refused toward a host that is not one of its hosts");
+    await page.getByLabel("Edit hosts of alice").click();
+    await page.getByLabel("Hosts of alice").fill("127.0.0.1, elsewhere.invalid");
+    await page.getByRole("button", { name: "Save hosts" }).click();
+    await hostsOf("alice").getByText("elsewhere.invalid").waitFor();
+    check(true, "a person adds a host to an identity");
+    const [afterStatus, afterBody] = await asAlice("elsewhere.invalid");
+    check(!afterBody.includes("is not applied to"), `the added host is no longer refused for that reason (${afterStatus})`);
+    await page.screenshot({ path: join(SHOTS, "3b-identity-hosts.png"), fullPage: true });
   });
 
   await section("Model, coverage and audit", async () => {
@@ -2326,7 +2380,7 @@ match:
   await other.waitForSelector("text=Not signed in");
   check(true, "a browser without the token sees 'Not signed in'");
 
-  const unexpected = consoleErrors.filter((e) => !e.includes("q=stauts%3A200") && !e.includes("/api/v1/recon/dns") && !(e.includes("400 (Bad Request)") && e.includes("/workflows/e2e-order-id/trigger")) && !(e.includes("400 (Bad Request)") && e.endsWith("/api/v1/network)")));
+  const unexpected = consoleErrors.filter((e) => !e.includes("q=stauts%3A200") && !e.includes("/api/v1/recon/dns") && !(e.includes("400 (Bad Request)") && e.includes("/workflows/e2e-order-id/trigger")) && !(e.includes("400 (Bad Request)") && e.endsWith("/api/v1/network)")) && !(e.includes("400 (Bad Request)") && (e.endsWith("/api/v1/proxy/listeners)") || e.endsWith("/api/v1/replay)"))));
   check(unexpected.length === 0, `no console errors${unexpected.length ? ": " + unexpected.join(" | ") : ""}`);
   if (failedResponses.length) console.log(`  (failed requests during the run: ${failedResponses.join(" | ")})`);
   await browser.close();

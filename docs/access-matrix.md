@@ -64,6 +64,7 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `POST /approvals/{id}/{decision}` | allow | allow | deny | deny | deny | deny |
 | `GET /identities` | allow | allow | deny | allow | deny | deny |
 | `POST /identities/capture` | allow | allow | deny | allow | deny | deny |
+| `PUT /identities/{name}/hosts` | allow | allow | deny | deny | deny | deny |
 | `POST /identities/{name}/check` | allow | allow | deny | allow | deny | deny |
 | `POST /identities/record-login` | allow | allow | deny | deny | deny | deny |
 | `POST /identities/{name}/learn-logged-out` | allow | allow | deny | allow | deny | deny |

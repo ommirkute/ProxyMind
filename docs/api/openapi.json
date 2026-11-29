@@ -6471,6 +6471,23 @@
         ],
         "type": "object"
       },
+      "IdentityHostsBody": {
+        "additionalProperties": false,
+        "description": "Body of `PUT /identities/{name}/hosts`.",
+        "properties": {
+          "hosts": {
+            "description": "The complete list of hosts (names or IP addresses; a URL is reduced to its host). Each covers itself and its\nsubdomains; no wildcards, ports or schemes. At most 64. An empty list stops the identity being applied\nanywhere.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "hosts"
+        ],
+        "type": "object"
+      },
       "IdentityInfo": {
         "description": "What anyone (including agents) may see about an identity: names, never values.",
         "properties": {
@@ -6490,6 +6507,13 @@
             "type": "boolean"
           },
           "headers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hosts": {
+            "description": "The hosts these credentials may be sent to: each also covers its subdomains. A send as this identity toward\nany other host is refused (threat model F-18). Empty means nowhere, until a person adds hosts. Agents read\nthis; only people change it.",
             "items": {
               "type": "string"
             },
@@ -6525,7 +6549,8 @@
           "has_login",
           "logged_out",
           "login_steps",
-          "created_by"
+          "created_by",
+          "hosts"
         ],
         "type": "object"
       },
@@ -7390,6 +7415,14 @@
       "ListenerConfig": {
         "additionalProperties": false,
         "properties": {
+          "allow_clients": {
+            "default": [],
+            "description": "Client addresses that may connect: IP addresses and CIDR ranges, IPv4 and IPv6 (`192.168.1.0/24`,\n`10.0.0.7`, `fd00::/8`; at most 64). Anyone else is disconnected at accept, before a byte is read or\nwritten, and counted. Empty: every client, which is only allowed for a loopback `bind`; a listener\nbeyond loopback does not start without at least one entry. `0.0.0.0/0` and `::/0` allow every client on\npurpose (the open-proxy risk in docs/threat-model.md, F-4).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "bind": {
             "default": "",
             "description": "Address and port, e.g. `127.0.0.1:8081` or `0.0.0.0:8082`.",
@@ -7471,6 +7504,12 @@
             "$ref": "#/components/schemas/ListenerKind",
             "description": "`http` or `socks5`."
           },
+          "refused_clients": {
+            "description": "Connections from addresses outside `allow_clients` that were closed at accept since the listener started.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "running": {
             "type": "boolean"
           },
@@ -7483,7 +7522,8 @@
           "bind",
           "kind",
           "transparent",
-          "running"
+          "running",
+          "refused_clients"
         ],
         "type": "object"
       },
@@ -23085,6 +23125,54 @@
           }
         },
         "summary": "Check whether an identity is still logged in."
+      }
+    },
+    "/api/v1/identities/{name}/hosts": {
+      "put": {
+        "operationId": "identity_hosts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentityHostsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityInfo"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Replace the hosts an identity's credentials may be sent to (people only). Each host covers itself and its subdomains; a send as the identity toward any other host is refused. An empty list stops it being applied anywhere."
       }
     },
     "/api/v1/identities/{name}/learn-logged-out": {

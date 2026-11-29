@@ -156,10 +156,23 @@ export default function Authz() {
   const action = useAction();
   const checkAction = useAction();
   const [checks, setChecks] = useState<Record<string, string>>({});
+  // The identity whose hosts are being edited, and the text typed (comma separated).
+  const [hostsEdit, setHostsEdit] = useState<{ name: string; text: string } | null>(null);
+  const hostsAction = useAction();
 
   useEffect(() => {
     if (arg) setExchange(String(arg));
   }, [arg]);
+
+  const saveHosts = () =>
+    hostsAction.run(async () => {
+      if (!hostsEdit) return;
+      const hosts = hostsEdit.text.split(/[,\s]+/).filter(Boolean);
+      await api.put<IdentityInfo>(`/identities/${encodeURIComponent(hostsEdit.name)}/hosts`, { hosts });
+      toast(`Hosts of ${hostsEdit.name} saved`);
+      setHostsEdit(null);
+      ids.reload();
+    });
 
   const run = (exchange_id: number, identities: string[]) =>
     action.run(async () => {
@@ -187,14 +200,14 @@ export default function Authz() {
       <Matrix onDone={() => results.reload()} />
       <div className="split">
         <Panel title="Identities">
-          <ErrorBox error={ids.error ?? checkAction.error} />
+          <ErrorBox error={ids.error ?? checkAction.error ?? hostsAction.error} />
           {ids.data?.length === 0 && (
             <Empty>No identities yet. In History, open a request made while logged in and use "Capture identity…".</Empty>
           )}
           {!!ids.data?.length && (
             <table className="grid">
               <thead>
-                <tr><th>Name</th><th>Role</th><th>Session</th><th>Credentials</th><th></th></tr>
+                <tr><th>Name</th><th>Role</th><th>Session</th><th>Credentials</th><th title="Credentials are sent to these hosts and their subdomains, and to no other host">Sent to hosts</th><th></th></tr>
               </thead>
               <tbody>
                 {ids.data.map((i) => (
@@ -209,6 +222,33 @@ export default function Authz() {
                       {[...i.cookies.map((c) => `cookie ${c}`), ...i.headers].join(", ")}
                       {i.has_login && ` · auto re-login${i.login_steps > 1 ? ` (${i.login_steps} steps)` : ""}`}
                       {i.logged_out && " · knows its logged-out look"}
+                    </td>
+                    <td className="small" data-testid={`identity-hosts-${i.name}`}>
+                      {hostsEdit?.name === i.name ? (
+                        <div className="row">
+                          <input
+                            className="mono"
+                            aria-label={`Hosts of ${i.name}`}
+                            placeholder="app.example.com, api.example.com"
+                            value={hostsEdit.text}
+                            onChange={(e) => setHostsEdit({ name: i.name, text: e.target.value })}
+                            style={{ width: 230 }}
+                          />
+                          <button className="btn primary" disabled={hostsAction.busy} onClick={saveHosts}>Save hosts</button>
+                          <button className="btn" onClick={() => setHostsEdit(null)}>Cancel</button>
+                        </div>
+                      ) : (
+                        <>
+                          {i.hosts.length ? (
+                            <span className="mono">{i.hosts.join(", ")}</span>
+                          ) : (
+                            <span className="bad">none: not sent anywhere</span>
+                          )}{" "}
+                          <button className="btn" aria-label={`Edit hosts of ${i.name}`} title="People only: the hosts this identity's cookies and headers may be sent to (each also covers its subdomains)" onClick={() => setHostsEdit({ name: i.name, text: i.hosts.join(", ") })}>
+                            Edit hosts
+                          </button>
+                        </>
+                      )}
                     </td>
                     <td style={{ whiteSpace: "nowrap" }}>
                       <button className="btn" disabled={checkAction.busy || !i.has_health_check} title={i.has_health_check ? "" : "No health check set (proxymind identity health)"} onClick={() => checkIdentity(i.name)}>

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::serve::{Listener, ListenerExt};
+use pm_core::allow::{Admit, ClientFilter};
 use pm_tls::ServerConfig;
 use pm_tls::TlsAcceptor;
 use pm_tls::server::ServerTlsStream;
@@ -364,6 +365,63 @@ impl Listener for TlsListener {
     }
 }
 
+// ---- the client allow-list ---------------------------------------------------------------------------------------
+
+/// A plain TCP listener that drops clients its [`ClientFilter`] does not admit, at accept, before a byte is read or
+/// written (threat model F-4). `proxymind ui` serves its API and UI on one when `--allow-client` is given or the bind
+/// address is beyond loopback.
+pub struct FilteredListener {
+    tcp: TcpListener,
+    filter: ClientFilter,
+}
+
+impl FilteredListener {
+    pub fn new(tcp: TcpListener, filter: ClientFilter) -> Self {
+        Self { tcp, filter }
+    }
+}
+
+impl Listener for FilteredListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.tcp.accept().await {
+                Ok((stream, peer)) => {
+                    if let Admit::Refused { log } = self.filter.admit(peer.ip().to_canonical()) {
+                        if let Some(n) = log {
+                            tracing::warn!(
+                                listener = ?self.tcp.local_addr().ok(), client = %peer.ip().to_canonical(),
+                                refused_since_last_log = n,
+                                "connection refused: the client is not in the allowed clients"
+                            );
+                        }
+                        drop(stream);
+                        continue;
+                    }
+                    return (stream, peer);
+                }
+                Err(e) => {
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionReset
+                    ) {
+                        tracing::error!("accept error: {e}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
 /// Serves `app` on `listener` until the future is dropped, over TLS when `tls` is given. Every request carries the
 /// peer's address (`ConnectInfo<SocketAddr>`), which server mode needs for throttling and for trusting a proxy.
 pub async fn serve_app(listener: TcpListener, app: Router, tls: Option<Arc<ServerConfig>>) -> io::Result<()> {
@@ -401,6 +459,35 @@ mod tests {
             public_url: url,
             extra_hosts: &[],
         }
+    }
+
+    #[tokio::test]
+    async fn a_client_outside_the_list_is_closed_without_a_byte() {
+        use pm_core::allow::AllowList;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let filter = ClientFilter::new(AllowList::parse(&["127.0.0.2"]).unwrap());
+        let app = Router::new().route("/", axum::routing::get(|| async { "served" }));
+        let server = tokio::spawn(axum::serve(FilteredListener::new(tcp, filter.clone()), app).into_future());
+        let ask = |mut c: TcpStream| async move {
+            let _ = c.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        assert_eq!(ask(TcpStream::connect(("127.0.0.1", port)).await.unwrap()).await, "");
+        assert_eq!(filter.refused(), 1);
+        // Where the system has a second loopback address, that client is served.
+        if let Ok(sock) = tokio::net::TcpSocket::new_v4()
+            && sock.bind("127.0.0.2:0".parse().unwrap()).is_ok()
+            && let Ok(c) = sock.connect(sa(&format!("127.0.0.1:{port}"))).await
+        {
+            let text = ask(c).await;
+            assert!(text.starts_with("HTTP/1.1 200") && text.ends_with("served"), "{text}");
+            assert_eq!(filter.refused(), 1);
+        }
+        server.abort();
     }
 
     #[test]

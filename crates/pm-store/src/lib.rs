@@ -502,6 +502,13 @@ ALTER TABLE approvals ADD COLUMN requested_user TEXT;
 ALTER TABLE approvals ADD COLUMN requested_token TEXT;
 ALTER TABLE approvals ADD COLUMN requested_role TEXT;
 "#,
+    r#"
+-- The hosts an identity's credentials may be sent to (threat model F-18): a JSON array of host names and IP
+-- addresses, each covering itself and its subdomains. NULL for identities saved before this migration: the service
+-- fills them in once when the project opens (from the capture exchange in the audit log, the health check and the
+-- login recipe) and an identity with no known host then applies nowhere until a person adds one.
+ALTER TABLE identities ADD COLUMN hosts TEXT;
+"#,
 ];
 
 /// Most bytes of one message's text that go into the full-text index.
@@ -553,6 +560,10 @@ pub struct IdentityRow {
     pub created_by: String,
     pub status: String,
     pub updated_ms: i64,
+    /// The hosts the credentials may be sent to (host names and IP addresses; each also covers its subdomains).
+    /// `None` only for a row saved before the column existed and not yet filled in (`pm-service` does that once
+    /// when a project opens); that reads as no host.
+    pub hosts: Option<Vec<String>>,
 }
 
 /// One authorization-check result.
@@ -1997,15 +2008,41 @@ impl Store {
 
     pub fn upsert_identity(&mut self, row: &IdentityRow) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO identities (name, role, data, created_by, status, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO identities (name, role, data, created_by, status, updated_ms, hosts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(name) DO UPDATE SET role = excluded.role, data = excluded.data,
-                 status = excluded.status, updated_ms = excluded.updated_ms",
-            params![row.name, row.role, row.data, row.created_by, row.status, row.updated_ms],
+                 status = excluded.status, updated_ms = excluded.updated_ms, hosts = excluded.hosts",
+            params![
+                row.name,
+                row.role,
+                row.data,
+                row.created_by,
+                row.status,
+                row.updated_ms,
+                row.hosts.as_ref().map(|h| serde_json::to_string(h).unwrap_or_else(|_| "[]".into()))
+            ],
         )?;
         Ok(())
     }
 
+    /// Sets an identity's hosts only when none were ever recorded (NULL); true when this call did. Used once per
+    /// identity saved before the column existed, so two processes that both backfill agree.
+    pub fn fill_identity_hosts(&mut self, name: &str, hosts: &[String]) -> Result<bool> {
+        let json = serde_json::to_string(hosts)?;
+        Ok(self
+            .conn
+            .execute("UPDATE identities SET hosts = ?2 WHERE name = ?1 AND hosts IS NULL", params![name, json])?
+            == 1)
+    }
+
+    /// Replaces an identity's hosts and nothing else; false when there is no such identity.
+    pub fn set_identity_hosts(&mut self, name: &str, hosts: &[String]) -> Result<bool> {
+        let json = serde_json::to_string(hosts)?;
+        Ok(self.conn.execute("UPDATE identities SET hosts = ?2 WHERE name = ?1", params![name, json])? == 1)
+    }
+
     fn identity_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IdentityRow> {
+        let hosts: Option<String> = r.get(6)?;
         Ok(IdentityRow {
             name: r.get(0)?,
             role: r.get(1)?,
@@ -2013,6 +2050,8 @@ impl Store {
             created_by: r.get(3)?,
             status: r.get(4)?,
             updated_ms: r.get(5)?,
+            // Unreadable text counts as no host: nothing is sent anywhere on a guess.
+            hosts: hosts.map(|t| serde_json::from_str(&t).unwrap_or_default()),
         })
     }
 
@@ -2020,7 +2059,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT name, role, data, created_by, status, updated_ms FROM identities WHERE name = ?1",
+                "SELECT name, role, data, created_by, status, updated_ms, hosts FROM identities WHERE name = ?1",
                 [name],
                 Self::identity_from_row,
             )
@@ -2030,7 +2069,7 @@ impl Store {
     pub fn list_identities(&self) -> Result<Vec<IdentityRow>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, role, data, created_by, status, updated_ms FROM identities ORDER BY name")?;
+            .prepare("SELECT name, role, data, created_by, status, updated_ms, hosts FROM identities ORDER BY name")?;
         let rows = stmt.query_map([], Self::identity_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -2911,10 +2950,11 @@ mod tests {
                  ALTER TABLE exchanges DROP COLUMN changes;
                  DROP INDEX exchanges_client; ALTER TABLE exchanges DROP COLUMN client_addr;
                  DROP TABLE stream_chunks; DROP TABLE streams; DROP TABLE workflow_runs;
-                 ALTER TABLE findings DROP COLUMN issue_links; DROP TABLE integration_deliveries;",
+                 ALTER TABLE findings DROP COLUMN issue_links; DROP TABLE integration_deliveries;
+                 ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 7) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 8) as i64).unwrap();
             let has: i64 = conn
                 .query_row("SELECT count(*) FROM pragma_table_info('exchanges') WHERE name = 'client_addr'", [], |r| {
                     r.get(0)
@@ -2954,10 +2994,10 @@ mod tests {
                  ALTER TABLE exchanges DROP COLUMN req_orig_hash; ALTER TABLE exchanges DROP COLUMN resp_deliv_hash;
                  ALTER TABLE exchanges DROP COLUMN changes; DROP TABLE stream_chunks; DROP TABLE streams;
                  DROP TABLE workflow_runs; ALTER TABLE findings DROP COLUMN issue_links;
-                 DROP TABLE integration_deliveries;",
+                 DROP TABLE integration_deliveries; ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 6) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 7) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         let old = s.get_exchange(old_id).unwrap().unwrap();
@@ -2968,6 +3008,43 @@ mod tests {
         let new = s.get_exchange(new_id).unwrap().unwrap();
         assert!(new.summary.modified);
         assert_eq!(new.request_original.as_deref(), Some(&b"GET /new HTTP/1.1\r\n\r\n"[..]));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An identity saved before it had hosts reads back with none recorded (`None`, not "every host"), keeps its
+    /// credentials, and takes hosts once something sets them.
+    #[test]
+    fn identity_hosts_migration_upgrades_an_existing_project() {
+        let (dir, path) = temp_project("identity-hosts");
+        let row = |hosts| IdentityRow {
+            name: "alice".into(),
+            role: "user".into(),
+            data: r#"{"name":"alice"}"#.into(),
+            created_by: "human:x".into(),
+            status: "unknown".into(),
+            updated_ms: 1,
+            hosts,
+        };
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.upsert_identity(&row(Some(vec!["a.test".into()]))).unwrap();
+            assert_eq!(s.get_identity("alice").unwrap().unwrap().hosts, Some(vec!["a.test".into()]));
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("ALTER TABLE identities DROP COLUMN hosts;").unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+        }
+        let mut s = Store::open(&path).unwrap();
+        let old = s.get_identity("alice").unwrap().unwrap();
+        assert_eq!((old.data.as_str(), old.hosts.clone()), (r#"{"name":"alice"}"#, None));
+        assert!(s.set_identity_hosts("alice", &["b.test".into(), "c.test".into()]).unwrap());
+        assert!(!s.set_identity_hosts("nobody", &[]).unwrap());
+        assert_eq!(s.list_identities().unwrap()[0].hosts, Some(vec!["b.test".into(), "c.test".into()]));
+        // An upsert that does not know the hosts must not erase them silently: it writes what it is given.
+        s.upsert_identity(&IdentityRow { status: "ok".into(), ..old }).unwrap();
+        assert_eq!(s.get_identity("alice").unwrap().unwrap().hosts, None);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

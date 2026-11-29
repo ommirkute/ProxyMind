@@ -60,4 +60,8 @@ WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 7777 8080
 ENTRYPOINT ["/usr/bin/tini", "--", "proxymind"]
-CMD ["ui", "--listen", "0.0.0.0:7777", "--proxy", "0.0.0.0:8080", "--bind-any"]
+# Beyond loopback, who may connect is explicit (threat model F-4): the private ranges a published port arrives from.
+# Narrow them with `--allow-client` / `--proxy-allow-client` (or give a different command) for your network.
+CMD ["ui", "--listen", "0.0.0.0:7777", "--proxy", "0.0.0.0:8080", "--bind-any", \
+     "--allow-client", "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16", \
+     "--proxy-allow-client", "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"]

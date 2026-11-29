@@ -105,7 +105,7 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         // Identities.
         ("GET", "/identities") => Needs(Perm::IdentitiesRead),
         ("POST", "/identities/capture") => Needs(Perm::IdentitiesCapture),
-        ("POST", "/identities/record-login") => Needs(Perm::IdentitiesWrite),
+        ("POST", "/identities/record-login") | ("PUT", "/identities/{name}/hosts") => Needs(Perm::IdentitiesWrite),
 
         // Configuration.
         ("GET", "/scan/profiles" | "/scan/custom-checks" | "/scan/schedules" | "/match-replace" | "/network")

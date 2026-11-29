@@ -245,7 +245,7 @@ impl Service {
         let key = pm_core::base64(&random::<16>(&rng)?);
         let mut wire = self.redactor_of(actor).unredact_for(&out.raw, &out.endpoint.host);
         if let Some(name) = identity {
-            wire = pm_identity::apply(&wire, &self.load_identity(name)?.auth);
+            wire = self.apply_identity(actor, &self.load_identity(name)?, &out.endpoint.host, &wire)?;
         }
         let wire = prepare_upgrade(&wire, &key);
         let check = |ips: &[std::net::IpAddr]| self.policy.check_resolved(ips);

@@ -17,6 +17,16 @@ pub struct StatusQuery {
     pub status: Option<String>,
 }
 
+/// Body of `PUT /identities/{name}/hosts`.
+#[derive(Debug, Clone, serde::Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityHostsBody {
+    /// The complete list of hosts (names or IP addresses; a URL is reduced to its host). Each covers itself and its
+    /// subdomains; no wildcards, ports or schemes. At most 64. An empty list stops the identity being applied
+    /// anywhere.
+    pub hosts: Vec<String>,
+}
+
 /// Body of `POST /identities/capture`.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct CaptureBody {

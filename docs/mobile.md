@@ -12,7 +12,14 @@ certificate and the proxy setting when the engagement ends.
 
 By default ProxyMind's proxy listens on `127.0.0.1`, which only this computer can reach. Add a listener on all
 interfaces: on the **Proxy setup** page, under *Proxy listeners*, add `0.0.0.0:8081` (or any free port) and save. Or
-start the UI with `proxymind ui --proxy 0.0.0.0:8080`. Then check:
+start the UI with `proxymind ui --proxy 0.0.0.0:8080 --proxy-allow-client 192.168.1.0/24`. Then check:
+
+- **Say which devices may connect.** A listener that other machines can reach does not start until you list the
+  clients that may use it (the *Allowed clients* box on the Proxy setup page, or `--proxy-allow-client` /
+  `--allow-client`): an address or a range such as `192.168.1.0/24` (your Wi-Fi) or `192.168.1.23` (just the phone),
+  IPv4 or IPv6, separated by commas. Anyone else is disconnected before ProxyMind reads a byte from them, and the
+  listener's status counts how many were turned away. `0.0.0.0/0` and `::/0` allow every client on purpose; the page
+  warns about that, because an open proxy browses as you and reaches services on this computer and your network.
 
 - The computer and the phone are on the same Wi-Fi network (guest networks often isolate devices from each other).
 - This computer's firewall allows incoming connections on that port.

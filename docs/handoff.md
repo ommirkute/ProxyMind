@@ -253,8 +253,28 @@ bounded hash queue (`pm-accounts` `Gate`, `Config::hash_queue`); reserved token 
 only (`routes::shown`, `Service::approvals_for`); single-user token streams watched (`TokenFile::is_live`); HTTP/2 `:authority` as the host
 (`server_mode::unify_host`); `serve --proxy` loopback only. New tests worth knowing: `pm-api/tests/csrf_walk.rs` (CSRF walk over every
 non-GET route; no GET writes), the `h2` test in `server_mode.rs`, `pm-service/tests/audit_v2.rs` schedule test, `pm-cli/tests/serve.rs`
-shutdown test. **Open:** F-18 (identities are not bound to a host), F-4 for `ui`/`proxy` (no client allow-list), F-20 to F-22 (Low). Not run:
+shutdown test. **Open at the review:** F-18 (identities not bound to a host), F-4 for `ui`/`proxy` (no client allow-list): **both fixed 2026-11-29**, see "F-4 and F-18" below; F-20 to F-22 (Low) remain. Not run:
 `cargo deny` / `cargo audit` (not installed in the sandbox).
+
+### F-4 and F-18 (Phase 3 gate fixes, done 2026-11-29)
+The owner chose to fix both before the gate; the only owner item left is F-1's acceptance (`pending owner`; nothing records it as accepted).
+**F-4, client allow-list:** `pm_core::allow` (pure: `AllowList` of IPs and CIDRs, mapped IPv4 counted as IPv4; `ClientFilter`, a shared, live-updatable
+filter with a refusal counter and a rate-limited log) is asked at accept by `Proxy::run_mode` (HTTP, SOCKS5, transparent; entry points `run_filtered`,
+`run_socks5_filtered`, `run_transparent_filtered`, the old ones use an empty filter) and by `pm_api::listen::FilteredListener` (the `ui` API and UI).
+`ListenerConfig.allow_clients` (saved in `proxy_listeners`; `ListenerStatus.refused_clients`). Rule: an empty list is for loopback binds only
+(`AllowList::require_for_bind`, used by `validate`, `Listeners::sync` and the CLI); a saved non-loopback listener without clients is held back with
+an error in its status, and stopped if its list is emptied. CLI: `proxy --allow-client`, `ui --allow-client` (API/UI; with `--bind-any`) and
+`--proxy-allow-client`; the Dockerfile passes the private ranges. `serve` is unchanged. UI: `pages/Listeners.tsx` (Allowed clients column, any-address
+warning). Tests: `pm-proxy/tests/client_filter.rs`, `pm-cli/tests/allow_clients.rs`, `pm-service/tests/listeners_allow.rs`, e2e "Proxy listeners" (the
+mobile section's `0.0.0.0` listener now lists `127.0.0.0/8`). A test that wants a second client address binds `127.0.0.2` (Linux; the tests skip that part
+where the system has no such address). **F-18, identity hosts:** `Identity.hosts` (`pm-identity`: `host_matches` = the host or a subdomain, `normalize_host(s)`);
+stored in column `identities.hosts` (migration 28; the JSON `data` never carries it; `NULL` = saved before, filled once by
+`Service::backfill_identity_hosts` from the capture exchange in the audit log, the health check and the login recipe). **Every place that puts an identity's
+credentials into a request calls `Service::apply_identity`** (never `pm_identity::apply`; `tests/identity_hosts.rs` scans the source for it); the gate also
+refuses early (`check_identity_host_named` in `gate_send_with`). Refusals are errors, audited as `identity_host_refused`. Capture sets hosts to the exchange's
+host (re-capture on a covered host keeps a person's additions, on another host starts over), `identity_set` derives from what the definition names, recorded
+logins add the site, CI adds its target. People only: `identity_hosts_set` (`Perm::IdentitiesWrite`; `PUT /identities/{name}/hosts`, `identity hosts`, Authz page).
+New migrations break tests that roll a project back by `MIGRATIONS.len() - N` (pm-store, `audit_v2.rs`): add the new column to their drop lists.
 
 ### Tokens (ADR-0022 step 5, done)
 `pm3_<kind>_<64 hex>` tokens for agents, CI jobs and plugins, both modes; how to use them is `docs/server-mode.md` ("Tokens, login and the MCP bridge") and `docs/agents.md`. Code: `pm-accounts/src/token.rs` (the rules both modes share: format, HMAC, name, ceiling, tier-cap names, lifetime, `UseTracker`), `tokens.rs` (server: table `tokens`, migration 2, `create_token`/`authenticate_token`/`list_tokens`/`revoke_token`, `CONSOLE` for the CLI on the host, cascade on disable and membership removal), `token_file.rs` (single-user `<home>/tokens.json` + `tokens.key`, 0600, lock file, atomic replace); `pm-api/src/tokens_api.rs` (`/api/v1/tokens`, people only, `Perm::TokensManage[Others]`), `mcp_api.rs` (`POST /api/v1/mcp`), `server_mode.rs` (`authenticate_bearer`, `TokenContext`, `Me::role`, `token_restrictions`; bearer without a session cookie skips the browser CSRF layers) and `lib.rs` (single-user guard: `AppState::with_tokens`); `pm-policy` (`Policy::set_tier_cap`, checked first in `evaluate`, by actor id; one live token per actor id makes that sound); `pm-cli/src/{token_cmd,remote}.rs` (`token`, `login`, `logout`, `mcp --server`, `servers.json`); `ui/src/pages/Tokens.tsx` (Account in server mode, About in single-user mode). Tests: `pm-accounts` tokens module, `pm-api/tests/{tokens,server_mode}.rs`, `pm-policy/tests/tier_cap.rs`, `pm-service/tests/tier_cap.rs`, `pm-cli/tests/tokens.rs`, both browser tests. Next (step 6): roles per route and tool for tokens (only the viewer rule and the tier cap are enforced), token id and owner on every project audit record, events filtered by membership. The desktop app (`desktop/`) does not call `AppState::with_tokens` yet, so it refuses `pm3_` bearers.

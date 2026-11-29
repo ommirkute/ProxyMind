@@ -12,7 +12,7 @@ Who may do what in `pm-service` (ADR-0022, migration steps 1 and 6). Every publi
 
 | Perm | Owner | Tester | Viewer | People only | Covers | Required by |
 | --- | --- | --- | --- | --- | --- | --- |
-| `IdentitiesWrite` | yes | yes | no | yes | Define, change and delete identities and login recipes; record logins | `identity_delete`, `identity_record_login`, `identity_set`, `identity_set_login_from`, `pm-api::route_perm` |
+| `IdentitiesWrite` | yes | yes | no | yes | Define, change and delete identities and login recipes; record logins; set the hosts an identity may be sent to | `identity_delete`, `identity_hosts_set`, `identity_record_login`, `identity_set`, `identity_set_login_from`, `pm-api::route_perm` |
 | `ScanConfigWrite` | yes | yes | no | yes | Save and delete custom checks and scan profiles | `custom_check_delete`, `custom_check_save`, `pm-api::route_perm`, `scan_profile_delete`, `scan_profile_save` |
 | `ReportTemplatesWrite` | yes | yes | no | yes | Save and delete report templates | `pm-api::route_perm`, `report_template_delete`, `report_template_save` |
 | `SchedulesWrite` | yes | yes | no | yes | Create, change and delete scan schedules | `pm-api::route_perm`, `schedule_delete`, `schedule_run_now`, `schedule_save` |

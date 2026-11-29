@@ -238,6 +238,11 @@ pub struct Identity {
     /// or redirect to a login page).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logged_out: Option<LoggedOut>,
+    /// The hosts these credentials may be sent to (threat model F-18): each entry matches that host and its
+    /// subdomains (see [`host_matches`]). Credentials are applied to no other host. Empty: nowhere, until a person
+    /// adds hosts. Filled when the identity is captured or recorded; edited by people only.
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 impl Identity {
@@ -249,13 +254,124 @@ impl Identity {
             health: None,
             login: None,
             logged_out: None,
+            hosts: Vec::new(),
         }
+    }
+
+    /// Whether this identity's credentials may be sent to `host`. The anonymous identity and one that holds no
+    /// credentials carry nothing, so they may go anywhere.
+    pub fn covers(&self, host: &str) -> bool {
+        self.name == ANONYMOUS || self.auth.is_empty() || self.hosts.iter().any(|e| host_matches(e, host))
     }
 
     /// Whether `response` means this identity's session has expired.
     pub fn looks_logged_out(&self, response: &[u8]) -> bool {
         looks_logged_out(response) || self.logged_out.as_ref().is_some_and(|l| l.matches(response))
     }
+}
+
+/// Most host entries an identity may have.
+pub const MAX_HOSTS: usize = 64;
+
+/// Whether the host entry `entry` covers `host`: the same name, or a subdomain of it (`app.example.com` covers
+/// itself and `api.app.example.com`, not `example.com` or `other.example.com`). Names are compared in lower case
+/// without a trailing dot. An IP address covers only itself. Ports and schemes do not count: a cookie does not
+/// know them either. There is no public-suffix list in this, so an entry such as `com` would cover every `.com`
+/// host: [`normalize_host`] refuses nothing but malformed names, and the person who adds hosts is the one who
+/// decides how wide they go.
+pub fn host_matches(entry: &str, host: &str) -> bool {
+    let (entry, host) = (canonical_host(entry), canonical_host(host));
+    if entry.is_empty() || host.is_empty() {
+        return false;
+    }
+    if host == entry {
+        return true;
+    }
+    if entry.parse::<std::net::IpAddr>().is_ok() || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    host.strip_suffix(entry.as_str()).is_some_and(|rest| rest.ends_with('.'))
+}
+
+/// Lower case, no brackets around an IPv6 literal, no trailing dot.
+fn canonical_host(h: &str) -> String {
+    let h = h.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    h.to_ascii_lowercase()
+}
+
+/// A host entry as stored: lower case, no port, scheme, path, wildcard or trailing dot. Accepts a bare name, an IP
+/// address, or a URL (its host is taken, so a captured `https://app.example.com:8443/x` becomes `app.example.com`).
+pub fn normalize_host(entry: &str) -> Result<String, String> {
+    let raw = entry.trim();
+    if raw.is_empty() {
+        return Err("an empty host".into());
+    }
+    let mut host = raw;
+    if let Some((_, rest)) = host.split_once("://") {
+        host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    }
+    // user:pass@host is not a host entry.
+    if host.contains('@') {
+        return Err(format!("{raw:?}: write the host name only"));
+    }
+    if host.starts_with('[') {
+        // [::1] or [::1]:8080
+        let close = host.find(']').ok_or_else(|| format!("{raw:?} is not a host name or IP address"))?;
+        let inner = &host[1..close];
+        let rest = &host[close + 1..];
+        if !(rest.is_empty() || rest.strip_prefix(':').is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()))) {
+            return Err(format!("{raw:?} is not a host name or IP address"));
+        }
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(|a| a.to_string())
+            .map_err(|_| format!("{raw:?} is not a host name or IP address"));
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(canonical_host(host));
+    }
+    if let Some((h, port)) = host.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            host = h;
+        } else {
+            return Err(format!("{raw:?} is not a host name or IP address"));
+        }
+    }
+    if host.starts_with("*.") || host.contains('*') {
+        return Err(format!(
+            "{raw:?}: write {} instead: a host entry already covers its subdomains",
+            host.trim_start_matches("*.")
+        ));
+    }
+    let host = canonical_host(host);
+    let valid = !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    if !valid {
+        return Err(format!("{raw:?} is not a host name or IP address"));
+    }
+    Ok(host)
+}
+
+/// Normalizes and de-duplicates a list of host entries (see [`normalize_host`]); at most [`MAX_HOSTS`].
+pub fn normalize_hosts<S: AsRef<str>>(entries: &[S]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in entries.iter().map(AsRef::as_ref).filter(|e| !e.trim().is_empty()) {
+        let h = normalize_host(e)?;
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    if out.len() > MAX_HOSTS {
+        return Err(format!("at most {MAX_HOSTS} hosts per identity"));
+    }
+    Ok(out)
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -404,6 +520,76 @@ Authorization: Bearer bob-token\r\n\r\n"
         let anon = String::from_utf8(apply(REQ, &AuthMaterial::default())).unwrap();
         assert!(!anon.contains("ALICE") && !anon.contains("alice-token"), "{anon}");
         assert!(anon.contains("Cookie: theme=dark"));
+    }
+
+    #[test]
+    fn a_host_entry_covers_itself_and_its_subdomains() {
+        assert!(host_matches("app.example.com", "app.example.com"));
+        assert!(host_matches("app.example.com", "API.App.Example.com."));
+        assert!(host_matches("example.com", "app.example.com"));
+        assert!(!host_matches("app.example.com", "example.com"), "a parent is not covered");
+        assert!(!host_matches("app.example.com", "other.example.com"));
+        assert!(!host_matches("example.com", "badexample.com"), "a suffix must start at a label");
+        assert!(!host_matches("example.com", "example.com.evil.test"));
+        // IP addresses match themselves only, and brackets do not matter.
+        assert!(host_matches("127.0.0.1", "127.0.0.1"));
+        assert!(!host_matches("1.2.3.4", "11.2.3.4") && !host_matches("2.3.4", "1.2.3.4"));
+        assert!(host_matches("::1", "[::1]") && host_matches("[::1]", "::1"));
+        assert!(!host_matches("", "x.test") && !host_matches("x.test", ""));
+    }
+
+    #[test]
+    fn host_entries_are_normalized_or_refused() {
+        for (given, want) in [
+            ("App.Example.COM", "app.example.com"),
+            ("example.com.", "example.com"),
+            ("https://app.example.com:8443/login?x=1", "app.example.com"),
+            ("app.example.com:8080", "app.example.com"),
+            ("127.0.0.1:3000", "127.0.0.1"),
+            ("[::1]:3000", "::1"),
+            ("::1", "::1"),
+            ("localhost", "localhost"),
+            ("intranet", "intranet"),
+        ] {
+            assert_eq!(normalize_host(given).unwrap(), want, "{given}");
+        }
+        for bad in [
+            "",
+            "  ",
+            "*.example.com",
+            "a*b.com",
+            "user@host.com",
+            "exa mple.com",
+            "-a.com",
+            "a..com",
+            "host:port",
+            "http://",
+            "[::1",
+        ] {
+            assert!(normalize_host(bad).is_err(), "{bad:?}");
+        }
+        assert!(normalize_host("*.example.com").unwrap_err().contains("write example.com"));
+        assert_eq!(normalize_hosts(&["a.test", "A.test", " ", "b.test"]).unwrap(), ["a.test", "b.test"]);
+        let many: Vec<String> = (0..=MAX_HOSTS).map(|i| format!("h{i}.test")).collect();
+        assert!(normalize_hosts(&many).is_err());
+    }
+
+    #[test]
+    fn credentials_go_only_where_the_hosts_say() {
+        let mut id = Identity {
+            name: "alice".into(),
+            auth: AuthMaterial { cookies: vec![("session".into(), "A".into())], headers: vec![] },
+            hosts: vec!["app.example.com".into()],
+            ..Default::default()
+        };
+        assert!(id.covers("app.example.com") && id.covers("api.app.example.com"));
+        assert!(!id.covers("example.com") && !id.covers("evil.test"));
+        id.hosts.clear();
+        assert!(!id.covers("app.example.com"), "no hosts: nowhere");
+        // Nothing to carry: anonymous, or an identity with no credentials yet.
+        assert!(Identity::anonymous().covers("anything.test"));
+        id.auth = AuthMaterial::default();
+        assert!(id.covers("anything.test"));
     }
 
     #[test]

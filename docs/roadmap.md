@@ -197,7 +197,7 @@ Starts with an ADR on identity and a written threat model.
 
 **Gate:** threat model, a security review of login and authorization, no open high-severity findings.
 
-**Gate status (2026-11-28):** the threat model and the security review are done (`docs/threat-model.md`, `docs/security-review-phase3.md`; ADR-0022 steps 0 to 9 are built). Whether "no open high-severity findings" holds depends on the owner: F-1 (High, documented) needs his acceptance, F-4 (High if an unauthenticated listener is exposed) is open for `ui` and `proxy`, and F-18 (identities not bound to a host) is the Medium finding to decide first. Every acceptance field is `pending owner`. 3.3 (several projects per server), 3.4 and 3.6 are not built.
+**Gate status (2026-11-29):** the threat model and the security review are done (`docs/threat-model.md`, `docs/security-review-phase3.md`; ADR-0022 steps 0 to 9 are built). The owner chose to fix F-4 (client allow-list for listeners beyond loopback) and F-18 (identity credentials bound to hosts) before the gate, and both are fixed with tests. The only owner item left is F-1 (High, documented, mitigated for agents given a token and for a server on another host or user): its acceptance is `pending owner`, and so is every other acceptance field. 3.3 (several projects per server), 3.4 and 3.6 are not built.
 
 ## Phase 4: polish and distribution
 
