@@ -342,6 +342,12 @@ impl Listeners {
         }
     }
 
+    /// Stops every extra listener and forgets it (their accept tasks end and their ports close). Connections that
+    /// clients already opened finish on their own. A later [`Listeners::sync`] starts listeners again.
+    pub fn stop_all(&self) {
+        self.running.lock().clear();
+    }
+
     pub fn status(&self) -> Vec<ListenerStatus> {
         let mut out: Vec<ListenerStatus> = self
             .running

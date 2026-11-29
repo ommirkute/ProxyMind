@@ -214,7 +214,8 @@ impl Service {
             custom::Seen { status: base_sent.status, head: &bh, body: &bb, elapsed_ms: base_sent.elapsed_ms };
         let mut findings = Vec::new();
         let requests = outs.len();
-        let redactor = self.redactor_for(actor);
+        let redactor_arc = self.redactor_for(actor);
+        let redactor = redactor_arc.as_deref();
         for (c, p, out) in outs {
             let (sent, _) = self.send_as(actor, &out, identity, true, "scan").await?;
             let (h, b) = split_response(sent.response.as_deref());

@@ -1981,7 +1981,6 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
         checkpoint_every: Some(100),
     });
     service.audit_system("server_start", serde_json::json!({}))?;
-    tokio::spawn(service.clone().run_audit_checkpoints(std::time::Duration::from_secs(3600)));
     let service_at_exit = service.clone();
     // The proxy here is loopback only (checked above), so no allow-list is needed.
     let rt = Runtime {
@@ -1989,6 +1988,7 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
         no_http2: a.no_http2,
         proxy_filter: pm_proxy::ClientFilter::default(),
         open_browser_as: None,
+        audit_checkpoints: true,
     };
     let setup = start_runtime(cli, &service, &home, rt).await?;
 
@@ -2046,16 +2046,28 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
         r = pm_api::listen::serve_app(l, pm_api::router(state), tls.map(|t| t.config)) => r.map_err(Into::into),
         _ = shutdown_signal() => { eprintln!("\nShutting down"); Ok(()) },
     };
-    // The last checkpoint covers everything up to the stop.
+    // The last checkpoint (written by `shutdown`, after the tasks have stopped) covers everything up to the stop.
     if let Err(e) = service_at_exit.audit_system("server_stop", serde_json::json!({})) {
         eprintln!("audit record for the shutdown not written: {e}");
     }
-    match service_at_exit.audit_checkpoint_if_new() {
-        Ok(Some(cp)) => eprintln!("Audit checkpoint {} written (head {}).", cp.seq, &cp.head[..cp.head.len().min(16)]),
-        Ok(None) => {}
-        Err(e) => eprintln!("shutdown audit checkpoint not written: {e}"),
-    }
+    report_shutdown(service_at_exit.shutdown().await);
     result
+}
+
+/// Says what `Service::shutdown` found worth saying.
+fn report_shutdown(r: pm_service::ShutdownReport) {
+    if let Some(cp) = &r.checkpoint {
+        eprintln!("Audit checkpoint {} written (head {}).", cp.seq, &cp.head[..cp.head.len().min(16)]);
+    }
+    if let Some(e) = &r.checkpoint_error {
+        eprintln!("shutdown audit checkpoint not written: {e}");
+    }
+    if !r.tasks_aborted.is_empty() {
+        eprintln!("Background tasks that did not stop in time were aborted: {}.", r.tasks_aborted.join(", "));
+    }
+    if !r.recorder_flushed {
+        eprintln!("Recorded traffic may not have been fully written before the stop.");
+    }
 }
 
 /// Ctrl-C, and on Unix a `SIGTERM` (what a service manager or a container sends).
@@ -2083,6 +2095,8 @@ struct Runtime<'a> {
     proxy_filter: pm_proxy::ClientFilter,
     /// Open the built-in browser as this person once the proxy is up.
     open_browser_as: Option<&'a Actor>,
+    /// Sign an audit checkpoint every hour while the log grows (server mode).
+    audit_checkpoints: bool,
 }
 
 /// Parses `--allow-client` style entries for the listener at `addr` and checks the rule for that address: beyond
@@ -2099,9 +2113,10 @@ fn client_filter(addr: SocketAddr, entries: &[String], flag: &str) -> Result<pm_
     Ok(pm_proxy::ClientFilter::new(list))
 }
 
-/// The parts both `ui` and `serve` start around a project's service: plugins, interrupted AI scans, the proxy with its
-/// recorder, intercept queue, rewrite rules, plugin hooks and listeners, the project and ROE watchers, the scheduler,
-/// workflow triggers and the integration notifier. Returns what the Proxy setup page shows.
+/// What both `ui` and `serve` start around a project's service: plugins, then `Service::start_background` (ADR-0023
+/// step 0: interrupted AI scans, the proxy with its recorder, intercept queue, rewrite rules, plugin hooks and
+/// listeners, the project and ROE watchers, the scheduler, workflow triggers, the integration notifier and, on a
+/// server, the checkpoint ticker). Returns what the Proxy setup page shows. `Service::shutdown` stops it all.
 async fn start_runtime(
     cli: &Cli,
     service: &Arc<Service>,
@@ -2109,63 +2124,23 @@ async fn start_runtime(
     rt: Runtime<'_>,
 ) -> Result<pm_api::ProxySetup> {
     attach_plugins(cli, service);
-    service.ai_scan_recover()?;
-    let mut setup = pm_api::ProxySetup::default();
-    if let Some(proxy) = &rt.proxy {
-        let ca = Arc::new(CertAuthority::load_or_create(home)?);
-        setup = pm_api::ProxySetup { proxy: Some(proxy.to_string()), ca_pem: Some(ca.ca_pem().to_string()) };
-        // The Service for this project is in this process: record through its write connection.
-        let (recorder, _writer) = Recorder::spawn_shared(service.store_handle());
-        service.attach_recorder(&recorder)?;
-        let queue = Arc::new(pm_proxy::InterceptQueue::new());
-        service.attach_intercept(queue.clone());
-        let rewriter = Arc::new(pm_proxy::Rewriter::new());
-        service.attach_rewriter(rewriter.clone())?;
-        let plugin_hooks = Arc::new(pm_service::pm_plugin::hooks::HookEngine::new());
-        service.attach_hooks(plugin_hooks.clone());
-        let hooks = pm_proxy::Hooks {
-            rewrite: Some(rewriter.clone()),
-            intercept: Some(queue),
-            network: Some(service.network().clone()),
+    let opts = pm_service::BackgroundOptions {
+        project: Some(cli.project.clone()),
+        proxy: rt.proxy.map(|listen| pm_service::ProxyOptions {
+            listen,
+            ca_home: home.to_path_buf(),
             http2: !rt.no_http2,
-            plugin_hooks: Some(plugin_hooks),
-        };
-        let p = Proxy::with_hooks(ca.clone(), recorder, false, hooks)?;
-        let extra = pm_proxy::Listeners::new(p.clone(), Some(*proxy));
-        service.attach_listeners(extra.clone())?;
-        pm_service::watch_project(
-            &cli.project,
-            Some(rewriter),
-            service.network().clone(),
-            Some(extra),
-            service.trust_gate(),
-        )?;
-        let l = tokio::net::TcpListener::bind(proxy).await.with_context(|| format!("binding proxy on {proxy}"))?;
-        pm_proxy::listeners::warn_if_exposed(*proxy);
-        tokio::spawn(p.run_filtered(l, Arc::default(), rt.proxy_filter.clone()));
-        eprintln!("Proxy on http://{proxy} (CA: {})", ca.ca_cert_path().display());
-        service.attach_proxy_info(pm_service::ProxyInfo {
-            addr: proxy.to_string(),
-            ca_pem: ca.ca_pem().to_string(),
-            profile_dir: cli.project.with_extension("browser"),
-        });
-        if let Some(me) = rt.open_browser_as {
-            match service.browser_open(me, Default::default()).await {
-                Ok(b) => eprintln!("Browser opened at {} (profile {})", b.url, b.profile),
-                Err(e) => eprintln!("Could not open the browser: {e}"),
-            }
-        }
-    } else {
-        pm_service::watch_project(&cli.project, None, service.network().clone(), None, service.trust_gate())?;
-    }
-    pm_service::watch_roe(service.clone());
-    // Scheduled scans start while the UI server runs.
-    tokio::spawn(service.clone().run_scheduler());
-    // Workflows a person switched to "run on new traffic" react to exchanges the proxy records.
-    tokio::spawn(service.clone().run_workflow_triggers());
-    // Slack and webhook notifications a person enabled in this installation, from the event bus.
-    tokio::spawn(service.clone().run_integration_notifier());
-    Ok(setup)
+            required: true,
+            client_filter: rt.proxy_filter.clone(),
+            open_browser_as: rt.open_browser_as.cloned(),
+        }),
+        audit_checkpoint_every: rt.audit_checkpoints.then_some(std::time::Duration::from_secs(3600)),
+    };
+    let running = service.start_background(opts).await?;
+    Ok(match running.proxy() {
+        Some(p) => pm_api::ProxySetup { proxy: Some(p.addr.to_string()), ca_pem: Some(p.ca_pem) },
+        None => pm_api::ProxySetup::default(),
+    })
 }
 
 fn open_service(project: &std::path::Path, roe_file: Option<&std::path::Path>) -> Result<Service> {
@@ -2329,6 +2304,7 @@ async fn run() -> Result<()> {
             };
             // In-scope-only rules need the rules of engagement; without
             // them only rules marked "any host" apply.
+            let never = pm_service::CancelToken::new();
             let rewriter = Arc::new(pm_proxy::Rewriter::new());
             let plugin_hooks = Arc::new(pm_service::pm_plugin::hooks::HookEngine::new());
             if let Some(service) = service {
@@ -2336,7 +2312,8 @@ async fn run() -> Result<()> {
                 service.attach_hooks(plugin_hooks.clone());
                 service.attach_rewriter(rewriter.clone())?;
                 service.attach_recorder(&recorder)?;
-                pm_service::watch_roe(service);
+                // `proxymind proxy` lives until the process ends, so its watchers are never cancelled.
+                pm_service::watch_roe(service, never.clone());
             }
             let network = pm_service::pm_replay::Network::new();
             let hooks = pm_proxy::Hooks {
@@ -2348,7 +2325,7 @@ async fn run() -> Result<()> {
             };
             let proxy = Proxy::with_hooks(ca.clone(), recorder, *verify_upstream, hooks)?;
             let extra = pm_proxy::Listeners::new(proxy.clone(), Some(*listen));
-            pm_service::watch_project(&cli.project, Some(rewriter), network, Some(extra), gate)?;
+            pm_service::watch_project(&cli.project, Some(rewriter), network, Some(extra), gate, never)?;
             let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
             pm_proxy::listeners::warn_if_exposed(*listen);
             eprintln!("ProxyMind listening on http://{listen}");
@@ -3132,8 +3109,17 @@ async fn run() -> Result<()> {
             if let Some(addr) = oast_listen {
                 start_oast(&service, *addr, oast_public_url.clone()).await?;
             }
-            pm_service::watch_project(&cli.project, None, service.network().clone(), None, service.trust_gate())?;
-            pm_service::watch_roe(service.clone());
+            // The process ends with the MCP session, so these watchers are never cancelled.
+            let never = pm_service::CancelToken::new();
+            pm_service::watch_project(
+                &cli.project,
+                None,
+                service.network().clone(),
+                None,
+                service.trust_gate(),
+                never.clone(),
+            )?;
+            pm_service::watch_roe(service.clone(), never);
             eprintln!("ProxyMind MCP server for {} on project {}", actor.id(), cli.project.display());
             pm_mcp::McpServer::new(service, actor).serve_stdio().await?;
         }
@@ -3170,20 +3156,26 @@ async fn run() -> Result<()> {
                 no_http2: *no_http2,
                 proxy_filter,
                 open_browser_as: (*open_browser).then_some(&me),
+                audit_checkpoints: false,
             };
             let setup = start_runtime(&cli, &service, &home, runtime).await?;
             let state = pm_api::AppState::new(service, me.clone(), token.clone(), cli.project.display().to_string())?
                 .with_setup(setup)
                 .with_tokens(tokens);
+            let service_at_exit = state.service.clone();
             let l = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding UI on {listen}"))?;
             eprintln!("ProxyMind UI for {} on project {}", me.id(), cli.project.display());
             let shown =
                 if listen.ip().is_unspecified() { SocketAddr::from(([127, 0, 0, 1], listen.port())) } else { *listen };
             out!("Open: http://{shown}/auth?token={token}");
-            tokio::select! {
-                r = axum::serve(pm_api::listen::FilteredListener::new(l, ui_filter), pm_api::router(state)) => r?,
-                _ = tokio::signal::ctrl_c() => eprintln!("\nShutting down"),
-            }
+            let served = tokio::select! {
+                r = axum::serve(pm_api::listen::FilteredListener::new(l, ui_filter), pm_api::router(state)) => {
+                    r.map_err(anyhow::Error::from)
+                },
+                _ = tokio::signal::ctrl_c() => { eprintln!("\nShutting down"); Ok(()) },
+            };
+            report_shutdown(service_at_exit.shutdown().await);
+            served?;
         }
         Command::Serve {
             accounts,

@@ -59,6 +59,8 @@ mod replay;
 mod report;
 mod report_template;
 mod roe;
+mod runtime;
+pub use runtime::{BackgroundOptions, CancelToken, ProxyOptions, ProxyRunning, Runtime, ShutdownReport, TASK_GRACE};
 mod rules;
 mod scan;
 mod scan_profile;
@@ -226,7 +228,7 @@ pub struct Service {
     sender: Sender,
     limiter: RateLimiter,
     /// One redactor per user (placeholders are not shared between people, ADR-0022, F-5); single-user mode has one.
-    redactors: parking_lot::Mutex<std::collections::HashMap<String, &'static Redactor>>,
+    redactors: parking_lot::Mutex<std::collections::HashMap<String, std::sync::Arc<Redactor>>>,
     intercept: std::sync::OnceLock<std::sync::Arc<pm_proxy::InterceptQueue>>,
     rewriter: std::sync::OnceLock<std::sync::Arc<pm_proxy::Rewriter>>,
     /// The ROE text in force (to notice changes saved by other processes).
@@ -248,8 +250,9 @@ pub struct Service {
     proxy_info: std::sync::OnceLock<browser::ProxyInfo>,
     /// Recent crawl-and-audit tasks.
     scan_tasks: parking_lot::Mutex<Vec<std::sync::Arc<scan_task::ScanTask>>>,
-    /// Extra proxy listeners, when this process runs the proxy.
-    listeners: std::sync::OnceLock<std::sync::Arc<pm_proxy::Listeners>>,
+    /// Extra proxy listeners, when this process runs the proxy (cleared by [`Service::shutdown`]: they hold the proxy,
+    /// and the proxy holds the recorder's queue).
+    listeners: parking_lot::RwLock<Option<std::sync::Arc<pm_proxy::Listeners>>>,
     /// Session handling: cookie jar, macro variables.
     session: parking_lot::Mutex<session::SessionState>,
     /// One macro run at a time.
@@ -274,6 +277,28 @@ pub struct Service {
     access: parking_lot::RwLock<access::AccessState>,
     /// Which server each model key name is bound to, when there is no home folder to keep that in.
     key_hosts_mem: parking_lot::Mutex<std::collections::BTreeMap<String, String>>,
+    /// The full-text indexer thread of a file project, stopped by [`Service::shutdown`].
+    indexer: parking_lot::Mutex<Option<Indexer>>,
+    /// What [`Service::start_background`] started, until [`Service::shutdown`] stops it.
+    runtime: parking_lot::Mutex<Option<std::sync::Arc<runtime::RuntimeInner>>>,
+    /// Set by the first [`Service::shutdown`]; later calls return at once.
+    closed: std::sync::atomic::AtomicBool,
+}
+
+/// The handle of a project's indexer thread: a flag and a wake-up for it to stop, and the thread to wait for.
+struct Indexer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Indexer {
+    /// Asks the thread to stop and waits for it (it finishes the batch it is on, a few milliseconds of work).
+    fn stop(self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.wake.send(());
+        let _ = self.thread.join();
+    }
 }
 
 /// Keeps the full-text index current and checkpoints the WAL (ADR-0017). A project file gets one long-lived
@@ -282,8 +307,9 @@ pub struct Service {
 /// 200 ms, sleeps, and repeats. Batches are small and the thread yields between them, so the recorder's
 /// transactions interleave. It holds only a `Weak` handle and exits when the last `Arc` is gone. Returns false if
 /// the thread could not start. An in-memory store indexes inline, so only its backlog needs a synchronous pass.
-/// Errors only leave search on the slower path.
-fn start_text_indexer(handle: &std::sync::Arc<StoreHandle>, file_project: bool) -> bool {
+/// Errors only leave search on the slower path. [`Service::shutdown`] stops the thread through the returned
+/// [`Indexer`] instead of waiting for the last handle to go.
+fn start_text_indexer(handle: &std::sync::Arc<StoreHandle>, file_project: bool) -> Option<Indexer> {
     /// First batch size, adjusted to `TARGET` of lock time per batch.
     const BATCH: usize = 100;
     const TARGET: std::time::Duration = std::time::Duration::from_millis(3);
@@ -291,11 +317,15 @@ fn start_text_indexer(handle: &std::sync::Arc<StoreHandle>, file_project: bool) 
     const YIELD: std::time::Duration = std::time::Duration::from_millis(2);
     if !file_project {
         while !matches!(handle.write(|s| s.text_index_backfill(500)), Ok(true) | Err(_)) {}
-        return false;
+        return None;
     }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let (wake, sleep) = std::sync::mpsc::channel::<()>();
     let weak = std::sync::Arc::downgrade(handle);
     let path = handle.read(|s| s.path());
     let spawned = std::thread::Builder::new().name("text-indexer".into()).spawn(move || {
+        let stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
         let mut last_checkpoint = std::time::Instant::now();
         let mut batch = BATCH;
         let mut checkpointer = path.as_deref().and_then(|p| match Store::open_checkpointer(p) {
@@ -337,6 +367,9 @@ fn start_text_indexer(handle: &std::sync::Arc<StoreHandle>, file_project: bool) 
                     while timed(&mut batch, &|n| h.write(|s| s.text_index_catch_up(n)))? > 0 {
                         checkpoint(&mut last_checkpoint)?;
                         std::thread::sleep(YIELD);
+                        if stopped() {
+                            return Ok(());
+                        }
                     }
                     if !h.read(|s| s.text_index_complete())? {
                         loop {
@@ -346,7 +379,7 @@ fn start_text_indexer(handle: &std::sync::Arc<StoreHandle>, file_project: bool) 
                                 finished.set(done);
                                 Ok(if done { 0 } else { n })
                             })?;
-                            if finished.get() {
+                            if finished.get() || stopped() {
                                 break;
                             }
                             checkpoint(&mut last_checkpoint)?;
@@ -367,14 +400,17 @@ fn start_text_indexer(handle: &std::sync::Arc<StoreHandle>, file_project: bool) 
                     }
                 }
             }; // the Arc is released before sleeping, so a dropped Service closes its connections promptly
-            std::thread::sleep(pause);
+            // A stop request (or the handle being dropped) wakes the sleep and ends the thread.
+            if stopped() || !matches!(sleep.recv_timeout(pause), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                return;
+            }
         }
     });
     match spawned {
-        Ok(_) => true,
+        Ok(thread) => Some(Indexer { stop, wake, thread }),
         Err(e) => {
             tracing::warn!("full-text indexer not started: {e}");
-            false
+            None
         }
     }
 }
@@ -405,13 +441,12 @@ impl Service {
             tracing::warn!("network settings not applied: {e}");
         }
         let store = std::sync::Arc::new(StoreHandle::new(store));
-        if file_project && !start_text_indexer(&store, true) {
+        let indexer = start_text_indexer(&store, file_project);
+        if file_project && indexer.is_none() {
             // Nobody would checkpoint: go back to SQLite's automatic checkpoints.
             if let Err(e) = store.write(|s| s.set_wal_autocheckpoint(true)) {
                 tracing::warn!("could not restore automatic WAL checkpoints: {e}");
             }
-        } else if !file_project {
-            start_text_indexer(&store, false);
         }
         // Exchanges committed through the shared handle (service inserts and the proxy recorder) publish one event
         // per row, in commit order. The observer only touches the bus, which never blocks.
@@ -440,7 +475,10 @@ impl Service {
             attacks: parking_lot::Mutex::new(Vec::new()),
             scan_tasks: parking_lot::Mutex::new(Vec::new()),
             proxy_info: std::sync::OnceLock::new(),
-            listeners: std::sync::OnceLock::new(),
+            listeners: parking_lot::RwLock::new(None),
+            indexer: parking_lot::Mutex::new(indexer),
+            runtime: parking_lot::Mutex::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
             session: parking_lot::Mutex::default(),
             session_lock: tokio::sync::Mutex::new(()),
             relogins: Default::default(),
@@ -484,26 +522,26 @@ impl Service {
     /// The redactor whose placeholders `actor` sees and may send back: one per user and project, so a placeholder
     /// another user was shown means nothing to this one. A token shares its owner's; single-user mode shares one.
     ///
-    /// The redactors are made once per user and kept for the life of the process (the leak is one small map per
-    /// account, which the map would hold anyway), so callers can keep a plain `&Redactor` across a request.
-    pub(crate) fn redactor_of(&self, actor: &Actor) -> &'static Redactor {
+    /// The redactors are made once per user and owned by this `Service` (a closed project frees them with it);
+    /// a caller that keeps one across an `await` holds the `Arc`.
+    pub(crate) fn redactor_of(&self, actor: &Actor) -> std::sync::Arc<Redactor> {
         let p = self.principal_of(actor);
         let key = match (&p.user_id, self.access_control()) {
             (Some(u), _) => format!("user:{u}"),
             (None, true) => format!("actor:{}", actor.id()),
             (None, false) => "local".to_string(),
         };
-        self.redactors.lock().entry(key).or_insert_with(|| Box::leak(Box::default()))
+        self.redactors.lock().entry(key).or_default().clone()
     }
 
-    pub(crate) fn redactor_for(&self, actor: &Actor) -> Option<&'static Redactor> {
+    pub(crate) fn redactor_for(&self, actor: &Actor) -> Option<std::sync::Arc<Redactor>> {
         self.redacts_for(actor).then(|| self.redactor_of(actor))
     }
 
     /// A redactor for work that is not one user's (what is written to an integration's payload): its placeholders are
-    /// never sent back, so it is shared by the process.
-    pub(crate) fn redactor_scope(&self, key: &str) -> &'static Redactor {
-        self.redactors.lock().entry(format!("scope:{key}")).or_insert_with(|| Box::leak(Box::default()))
+    /// never sent back, so it is shared by this `Service`.
+    pub(crate) fn redactor_scope(&self, key: &str) -> std::sync::Arc<Redactor> {
+        self.redactors.lock().entry(format!("scope:{key}")).or_default().clone()
     }
 
     /// A stored result (finding, proof) as `actor` may see it: for agents,
@@ -526,7 +564,7 @@ impl Service {
             }
         }
         let wrap = actor.kind == pm_policy::ActorKind::Agent;
-        walk(&mut v, self.redactor_for(actor), wrap, "");
+        walk(&mut v, self.redactor_for(actor).as_deref(), wrap, "");
         v
     }
 

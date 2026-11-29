@@ -370,6 +370,51 @@ Each step ships alone with tests and keeps single-user mode and every existing c
    watchers) into `pm-service` as `Service::start_background() -> Runtime` with a cancellation token, and
    `Service::shutdown()`; `ui` and `serve` use it. Test: open, use and close one project 500 times; thread count, open
    file descriptors and RSS return to the baseline (Linux), the indexer thread exits, nothing still holds the `Arc`.
+
+   *Done 2026-11-29.* What is owned where:
+   - `Service.redactors` is a map of `Arc<Redactor>` (`redactor_of`, `redactor_for` and `redactor_scope` return the `Arc`;
+     a caller that keeps one past an `await` holds it), so a closed project frees its placeholders. Nothing is leaked.
+   - `Service.indexer` is the full-text indexer thread's handle (a stop flag, a wake-up channel, the `JoinHandle`);
+     `shutdown` stops and joins it (before, the thread only ended when the last `Arc<StoreHandle>` went). The thread's
+     checkpoint connection closes with it. `StoreHandle::close` closes the read pool (idle readers now, borrowed ones as
+     they return; later reads use the write connection) and folds the WAL into the file; the write connection closes when
+     the `Service` is dropped.
+   - `pm-service/src/runtime.rs` holds the rest. `Service::start_background(BackgroundOptions) -> Runtime` starts the AI
+     scan recovery, the scheduler, workflow triggers, integration notifier, the audit checkpoint ticker (server mode), the
+     project watcher (it owns its own connection to the file), the ROE watcher and, when asked (`ProxyOptions`), the
+     interception proxy with its recorder, intercept queue, rewriter, plugin hooks and extra listeners. `Runtime` is the
+     handle (task names, the proxy's address and CA, the `CancelToken`); the `Service` keeps the tasks, the recorder and
+     its writer thread. `CancelToken` is a flag plus a `tokio::sync::Notify` (no new dependency); every loop ends on it and
+     drops its `Arc<Service>`. `watch_roe` and `watch_project` take the token and return their task.
+   - `Service::shutdown() -> ShutdownReport` cancels and awaits the tasks (5 s in all, then aborts and names the stragglers),
+     stops the extra listeners (`Service.listeners` is now clearable; `Listeners::stop_all`), waits for the recorder's queue
+     to be written (`Recorder::flush`, a barrier record) and for its writer thread to exit (3 s), signs the final audit
+     checkpoint when the project has a signing key (server mode; `serve` writes its `server_stop` record first and prints the
+     report, as step 9 of ADR-0022 did), stops the indexer and closes the read pool. Idempotent (the second call returns
+     `already_closed`); it works without `start_background` (it then does the last three steps). `ui`, `serve` and the
+     desktop app call it on Ctrl-C, SIGTERM and exit; `proxymind mcp` and `proxymind proxy` live as long as their
+     process and keep never-cancelled watchers.
+   - What stays static, and why (`pm-service/tests/no_process_globals.rs` fails on any other `static`, `Box::leak`,
+     `mem::forget` or `lazy_static!` in `pm-service` and `pm-api`, and on a stale entry): compiled regular expressions and
+     the approval-id and timestamp counters (immutable or project-independent); the request task-local (dropped with the
+     request); `trust::MEMORY` (trust records of a process with no home folder: one small record per project id, so a
+     reopened project stays trusted in tests and library use; every real process has a home, and step 3 moves a server's
+     trust into `server.db`); in `pm-store`, `CREATED_HERE` (the canonical path of each file this process created, for
+     the "created here" trust rule; one path per created project) and a debug-only thread-local re-entrancy guard.
+   - Not covered by `shutdown`: work that holds its own `Arc<Service>` until it ends (a running scan task, attack, AI scan,
+     workflow run, a trigger or notification already started) and a proxy client connection that is still open (it holds
+     the proxy, and so the recorder's thread, until the client goes). The host in step 3 already keeps a project open
+     while such work runs (section 1), and `shutdown` reports a recorder that could not be joined
+     (`recorder_detached`). A `Service` can be used after `shutdown`, but is meant to be dropped.
+   - Test: `crates/pm-service/tests/lifecycle.rs` opens one project file, starts the background work with the proxy,
+     writes rows, sends a request through the proxy, searches as an agent, shuts down and drops, 500 times (a debug build
+     takes about 20 s; `PM_LIFECYCLE_CYCLES` shortens it). After every close the indexer and recorder threads are gone, the
+     pool has no reader, and `Weak<Service>` no longer upgrades. After a 10-cycle warm-up, over 500 cycles on Linux: threads
+     that are not the runtime's 2 -> 2 (the runtime's own pool varies by about one thread, bound +3), descriptors 11 -> 11,
+     RSS +0.5 to +2.3 MiB between runs (bound 8 MiB: RSS is noisy, but a leak of 16 KB a cycle would pass 8 MiB).
+     `tests/shutdown.rs` covers a failed start, the second start, the final checkpoint and the idempotent close.
+   - Not built here: the desktop app (`desktop/`, outside the workspace) was changed to use the new API but could not be
+     compiled in the build sandbox (no WebKitGTK); it was reviewed by reading only, and CI's desktop job is the check.
 1. **Addressing with one project.** `ProjectCtx` extractor, `/api/v1/projects/{id}/…` beside the legacy routes,
    `Principal.project` and its `require` check, uniform 404, scope column in the contract table and `route_perms`,
    OpenAPI and SDK `project()`, per-project MCP endpoint and `--project`, `servers.json` per (server, project), events

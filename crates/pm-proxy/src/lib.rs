@@ -66,6 +66,8 @@ enum Record {
     WsDone(u64),
     /// A change to a raw stream's rows (roadmap 2.6); the key names the stream.
     Stream(StreamOp),
+    /// A barrier: acknowledged once every record queued before it has been written ([`Recorder::flush`]).
+    Flush(std::sync::mpsc::SyncSender<()>),
 }
 
 /// Counters shared by every clone of a [`Recorder`].
@@ -125,6 +127,10 @@ impl Recorder {
                         ids.remove(&key);
                         Ok(())
                     }
+                    Record::Flush(ack) => {
+                        let _ = ack.send(());
+                        Ok(())
+                    }
                 };
                 if let Err(e) = r {
                     tracing::error!(error = %e, "failed to record traffic");
@@ -164,13 +170,32 @@ impl Recorder {
                         }
                     }
                     let n = batch.len() as u64;
+                    let acks: Vec<_> = batch
+                        .iter()
+                        .filter_map(|r| if let Record::Flush(a) = r { Some(a.clone()) } else { None })
+                        .collect();
                     write_batch(&handle, &mut ids, &mut stream_ids, std::mem::take(&mut batch));
+                    for a in acks {
+                        let _ = a.send(());
+                    }
                     st.written.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
                     st.batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             })
             .expect("spawning the recorder thread");
         (Self { tx, next_key: Arc::default(), filter: Arc::default(), stats }, join)
+    }
+
+    /// Waits until every record queued before this call has been written (committed, or failed and logged), for at
+    /// most `timeout`. Returns false on a timeout or when the writer thread is gone. Blocks the calling thread: call
+    /// it from a blocking context (`spawn_blocking`).
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let (ack, done) = std::sync::mpsc::sync_channel::<()>(1);
+        // A full queue makes this wait like any sender does; the timeout covers the acknowledgement only.
+        if self.tx.send(Record::Flush(ack)).is_err() {
+            return false;
+        }
+        done.recv_timeout(timeout).is_ok()
     }
 
     /// Records the writer thread has handled so far (stored, or failed and logged).
@@ -269,6 +294,8 @@ fn write_batch(
                 pending.remove(&key);
                 done.insert(key);
             }
+            // Acknowledged by the writer loop once this batch is written.
+            Record::Flush(_) => {}
         }
     }
     let mut row_ids: Vec<Option<i64>> = vec![None; exchanges.len()];

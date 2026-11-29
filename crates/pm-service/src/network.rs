@@ -180,13 +180,15 @@ impl Service {
 /// project, so changes from the CLI or another UI apply without a restart. `gate` is the service's trust gate
 /// (`Service::trust_gate`): while the project is not trusted in this installation (safe mode) the file's rules,
 /// network settings and extra listeners are not applied, and they start applying as soon as a person confirms.
+/// The watcher runs until `cancel` fires; the returned handle is its task.
 pub fn watch_project(
     project: &std::path::Path,
     rewriter: Option<std::sync::Arc<pm_proxy::Rewriter>>,
     network: pm_replay::Network,
     listeners: Option<Arc<Listeners>>,
     gate: crate::TrustGate,
-) -> anyhow::Result<()> {
+    cancel: crate::CancelToken,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     let store = pm_store::Store::open(project)?;
     let safe = !gate.is_trusted(&store);
     if safe {
@@ -230,10 +232,14 @@ pub fn watch_project(
             }
         }
     }
-    tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         let mut was_safe = safe;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            // The task owns its own connection to the project file; ending it (on `cancel`) closes that.
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+            }
             let now_safe = !gate.is_trusted(&store);
             if now_safe != was_safe {
                 eprintln!(
@@ -264,21 +270,20 @@ pub fn watch_project(
                 tracing::warn!("proxy listeners: {e}");
             }
         }
-    });
-    Ok(())
+    }))
 }
 
 impl Service {
     /// Lets the service start, stop and report the proxy's extra listeners.
     pub fn attach_listeners(&self, l: Arc<Listeners>) -> Result<()> {
         self.store.read(|db| sync_listeners_gated(db, &l, &self.trust))?;
-        let _ = self.listeners.set(l);
+        *self.listeners.write() = Some(l);
         Ok(())
     }
 
     pub fn listeners_get(&self) -> Result<ListenersView> {
         let listeners = self.store.read(load_listeners)?.iter().map(ListenerConfig::masked).collect();
-        let (primary, status) = match self.listeners.get() {
+        let (primary, status) = match self.listeners.read().as_ref() {
             Some(l) => (l.primary().map(str::to_string), l.status()),
             None => (None, vec![]),
         };

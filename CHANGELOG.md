@@ -88,6 +88,13 @@ version may change project files, APIs and the CLI.
   on Account (server mode) and About (single-user mode). `proxymind mcp --actor …` is unchanged. See `docs/server-mode.md`
   and `docs/agents.md`.
 
+### Changed
+
+- **Internal: a project's `Service` can be closed** (ADR-0023 step 0). `Service::start_background` starts what `proxymind ui`, `serve` and the
+  desktop app run beside a project (scheduler, workflow triggers, integration notifier, audit checkpoint ticker, project and ROE watchers,
+  the proxy) and `Service::shutdown` stops it and frees the project's threads, connections and memory; per-user redactors are no longer
+  leaked. No change for users.
+
 ### Security
 
 - **Phase 3 security review of the project server** (ADR-0022 step 9; `docs/security-review-phase3.md`, threat model findings

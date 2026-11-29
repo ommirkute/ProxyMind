@@ -985,7 +985,7 @@ mod tests {
         assert_eq!(a.unredact(b"{{secret:cookie_session_1}}"), b"aaaaaaaa1111");
         assert_eq!(b.unredact(b"{{secret:cookie_session_1}}"), b"bbbbbbbb2222");
         // A token shares its owner's redactor.
-        assert!(std::ptr::eq(svc.redactor_of(&actor("agent:vic-bot")), a));
-        assert!(!std::ptr::eq(a, b));
+        assert!(std::sync::Arc::ptr_eq(&svc.redactor_of(&actor("agent:vic-bot")), &a));
+        assert!(!std::sync::Arc::ptr_eq(&a, &b));
     }
 }
