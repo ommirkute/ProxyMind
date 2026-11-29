@@ -670,7 +670,8 @@ cannot export a project (they are not a member); the owner can.
 ADR-0023 step 6. A **server administrator** (a person, with a sign-in within the last ten minutes) can bring a project file from elsewhere onto the
 server: the Projects page has **Import a project file**, the route is `POST /projects/import?name=NAME&owner=USERNAME`, and at the console it is
 `proxymind server project import FILE --name NAME --owner USERNAME`. The body is the file (a `.pmproj`, or a sealed `.pmlock` with its passphrase in
-the `X-ProxyMind-Passphrase` header; the console asks for it). It is streamed to disk, never held in memory, and may be as large as
+the `X-ProxyMind-Passphrase` header; the console asks for it). ProxyMind never logs that header, but a reverse proxy in front of
+the server may log request headers: turn that off for this route, or import sealed files at the console. The file is streamed to disk, never held in memory, and may be as large as
 `max_import_bytes` (2 GiB; `proxymind server project limits --max-import-bytes N`). The first owner is the account you name (you, when you name nobody).
 An administrator is not a member of what they import unless they name themselves.
 
