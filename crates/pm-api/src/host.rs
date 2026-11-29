@@ -35,11 +35,30 @@ use pm_accounts::{
 use pm_service::pm_policy::{Floor, Policy, Roe};
 use pm_service::pm_store::Store;
 use pm_service::{
-    AuditSecurity, BackgroundOptions, PROJECT_ID_SETTING, ProxyOptions, ROE_SETTING, Service, TrustBackend, TrustRecord,
+    AuditSecurity, BackgroundOptions, PROJECT_ID_SETTING, ProxyOptions, ROE_SETTING, RunAsCheck, Service, SlotPool,
+    TrustBackend, TrustRecord,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::ProxySetup;
+use crate::lifecycle::Lifecycle;
+
+/// How much room the server's disk has where `path` is, in bytes (`None`: not known).
+pub type FreeDisk = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+
+/// Free bytes on the file system of `path`, from `df` (the workspace forbids `unsafe`, so there is no `statvfs`
+/// call). `None` where `df` is missing or answers in a form this does not read: the watermark is then not enforced
+/// (and the server says so once at start).
+pub fn disk_free(path: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df").arg("-Pk").arg(path).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    kib.checked_mul(1024)
+}
 
 /// Why [`ProjectHost::get`] gave no project.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +82,10 @@ pub struct HostConfig {
     pub checkpoint_every: Option<Duration>,
     /// `serve --proxy`: the loopback proxy of the default project (which is then fixed and opened at start).
     pub proxy: Option<DefaultProxy>,
+    /// How the server's free disk space is read (`disk_free`; tests inject their own).
+    pub free_disk: FreeDisk,
+    /// How often the maintenance pass runs: storage quotas and the free-disk watermark, daily backups, the trash.
+    pub maintenance_every: Duration,
 }
 
 /// The one interception proxy a server may run (loopback, default project only).
@@ -74,7 +97,15 @@ pub struct DefaultProxy {
 
 impl HostConfig {
     pub fn new(server_home: PathBuf, limits: HostLimits) -> Self {
-        Self { server_home, limits, signing_key: None, checkpoint_every: None, proxy: None }
+        Self {
+            server_home,
+            limits,
+            signing_key: None,
+            checkpoint_every: None,
+            proxy: None,
+            free_disk: Arc::new(disk_free),
+            maintenance_every: Duration::from_secs(60),
+        }
     }
 }
 
@@ -98,10 +129,22 @@ impl TrustBackend for AccountsTrust {
     }
 }
 
+/// Whether the person behind scheduled work still counts (ADR-0023 section 4): a member with at least the tester role.
+struct MembersCheck(Arc<Accounts>);
+
+impl RunAsCheck for MembersCheck {
+    fn may_run(&self, project_id: &str, actor: &pm_service::pm_policy::Actor) -> Result<(), String> {
+        match self.0.may_run_scheduled(project_id, &actor.name, pm_accounts::Role::Tester) {
+            Ok(answer) => answer,
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 /// One open project.
 pub struct Entry {
     id: String,
-    name: String,
+    name: Mutex<String>,
     service: Arc<Service>,
     assistant: Arc<pm_assistant::Assistant>,
     setup: Arc<ProxySetup>,
@@ -112,6 +155,9 @@ pub struct Entry {
     streams: AtomicUsize,
     inflight: Arc<Semaphore>,
     max_streams: usize,
+    /// The project is being taken out of service (archived, suspended, deleted): nothing new pins it, and it closes
+    /// as soon as what holds it lets go.
+    retired: AtomicBool,
 }
 
 impl Entry {
@@ -129,8 +175,8 @@ impl Lease {
     pub fn id(&self) -> &str {
         &self.entry.id
     }
-    pub fn name(&self) -> &str {
-        &self.entry.name
+    pub fn name(&self) -> String {
+        self.entry.name.lock().clone()
     }
     pub fn service(&self) -> &Arc<Service> {
         &self.entry.service
@@ -140,6 +186,11 @@ impl Lease {
     }
     pub fn setup(&self) -> &Arc<ProxySetup> {
         &self.entry.setup
+    }
+
+    /// Whether the project is being archived, suspended or deleted: a long-lived holder (an event stream) lets go.
+    pub fn retired(&self) -> bool {
+        self.entry.retired.load(Ordering::SeqCst)
     }
 
     /// A slot for one request in this project (`max_inflight_requests`), or `None` when they are all taken.
@@ -225,8 +276,17 @@ pub struct ProjectHost {
     gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     floor: FloorSlot,
     trust: Arc<AccountsTrust>,
+    lifecycle: Lifecycle,
+    /// The server's caps shared by every project (ADR-0023 section 1).
+    scans_total: Arc<SlotPool>,
+    connections: Arc<SlotPool>,
+    /// The server's disk is below its watermark: every project's file is frozen at its size.
+    frozen: AtomicBool,
+    members: Arc<MembersCheck>,
     /// Projects opened since this process started (`server_start` goes into a chain once per process).
     started: Mutex<std::collections::HashSet<String>>,
+    /// Projects whose deletion is being finished now (one task per project).
+    finishing: Mutex<std::collections::HashSet<String>>,
 }
 
 impl ProjectHost {
@@ -237,15 +297,27 @@ impl ProjectHost {
         let host = Arc::new(Self {
             network,
             trust: Arc::new(AccountsTrust(accounts.clone())),
+            lifecycle: Lifecycle::new(accounts.clone(), cfg.server_home.clone(), cfg.limits.clone()),
+            scans_total: SlotPool::new(cfg.limits.max_running_scans_total),
+            connections: SlotPool::new(cfg.limits.max_outbound_connections),
+            frozen: AtomicBool::new(false),
+            members: Arc::new(MembersCheck(accounts.clone())),
             accounts,
             cfg,
             state: Mutex::default(),
             gates: Mutex::default(),
             floor,
             started: Mutex::default(),
+            finishing: Mutex::default(),
         });
         host.spawn_sweeper();
+        host.spawn_maintenance();
         host
+    }
+
+    /// The files of the lifecycle (backups, trash, restore) for this server home.
+    pub fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
     }
 
     /// The network of the server's own senders (identity-provider fetches), held to the server floor.
@@ -275,6 +347,13 @@ impl ProjectHost {
         let list: Vec<Arc<Entry>> = self.state.lock().open.values().cloned().collect();
         for e in list {
             f(&e.service);
+        }
+    }
+
+    /// A project was renamed in the catalogue: an open project's context shows the new name from the next request.
+    pub fn set_name(&self, id: &str, name: &str) {
+        if let Some(e) = self.state.lock().open.get(id) {
+            *e.name.lock() = name.to_string();
         }
     }
 
@@ -326,7 +405,7 @@ impl ProjectHost {
     ) -> Entry {
         Entry {
             id: id.to_string(),
-            name: name.to_string(),
+            name: Mutex::new(name.to_string()),
             service,
             assistant,
             setup,
@@ -337,12 +416,16 @@ impl ProjectHost {
             streams: AtomicUsize::new(0),
             inflight: Arc::new(Semaphore::new(self.cfg.limits.max_inflight_requests)),
             max_streams: self.cfg.limits.max_event_streams,
+            retired: AtomicBool::new(false),
         }
     }
 
     fn pin(&self, id: &str) -> Option<Lease> {
         let st = self.state.lock();
         let e = st.open.get(id)?;
+        if e.retired.load(Ordering::SeqCst) {
+            return None;
+        }
         e.pins.fetch_add(1, Ordering::SeqCst);
         Some(Lease { entry: e.clone() })
     }
@@ -362,6 +445,11 @@ impl ProjectHost {
         // A host made around one project (the library path) opens nothing else.
         if self.cfg.server_home.as_os_str().is_empty() {
             return Err(HostError::NotFound);
+        }
+        // A project that is closing (archived, suspended or deleted a moment ago, and maybe back already): wait for
+        // the old `Service` to go before looking at the catalogue, so two are never open for one file.
+        if !self.wait_closed(id).await {
+            return Err(HostError::Busy);
         }
         let gate = self.gate(id);
         let _held = gate.lock().await;
@@ -441,6 +529,7 @@ impl ProjectHost {
     }
 
     async fn close_entry(&self, e: &Arc<Entry>) {
+        self.flush_chain_notes(&e.id, &e.service);
         self.note_stats(e);
         let report = e.service.shutdown().await;
         if let Some(err) = &report.checkpoint_error {
@@ -464,12 +553,7 @@ impl ProjectHost {
     }
 
     fn project_paths(&self, row: &Project) -> (PathBuf, PathBuf) {
-        let dir = self.cfg.server_home.join("projects").join(&row.id);
-        let file = match (&row.path_kind, &row.path) {
-            (PathKind::External, Some(p)) => PathBuf::from(p),
-            _ => dir.join("project.pmproj"),
-        };
-        (file, dir.join("home"))
+        Lifecycle::project_paths(&self.cfg.server_home, row)
     }
 
     fn audit_key(&self, row: &Project) -> Result<Arc<dyn pm_service::pm_policy::audit::AuditKey>, String> {
@@ -527,6 +611,15 @@ impl ProjectHost {
             return Err(format!("the project file {} is missing", file.display()));
         }
         private_dir(home).map_err(|e| format!("creating the project's home: {e}"))?;
+        // A project file from an older release is migrated when it opens: a snapshot first (ADR-0023).
+        if file.exists() && pm_service::pm_store::needs_migration(file).unwrap_or(false) {
+            match self.lifecycle.backup(row, pm_core::now_ms()) {
+                Ok(b) => {
+                    tracing::info!("project {}: snapshot {} taken before its schema is migrated", row.id, b.display())
+                }
+                Err(e) => tracing::warn!("project {}: no snapshot before the migration: {e}", row.id),
+            }
+        }
         let store = Store::open(file).map_err(|e| format!("{e:#}"))?;
         let id = store.get_setting(PROJECT_ID_SETTING).map_err(|e| e.to_string())?.unwrap_or_default();
         if id != row.id {
@@ -548,7 +641,320 @@ impl ProjectHost {
             signing_key: self.cfg.signing_key.clone(),
             checkpoint_every: Some(100),
         });
+        // The server's limits on what a project may use (ADR-0023 section 1): scan tasks, outbound connections, the
+        // size of its file; and the check that unattended work still has a member behind it.
+        let limits = &self.cfg.limits;
+        service.set_scan_limits(Some(limits.max_running_scans), Some(self.scans_total.clone()));
+        service.set_connection_cap(Some(self.connections.clone()));
+        service.set_run_as_check(Some(self.members.clone() as Arc<dyn RunAsCheck>));
+        let quota = u64::try_from(row.max_bytes).ok().filter(|q| *q > 0);
+        if let Err(e) = service.set_storage(quota, self.frozen.load(Ordering::SeqCst)) {
+            return Err(format!("setting the project's size limit: {e}"));
+        }
+        self.flush_chain_notes(&row.id, &service);
         Ok(service)
+    }
+
+    // ---- the lifecycle (ADR-0023 step 4) -------------------------------------------------------------------------
+
+    /// Writes the notes a transition left in the catalogue into the project's own audit chain (it cannot be written
+    /// while the project is closed): at open and at close.
+    fn flush_chain_notes(&self, id: &str, service: &Service) {
+        let notes = match self.accounts.chain_notes(id) {
+            Ok(n) if !n.is_empty() => n,
+            _ => return,
+        };
+        let mut written = 0;
+        for n in &notes {
+            let detail = serde_json::json!({ "by": n.by, "detail": n.detail, "at": n.at });
+            if let Err(e) = service.audit_system(&n.action, detail) {
+                tracing::warn!("project {id}: {} not recorded in its chain: {e}", n.action);
+                break;
+            }
+            written += 1;
+        }
+        if let Err(e) = self.accounts.clear_chain_notes(id, written) {
+            tracing::warn!("project {id}: chain notes not cleared: {e}");
+        }
+    }
+
+    /// Takes a project out of service now: nothing new can pin it, its running scans and attacks are asked to stop,
+    /// and it closes once what holds it lets go (a request in flight, an event stream; they are given 15 seconds).
+    /// Does nothing for a project that is not open. Returns at once.
+    pub fn retire(self: &Arc<Self>, id: &str) {
+        if self.mark_retired(id).is_some() {
+            let (me, id) = (self.clone(), id.to_string());
+            tokio::spawn(async move {
+                me.close_project(&id, Duration::from_secs(15)).await;
+            });
+        }
+    }
+
+    fn mark_retired(&self, id: &str) -> Option<Arc<Entry>> {
+        let e = self.state.lock().open.get(id).cloned()?;
+        e.retired.store(true, Ordering::SeqCst);
+        e.service.cancel_running_work();
+        Some(e)
+    }
+
+    /// Takes a project out of service and waits until it is closed (or `wait` is over for whatever still holds it,
+    /// when it is closed all the same). `false`: the project was not open.
+    pub async fn close_project(self: &Arc<Self>, id: &str, wait: Duration) -> bool {
+        let Some(e) = self.mark_retired(id) else { return false };
+        let deadline = Instant::now() + wait;
+        while e.pins.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let gate = self.gate(id);
+        let _held = gate.lock().await;
+        let removed = {
+            let mut st = self.state.lock();
+            let still = st.open.get(id).is_some_and(|c| Arc::ptr_eq(c, &e));
+            if still {
+                st.open.remove(id);
+            }
+            still
+        };
+        if removed {
+            self.close_entry(&e).await;
+        }
+        true
+    }
+
+    /// Waits (a few seconds) for a retired project to finish closing. `false`: it has not.
+    async fn wait_closed(&self, id: &str) -> bool {
+        for _ in 0..200 {
+            let retiring = self.state.lock().open.get(id).is_some_and(|e| e.retired.load(Ordering::SeqCst));
+            if !retiring {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        false
+    }
+
+    /// Archives a project (its owner's act; the caller checked the fresh sign-in): the catalogue row first, then the
+    /// project is taken out of service. `acting` is a user id or the console.
+    pub async fn archive(self: &Arc<Self>, acting: &str, id: &str) -> Result<Project, String> {
+        let (acc, a, i) = (self.accounts.clone(), acting.to_string(), id.to_string());
+        let row = tokio::task::spawn_blocking(move || acc.archive_project(&a, &i))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if let Some(e) = self.state.lock().open.get(id) {
+            e.service.notify_project("archived", "this project was archived");
+        }
+        self.retire(id);
+        Ok(row)
+    }
+
+    /// Suspends a project (a server administrator's act, for incidents).
+    pub async fn suspend(self: &Arc<Self>, acting: &str, id: &str, reason: &str) -> Result<Project, String> {
+        let (acc, a, i, r) = (self.accounts.clone(), acting.to_string(), id.to_string(), reason.to_string());
+        let row = tokio::task::spawn_blocking(move || acc.suspend_project(&a, &i, &r))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        self.retire(id);
+        Ok(row)
+    }
+
+    /// Starts deleting a project: the row says `deleting` at once (nothing opens it again), the project is taken out
+    /// of service, and the rest (a last snapshot, the deletion record, the move into the trash) runs in the
+    /// background and is finished at the next start if the process stops first. `confirm_name` is what the owner typed.
+    pub async fn delete(
+        self: &Arc<Self>,
+        acting: &str,
+        id: &str,
+        confirm_name: Option<&str>,
+    ) -> Result<Project, String> {
+        let (acc, a, i, c) =
+            (self.accounts.clone(), acting.to_string(), id.to_string(), confirm_name.map(str::to_string));
+        let row = tokio::task::spawn_blocking(move || acc.begin_delete_project(&a, &i, c.as_deref()))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        self.retire(id);
+        let (me, id) = (self.clone(), id.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = me.finish_delete(&id).await {
+                tracing::warn!("project {id}: deleting is not finished (it will be at the next start): {e}");
+            }
+        });
+        Ok(row)
+    }
+
+    /// The steps of a deletion after `deleting` was recorded: close the project, then the file work and records of
+    /// `Lifecycle::finish_delete`. Safe to call again; only one runs at a time for a project.
+    pub async fn finish_delete(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        if !self.finishing.lock().insert(id.to_string()) {
+            return Ok(());
+        }
+        self.close_project(id, Duration::from_secs(15)).await;
+        let (lc, i) = (self.lifecycle.clone(), id.to_string());
+        let done = tokio::task::spawn_blocking(move || lc.finish_delete(&i, pm_core::now_ms()))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        self.finishing.lock().remove(id);
+        done.map(drop)
+    }
+
+    /// Finishes every deletion a stop left half done.
+    pub async fn resume_deletions(self: &Arc<Self>) {
+        let rows = match self.accounts.deleting_projects() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("deleting projects not listed: {e}");
+                return;
+            }
+        };
+        for row in rows {
+            if let Err(e) = self.finish_delete(&row.id).await {
+                tracing::warn!("project {}: deleting is not finished: {e}", row.id);
+            }
+        }
+    }
+
+    /// What a start does before it serves: finish deletions, empty the expired trash, read the disk, apply every
+    /// project's size limit (for the ones that are open), take overdue backups. Idempotent.
+    pub async fn recover(self: &Arc<Self>) {
+        self.resume_deletions().await;
+        self.maintenance().await;
+    }
+
+    fn spawn_maintenance(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let every = self.cfg.maintenance_every;
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(host) = weak.upgrade() else { return };
+                host.maintenance().await;
+            }
+        });
+    }
+
+    /// One maintenance pass: states and sizes of the open projects (a project the catalogue no longer calls active
+    /// is taken out of service), the free-disk watermark, overdue daily backups, the expired trash and deletions a
+    /// stop left half done.
+    pub async fn maintenance(self: &Arc<Self>) {
+        self.check_storage().await;
+        let (lc, now) = (self.lifecycle.clone(), pm_core::now_ms());
+        let rows: Vec<Project> = self
+            .accounts
+            .list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| matches!(p.state.as_str(), "active" | "archived" | "suspended"))
+            .collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            for row in rows {
+                match lc.backup_if_due(&row, now) {
+                    Ok(Some(b)) => tracing::info!("project {}: backup {}", row.id, b.display()),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("project {}: backup failed: {e}", row.id),
+                }
+            }
+            for id in lc.purge_expired(now.div_euclid(1000)) {
+                tracing::info!("project {id}: the trash expired; it and its backups are removed");
+            }
+        })
+        .await;
+        self.resume_deletions().await;
+    }
+
+    /// The catalogue's state of project `id`, when this host serves it (it is open, or the catalogue has it and this
+    /// host opens files). For the routes that work on a project that is not open.
+    pub async fn lifecycle_state(&self, id: &str) -> Option<String> {
+        if !valid_project_id(id) {
+            return None;
+        }
+        if self.cfg.server_home.as_os_str().is_empty() && !self.state.lock().open.contains_key(id) {
+            return None;
+        }
+        let (acc, wanted) = (self.accounts.clone(), id.to_string());
+        let row = tokio::task::spawn_blocking(move || acc.get_project(&wanted)).await.ok()?.ok()??;
+        Some(row.state)
+    }
+
+    /// Whether the server's disk has less free space than its watermark (no new projects, no growth). Not known (no
+    /// way to read it) counts as not low.
+    pub async fn disk_low(&self) -> bool {
+        let (root, probe) = (self.cfg.server_home.clone(), self.cfg.free_disk.clone());
+        let free = tokio::task::spawn_blocking(move || probe(&root)).await.ok().flatten();
+        free.is_some_and(|f| f < self.cfg.limits.free_disk_watermark)
+    }
+
+    /// Reads the server's free disk space and applies every open project's size limit: a project at its limit cannot
+    /// grow (recording and writes stop, reads and deletes work), and below the free-disk watermark no project can.
+    /// Writes the 90% and 100% notices once each (security log, the project's chain and its event stream).
+    pub async fn check_storage(self: &Arc<Self>) {
+        let (root, probe) = (self.cfg.server_home.clone(), self.cfg.free_disk.clone());
+        let free = tokio::task::spawn_blocking(move || probe(&root)).await.ok().flatten();
+        let low = free.is_some_and(|f| f < self.cfg.limits.free_disk_watermark);
+        let changed = self.frozen.swap(low, Ordering::SeqCst) != low;
+        let open: Vec<Arc<Entry>> = self.state.lock().open.values().cloned().collect();
+        for e in open {
+            let row = match self.accounts.get_project(&e.id) {
+                Ok(Some(r)) => r,
+                _ => continue,
+            };
+            // The console (another process) can archive, suspend or delete a project this one has open.
+            if !row.is_active() {
+                self.retire(&e.id);
+                continue;
+            }
+            self.apply_storage(&e, row.max_bytes, low, changed).await;
+        }
+    }
+
+    async fn apply_storage(self: &Arc<Self>, e: &Arc<Entry>, max_bytes: i64, frozen: bool, disk_changed: bool) {
+        let quota = u64::try_from(max_bytes).ok().filter(|q| *q > 0);
+        let svc = e.service.clone();
+        let state = match tokio::task::spawn_blocking(move || svc.set_storage(quota, frozen)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                tracing::warn!("project {}: size limit not applied: {err}", e.id);
+                return;
+            }
+            Err(_) => return,
+        };
+        let max = quota.unwrap_or(u64::MAX);
+        // "Reached" when a handful of pages is all that is left: SQLite refuses a write at the exact page, but a row
+        // that needs a few pages fails before that, and the notice must not wait for the last page to be taken.
+        let level = if max.saturating_sub(state.used_bytes) < state.page_size.saturating_mul(8) {
+            2
+        } else if state.used_bytes.saturating_mul(10) >= max.saturating_mul(9) {
+            1
+        } else {
+            0
+        };
+        if let Ok(Some(_)) =
+            self.accounts.set_quota_level(&e.id, level, state.used_bytes, i64::try_from(max).unwrap_or(i64::MAX))
+        {
+            let (what, text) = match level {
+                0 => ("storage_ok", "this project has room again"),
+                1 => ("storage_warning", "this project has used 90% of its storage quota"),
+                _ => (
+                    "storage_full",
+                    "this project has reached its storage quota: recording and writes stop, reads and deletes still work",
+                ),
+            };
+            e.service.notify_project(what, text);
+        }
+        if disk_changed {
+            if frozen {
+                e.service.notify_project(
+                    "storage_full",
+                    "the server's disk is nearly full: recording and writes are stopped until room is made",
+                );
+            } else {
+                e.service.notify_project("storage_ok", "the server has room on its disk again");
+            }
+        }
+        self.note_stats(e);
     }
 
     /// Opens every project that must be running without a request (`resident` in the catalogue) and, with a proxy
@@ -653,6 +1059,19 @@ pub fn create_managed(
     owner: &str,
     roe_text: &str,
 ) -> Result<Project, String> {
+    create_managed_with(accounts, server_home, acting, name, owner, roe_text, None)
+}
+
+/// [`create_managed`] with the project's size limit (`None`: the catalogue's default, 10 GiB).
+pub fn create_managed_with(
+    accounts: &Accounts,
+    server_home: &Path,
+    acting: &str,
+    name: &str,
+    owner: &str,
+    roe_text: &str,
+    max_bytes: Option<i64>,
+) -> Result<Project, String> {
     Roe::parse(roe_text).map_err(|e| format!("the rules of engagement are not valid: {e}"))?;
     let owner_user = accounts.get_user(owner).map_err(|e| e.to_string())?.ok_or("no such user")?;
     let id = random_id()?;
@@ -679,7 +1098,7 @@ pub fn create_managed(
         path_kind: PathKind::Managed,
         path: None,
         owner: Some(owner),
-        max_bytes: None,
+        max_bytes,
         audit_key: AuditKeyScheme::Project,
     };
     let project = match accounts.create_project(acting, &new) {

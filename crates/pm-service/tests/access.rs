@@ -146,6 +146,9 @@ fn roles_narrow_and_never_widen() {
             "TokensManageOthers",
             "UpdateSettings",
             "MembersManage",
+            "ProjectsCreate",
+            "ProjectArchive",
+            "ProjectDelete",
         ]
     );
 }

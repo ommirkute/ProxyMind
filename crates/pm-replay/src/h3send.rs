@@ -62,6 +62,11 @@ impl Sender {
         }
         let http_req = builder.body(()).with_context(|| format!("can't send {} {uri} over HTTP/3", req.method))?;
 
+        // The server's cap on outbound connections, held while this exchange runs.
+        let _slot = match self.egress.get() {
+            Some(e) => e.open_connection().map_err(|why| anyhow!("refused before connecting: {why}"))?,
+            None => None,
+        };
         let (endpoint, conn) = self.quic_connect(ep, check).await?;
         let (mut driver, mut send_request) =
             h3::client::new(h3_quinn::Connection::new(conn.clone())).await.context("HTTP/3 handshake")?;

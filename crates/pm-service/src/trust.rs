@@ -576,6 +576,12 @@ impl Service {
         if actor.kind != ActorKind::Human {
             return Err(ServiceError::Invalid(format!("{name} is not a person; scheduled work needs one")));
         }
+        // On a project server the person must still be a member who may run it (ADR-0023 section 4).
+        if let Err(why) = self.run_as_check(&actor) {
+            let why = format!("{name} may no longer run scheduled work in this project: {why}");
+            self.skip_scheduled(&why);
+            return Err(ServiceError::Invalid(why));
+        }
         // On a project server this work has no request behind it: it acts with the tester role (never owner),
         // unless the same person is signed in, whose registered role stays.
         self.register_background(&actor);

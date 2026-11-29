@@ -74,6 +74,27 @@ class ActiveScanResultDenied(TypedDict):
 
 ActiveScanResult = _t.Union["ActiveScanResultDone", "ActiveScanResultPendingApproval", "ActiveScanResultDenied"]
 
+class AdminProjectView(TypedDict):
+    """What an administrator sees of a project: metadata, never content."""
+    created_at: int
+    # The project the legacy `/api/v1/<route>` form answers for.
+    default: bool
+    id: str
+    last_activity: _t.Optional[int]
+    last_backup_at: _t.Optional[int]
+    # The project's storage quota in bytes.
+    max_bytes: int
+    name: str
+    # The usernames of the project's active owners.
+    owners: _t.List[str]
+    # 0 under 90% of the quota, 1 at or over 90%, 2 at the quota (recording and writes stopped).
+    quota_level: int
+    # Bytes the project's file takes (cached when it was last open).
+    size_bytes: int
+    # `active`, `archived`, `suspended`, `deleting` or `deleted` (in the trash).
+    state: str
+
+
 class AiScan(TypedDict):
     # The agent acting for this scan (`agent:ai-scan-<id>`).
     actor: str
@@ -3332,6 +3353,45 @@ class ProbesQuery(TypedDict, total=False):
     limit: _t.Optional[int]
 
 
+class ProjectArchiveBody(TypedDict):
+    # Must be `true`: archiving stops the project's schedules and closes it for everyone until it is unarchived.
+    confirm: bool
+
+
+class _ProjectCreateBodyRequired(TypedDict):
+    # The project's display name (1 to 120 characters).
+    name: str
+    # The rules of engagement (YAML) the project starts with. Required: a project without them has no scope, and
+    # nothing may be sent. It needs at least one `include`.
+    roe: str
+
+
+class ProjectCreateBody(_ProjectCreateBodyRequired, total=False):
+    # The project's storage quota in bytes; the server's default (10 GiB) when left out.
+    max_bytes: _t.Optional[int]
+    # The username of the project's first owner; an administrator who leaves it out owns the project themselves.
+    owner: _t.Optional[str]
+
+
+class ProjectDeleteBody(TypedDict):
+    # The project's name, typed to confirm.
+    confirm_name: str
+
+
+class ProjectQuotaBody(TypedDict):
+    # The new storage quota in bytes (more than zero).
+    max_bytes: int
+
+
+class ProjectRenameBody(TypedDict):
+    name: str
+
+
+class ProjectSuspendBody(TypedDict, total=False):
+    # Why (it goes into the security log and the project's chain).
+    reason: _t.Optional[str]
+
+
 class ProjectView(TypedDict):
     """What `GET /projects` says about a project."""
     # The project the legacy `/api/v1/<route>` form answers for.
@@ -3340,6 +3400,8 @@ class ProjectView(TypedDict):
     # The id to use in `/api/v1/projects/{project_id}/...`.
     id: str
     last_activity: _t.Optional[int]
+    # The size the project's file may reach (its storage quota, in bytes); 0 when there is none (single-user mode).
+    max_bytes: int
     # The engagement's name, or the file's name.
     name: str
     # The caller's role on it: `owner`, `tester` or `viewer`.

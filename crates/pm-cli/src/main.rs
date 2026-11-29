@@ -1475,6 +1475,127 @@ enum ServerProjectAction {
         #[arg(long)]
         json: bool,
     },
+    /// Archive a project: the server closes it and does not open it (its schedules stop) until it is unarchived.
+    Archive {
+        id: String,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Make an archived project active again.
+    Unarchive {
+        id: String,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Suspend a project for an incident: the server closes it and will not open it; its members get the uniform 404.
+    Suspend {
+        id: String,
+        /// Why (it goes into the security log and the project's chain).
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Lift a suspension: the project returns to the state it was in.
+    Unsuspend {
+        id: String,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Delete a project: a last backup, the deletion record in the security log with the chain's last head, its
+    /// members, tokens, invites and trust removed, its directory moved to the trash for `trash_days` (restore it
+    /// with `restore --trash`); when the trash expires it and every backup of the project are removed.
+    Delete {
+        id: String,
+        /// Say that you mean it.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Bring a project back at the console: from a backup (the newest, or `--backup NAME`; the project must be
+    /// suspended or archived, so that nothing has its file open), or out of the trash (`--trash --owner USERNAME`).
+    Restore {
+        id: String,
+        /// A file name from `backups ID`. Default: the newest.
+        #[arg(long)]
+        backup: Option<String>,
+        /// Restore a deleted project from the trash instead.
+        #[arg(long)]
+        trash: bool,
+        /// With `--trash`: the account that becomes the project's owner (its members went with the delete).
+        #[arg(long)]
+        owner: Option<String>,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// List a project's backups, oldest first.
+    Backups {
+        id: String,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Take a backup of a project now (a consistent copy; the newest `backup_keep` are kept).
+    Backup {
+        id: String,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Remove a deleted project's trash and backups now instead of when `trash_days` is over.
+    Purge {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Set a project's storage quota in bytes (default 10 GiB). At 100% recording and writes stop; reads and deletes work.
+    Quota {
+        id: String,
+        bytes: i64,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Make an account an owner of a project that has none (every owner removed or disabled). Audited.
+    SetOwner {
+        id: String,
+        /// The account's username.
+        owner: String,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+    /// Show the project host's limits, or change the ones given (`server.db` setting `project_limits`; they apply the
+    /// next time the server starts).
+    Limits {
+        #[arg(long)]
+        backup_keep: Option<usize>,
+        #[arg(long)]
+        trash_days: Option<u64>,
+        /// Recording and writes stop in every project while the disk has less free space than this many bytes.
+        #[arg(long)]
+        free_disk_watermark: Option<u64>,
+        #[arg(long)]
+        max_running_scans: Option<usize>,
+        #[arg(long)]
+        max_running_scans_total: Option<usize>,
+        #[arg(long)]
+        max_outbound_connections: Option<usize>,
+        #[arg(long)]
+        max_projects: Option<usize>,
+        /// The quota a new project gets, in bytes.
+        #[arg(long)]
+        default_max_bytes: Option<i64>,
+        #[command(flatten)]
+        home: ServerHomeArg,
+    },
+}
+
+/// Where the server's files are, for the console commands that act on them.
+#[derive(clap::Args)]
+struct ServerHomeArg {
+    /// The server home that holds server.db and server.key. Default: <home>/server
+    #[arg(long = "server-home", env = "PROXYMIND_SERVER_HOME")]
+    server_home: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -2035,6 +2156,8 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
     // server.key: created 0600, refused when other users can read it.
     let key = pm_accounts::ServerKey::load_or_create(&server_home.join("server.key"))?;
     let accounts = Arc::new(pm_accounts::Accounts::open(&server_home.join("server.db"), key)?);
+    // The one-time hash that makes an unknown user cost what a known one does: before the first request, not during it.
+    accounts.warm_up();
 
     // The install's home folder is read for one thing only: the trust record a server that served one project before
     // kept there, which moves into `server.db` when that project is registered (ADR-0023 step 3). Nothing is written
@@ -2056,6 +2179,12 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
     host_cfg.checkpoint_every = Some(std::time::Duration::from_secs(3600));
     // The proxy here is loopback only (checked above), and belongs to the default project.
     host_cfg.proxy = a.proxy.map(|listen| pm_api::host::DefaultProxy { listen, http2: !a.no_http2 });
+    if (host_cfg.free_disk)(&server_home).is_none() {
+        eprintln!(
+            "The free disk space cannot be read here (no `df`): the free-disk watermark is not enforced, and the \
+             per-project quotas are."
+        );
+    }
     let host = pm_api::ProjectHost::new(accounts.clone(), host_cfg);
 
     // Hosted mode and the egress floor (ADR-0023, F-23) come before any project opens or anything connects: a
@@ -2090,6 +2219,9 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
         floor.networks().len(),
         floor.own_addresses().len()
     );
+    // What a stop left half done (a deletion, an expired trash), the disk watermark and overdue backups, before any
+    // project opens.
+    host.recover().await;
 
     // `--project FILE` registers that file in place, under the id it has, as the default project when there is none:
     // memberships, tokens and trust filed under that id carry over.
@@ -2180,6 +2312,10 @@ fn console_accounts(home: &std::path::Path) -> Result<pm_accounts::Accounts> {
 /// `proxymind server project create|list`.
 fn server_project_command(cli: &Cli, action: &ServerProjectAction) -> Result<()> {
     match action {
+        ServerProjectAction::Create { .. } | ServerProjectAction::List { .. } => {}
+        other => return server_project_lifecycle(cli, other),
+    }
+    match action {
         ServerProjectAction::Create { name, owner, roe, server_home } => {
             let home = server_home_dir(cli, server_home.as_deref())?;
             let accounts = console_accounts(&home)?;
@@ -2219,6 +2355,8 @@ fn server_project_command(cli: &Cli, action: &ServerProjectAction) -> Result<()>
                             "id": p.id, "name": p.name, "state": p.state, "path_kind": p.path_kind.as_str(),
                             "path": p.path, "size_bytes": p.size_bytes, "exchange_count": p.exchange_count,
                             "last_activity": p.last_activity, "resident": p.resident,
+                            "max_bytes": p.max_bytes, "quota_level": p.quota_level,
+                            "last_backup_at": p.last_backup_at, "trash_dir": p.trash_dir,
                             "default": default.as_deref() == Some(p.id.as_str()), "owners": owners,
                         })
                     })
@@ -2245,6 +2383,200 @@ fn server_project_command(cli: &Cli, action: &ServerProjectAction) -> Result<()>
                 out!("(* is the default project, which the legacy /api/v1/<route> paths mean)");
             }
         }
+        _ => unreachable!("the other actions are handled above"),
+    }
+    Ok(())
+}
+
+/// The console's view of the lifecycle files: the catalogue, the server home and the limits.
+fn console_lifecycle(
+    cli: &Cli,
+    home: &ServerHomeArg,
+) -> Result<(pm_api::lifecycle::Lifecycle, Arc<pm_accounts::Accounts>)> {
+    let dir = server_home_dir(cli, home.server_home.as_deref())?;
+    let accounts = Arc::new(console_accounts(&dir)?);
+    let limits = accounts.host_limits()?;
+    Ok((pm_api::lifecycle::Lifecycle::new(accounts.clone(), dir, limits), accounts))
+}
+
+/// The console's `archive`, `unarchive`, `suspend`, `unsuspend`, `delete`, `restore`, `backups`, `backup`, `purge`,
+/// `quota`, `set-owner` and `limits`. A running server finds a change of state at its next maintenance pass (a
+/// minute at most) and closes the project then.
+fn server_project_lifecycle(cli: &Cli, action: &ServerProjectAction) -> Result<()> {
+    use pm_accounts::CONSOLE;
+    let note = "A running server takes the change within a minute.";
+    match action {
+        ServerProjectAction::Archive { id, home } => {
+            let (lc, acc) = console_lifecycle(cli, home)?;
+            let p = acc.archive_project(CONSOLE, id)?;
+            drop(lc);
+            out!("Archived {} \"{}\". {note}", p.id, p.name);
+        }
+        ServerProjectAction::Unarchive { id, home } => {
+            let (_, acc) = console_lifecycle(cli, home)?;
+            let p = acc.unarchive_project(CONSOLE, id)?;
+            out!("{} \"{}\" is active again.", p.id, p.name);
+        }
+        ServerProjectAction::Suspend { id, reason, home } => {
+            let (_, acc) = console_lifecycle(cli, home)?;
+            let p = acc.suspend_project(CONSOLE, id, reason)?;
+            out!("Suspended {} \"{}\". {note}", p.id, p.name);
+        }
+        ServerProjectAction::Unsuspend { id, home } => {
+            let (_, acc) = console_lifecycle(cli, home)?;
+            let p = acc.unsuspend_project(CONSOLE, id)?;
+            out!("{} \"{}\" is {} again.", p.id, p.name, p.state);
+        }
+        ServerProjectAction::Delete { id, yes, home } => {
+            anyhow::ensure!(*yes, "this deletes the project (it stays in the trash for a while): add --yes");
+            let (lc, acc) = console_lifecycle(cli, home)?;
+            acc.begin_delete_project(CONSOLE, id, None)?;
+            // A running server has the project open for up to a minute; its own pass finds `deleting` rows too, and
+            // each step is safe to run twice.
+            let done = lc.finish_delete(id, now_ms()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            match done {
+                Some(d) => {
+                    out!("Deleted {id}. Its files are in {} for {} days.", d.trash_dir.display(), lc.limits.trash_days);
+                    out!(
+                        "The security log has the record (last chain head {}, {} bytes). Restore it with: \
+                         proxymind server project restore {id} --trash --owner USERNAME",
+                        d.head
+                            .as_ref()
+                            .map_or("none".to_string(), |(n, h)| format!("{} at record {n}", &h[..16.min(h.len())])),
+                        d.bytes
+                    );
+                }
+                None => out!("Deleting {id} is under way; the next server start finishes it."),
+            }
+        }
+        ServerProjectAction::Restore { id, backup, trash, owner, home } => {
+            let (lc, acc) = console_lifecycle(cli, home)?;
+            if *trash {
+                let owner =
+                    owner.as_deref().context("--trash needs --owner USERNAME: its members went with the delete")?;
+                let user = acc.get_user_by_username(owner)?.with_context(|| format!("no account named {owner:?}"))?;
+                let p = lc.restore_from_trash(id, &user.id).map_err(|e| anyhow::anyhow!("{e}"))?;
+                out!("Restored {} \"{}\" from the trash; {owner} is its owner.", p.id, p.name);
+                out!(
+                    "Its trust record went with the delete: an owner confirms its settings before scheduled work runs."
+                );
+            } else {
+                let from = lc.restore_backup(id, backup.as_deref(), now_ms()).map_err(|e| anyhow::anyhow!("{e}"))?;
+                out!("Restored {id} from {}.", from.display());
+                out!(
+                    "The file it replaced is kept among its backups (`*-replaced.pmproj`). Unsuspend or unarchive it to use it."
+                );
+            }
+        }
+        ServerProjectAction::Backups { id, home } => {
+            let (lc, _) = console_lifecycle(cli, home)?;
+            let list = lc.list_backups(id);
+            if list.is_empty() {
+                out!("No backups of {id}.");
+            }
+            for b in list {
+                let bytes = std::fs::metadata(&b).map(|m| m.len()).unwrap_or(0);
+                out!("{}  {bytes} bytes", b.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            }
+        }
+        ServerProjectAction::Backup { id, home } => {
+            let (lc, acc) = console_lifecycle(cli, home)?;
+            let row = acc.get_project(id)?.context("no such project")?;
+            let b = lc.backup(&row, now_ms()).map_err(|e| anyhow::anyhow!("{e}"))?;
+            out!("Backup written: {}", b.display());
+        }
+        ServerProjectAction::Purge { id, yes, home } => {
+            anyhow::ensure!(*yes, "this removes the project's trash and every backup for good: add --yes");
+            let (lc, acc) = console_lifecycle(cli, home)?;
+            let row = acc.get_project(id)?.context("no such project")?;
+            lc.purge(&row).map_err(|e| anyhow::anyhow!("{e}"))?;
+            out!("Purged {id}: its trash and backups are gone.");
+        }
+        ServerProjectAction::Quota { id, bytes, home } => {
+            let (_, acc) = console_lifecycle(cli, home)?;
+            let p = acc.set_project_max_bytes(CONSOLE, id, *bytes)?;
+            out!(
+                "{} \"{}\" may hold {} bytes. A running server applies it within a minute.",
+                p.id,
+                p.name,
+                p.max_bytes
+            );
+        }
+        ServerProjectAction::SetOwner { id, owner, home } => {
+            let (_, acc) = console_lifecycle(cli, home)?;
+            let user = acc.get_user_by_username(owner)?.with_context(|| format!("no account named {owner:?}"))?;
+            acc.assign_owner(id, &user.id)?;
+            out!("{owner} is now an owner of {id}.");
+        }
+        ServerProjectAction::Limits {
+            backup_keep,
+            trash_days,
+            free_disk_watermark,
+            max_running_scans,
+            max_running_scans_total,
+            max_outbound_connections,
+            max_projects,
+            default_max_bytes,
+            home,
+        } => {
+            let (_, acc) = console_lifecycle(cli, home)?;
+            let mut l = acc.host_limits()?;
+            let before = l.clone();
+            if let Some(n) = backup_keep {
+                l.backup_keep = (*n).max(1);
+            }
+            if let Some(n) = trash_days {
+                l.trash_days = *n;
+            }
+            if let Some(n) = free_disk_watermark {
+                l.free_disk_watermark = *n;
+            }
+            if let Some(n) = max_running_scans {
+                l.max_running_scans = (*n).max(1);
+            }
+            if let Some(n) = max_running_scans_total {
+                l.max_running_scans_total = (*n).max(1);
+            }
+            if let Some(n) = max_outbound_connections {
+                l.max_outbound_connections = (*n).max(1);
+            }
+            if let Some(n) = max_projects {
+                l.max_projects = (*n).max(1);
+            }
+            if let Some(n) = default_max_bytes.filter(|n| *n > 0) {
+                l.default_max_bytes = n;
+            }
+            if l != before {
+                acc.set_host_limits(CONSOLE, &l)?;
+                out!("Saved. They apply the next time the server starts.");
+            }
+            out!(
+                "max_open_projects {}  idle_close_secs {}  max_inflight_requests {}  max_event_streams {}",
+                l.max_open_projects,
+                l.idle_close_secs,
+                l.max_inflight_requests,
+                l.max_event_streams
+            );
+            out!(
+                "max_running_scans {}  max_running_scans_total {}  max_outbound_connections {}",
+                l.max_running_scans,
+                l.max_running_scans_total,
+                l.max_outbound_connections
+            );
+            out!(
+                "backup_keep {}  backup_interval_secs {}  trash_days {}",
+                l.backup_keep,
+                l.backup_interval_secs,
+                l.trash_days
+            );
+            out!(
+                "free_disk_watermark {}  max_projects {}  default_max_bytes {}",
+                l.free_disk_watermark,
+                l.max_projects,
+                l.default_max_bytes
+            );
+        }
+        ServerProjectAction::Create { .. } | ServerProjectAction::List { .. } => unreachable!("handled by the caller"),
     }
     Ok(())
 }

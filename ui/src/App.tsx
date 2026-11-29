@@ -40,6 +40,7 @@ import Evidence from "./pages/Evidence";
 import Streams from "./pages/Streams";
 import Workflows from "./pages/Workflows";
 import Account, { Admin } from "./pages/Account";
+import Projects from "./pages/Projects";
 import { useAuth } from "./authparts";
 
 interface Group {
@@ -96,14 +97,18 @@ function accountGroup(admin: boolean): Group {
     label: "Account",
     icon: "authz",
     section: "Account",
-    pages: [{ id: "account", label: "My account" }, ...(admin ? [{ id: "admin" as Page, label: "Users & invites" }] : [])],
+    pages: [
+      { id: "account", label: "My account" },
+      { id: "projects" as Page, label: "Projects" },
+      ...(admin ? [{ id: "admin" as Page, label: "Users & invites" }] : []),
+    ],
   };
 }
 
 /** What a viewer's role reaches (docs/access.md): reading. The server is the authority; this only avoids dead pages. */
 const VIEWER_PAGES = new Set<Page>([
   "overview", "search", "findings", "evidence", "issues", "scans", "sitemap", "model", "engagement", "history",
-  "wshistory", "streams", "library", "about", "tools", "account",
+  "wshistory", "streams", "library", "about", "tools", "account", "projects",
 ]);
 
 const groupOf = (groups: Group[], p: Page) => groups.find((g) => g.pages.some((x) => x.id === p)) ?? GROUPS[2];
@@ -287,6 +292,7 @@ export default function App() {
     aiscan: AiScan,
     account: Account,
     admin: Admin,
+    projects: Projects,
   }[route.page];
 
   const group = groupOf(groups, route.page);

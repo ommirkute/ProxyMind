@@ -231,6 +231,13 @@ async fn rest_rows(server: &Server) -> Vec<(String, [bool; 6])> {
             ("PUT", "/api/v1/update") => Some(json!({ "enabled": false })),
             ("PUT", "/api/v1/auth/settings/egress") => Some(json!({})),
             ("POST", "/api/v1/tokens") => Some(json!({ "kind": "agent", "name": "matrix-made" })),
+            // The lifecycle (ADR-0023 step 4): bodies that parse and are then refused (rules that are not YAML, an empty
+            // name, no confirmation), so the role decides and no project is made, renamed, archived or deleted.
+            ("POST", "/api/v1/projects") => Some(json!({ "name": "matrix", "roe": "not: [valid" })),
+            ("PATCH", "/api/v1/project") => Some(json!({ "name": "" })),
+            ("POST", "/api/v1/project/archive") => Some(json!({ "confirm": false })),
+            ("DELETE", "/api/v1/project") => Some(json!({ "confirm_name": "" })),
+            ("PUT", "/api/v1/admin/projects/{id}/quota") => Some(json!({ "max_bytes": 1 })),
             // A body that parses and then fails validation (the issuer), so the role is what decides and nothing is made.
             ("POST" | "PUT", "/api/v1/auth/oidc/providers" | "/api/v1/auth/oidc/providers/{id}") => {
                 Some(json!({ "name": "matrix", "issuer": "not a url", "client_id": "matrix" }))

@@ -111,7 +111,9 @@ pub struct Accounts {
     pub(crate) cfg: Config,
     clock: Arc<dyn Clock>,
     gate: Gate,
-    pub(crate) dummy_hash: String,
+    /// A hash of a random password at the current cost, verified when the user does not exist. Made on first use (or by
+    /// [`Accounts::warm_up`]), so a console command that never signs anyone in does not pay for it.
+    dummy_hash: std::sync::OnceLock<String>,
     dummy_verifications: AtomicU64,
     pub(crate) token_uses: crate::token::UseTracker,
     /// Open passkey ceremonies (challenge issued, response not yet seen). In memory on purpose: a challenge lives
@@ -166,8 +168,6 @@ impl Accounts {
             decoy: mac(KeyPurpose::PasskeyDecoy),
         };
         let gate = Gate::new(cfg.hash_slots, cfg.hash_queue);
-        // A hash of a random password at the current cost, verified when the user does not exist.
-        let dummy_hash = password::hash(&hex(&random::<16>()?), cfg.argon2)?;
         let accounts = Self {
             conn: Mutex::new(conn),
             keys,
@@ -175,7 +175,7 @@ impl Accounts {
             cfg,
             clock,
             gate,
-            dummy_hash,
+            dummy_hash: std::sync::OnceLock::new(),
             dummy_verifications: AtomicU64::new(0),
             token_uses: Default::default(),
             ceremonies: Default::default(),
@@ -189,6 +189,20 @@ impl Accounts {
     /// `KeyPurpose::ApiToken` for tokens).
     pub fn server_key(&self) -> &ServerKey {
         &self.server_key
+    }
+
+    /// The hash an unknown user is checked against (see the field).
+    pub(crate) fn dummy_hash(&self) -> &str {
+        self.dummy_hash.get_or_init(|| {
+            random::<16>().ok().and_then(|r| password::hash(&hex(&r), self.cfg.argon2).ok()).unwrap_or_default()
+        })
+    }
+
+    /// Makes the one-time work a first sign-in would otherwise pay for (the dummy hash that gives an unknown user the
+    /// same cost as a known one), so that a server does not answer its first unknown user measurably slower. `serve`
+    /// calls it at start; console commands do not.
+    pub fn warm_up(&self) {
+        let _ = self.dummy_hash();
     }
 
     pub(crate) fn now(&self) -> i64 {
@@ -236,7 +250,7 @@ impl Accounts {
             None => {
                 self.dummy_verifications.fetch_add(1, Ordering::SeqCst);
                 // The result is discarded: the dummy is of a random password and must never "succeed".
-                let _ = password::verify(&self.dummy_hash, password);
+                let _ = password::verify(self.dummy_hash(), password);
                 false
             }
         }

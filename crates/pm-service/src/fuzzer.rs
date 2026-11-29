@@ -239,6 +239,15 @@ fn invalid(e: impl ToString) -> ServiceError {
 
 impl Service {
     /// Is any attack running or paused (a paused one resumes by itself when asked, and holds the project)?
+    /// Asks every running or paused attack to stop.
+    pub(crate) fn cancel_all_attacks(&self) {
+        for a in self.attacks.lock().iter() {
+            if matches!(a.state.lock().status, AttackStatus::Running | AttackStatus::Paused) {
+                a.cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub(crate) fn any_attack_running(&self) -> bool {
         self.attacks
             .lock()

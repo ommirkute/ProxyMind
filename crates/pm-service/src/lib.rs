@@ -111,6 +111,7 @@ pub use graphql::{GraphQlImportRequest, GraphQlImportResult, GraphQlOperation};
 pub use group::{GroupItem, GroupItemResult, GroupMode, GroupRequest, GroupResult, MAX_GROUP};
 pub use hidden_paths::JsSweep;
 pub use history::{ExchangePage, UI_STATE_MAX};
+pub use hosted::{RunAsCheck, Slot, SlotPool, StorageState};
 pub use identity::{IdentityCheck, IdentityInfo};
 pub use integration_payload::{
     WEBHOOK_VERSION, WebhookCount, WebhookData, WebhookFinding, WebhookIssue, WebhookLink, WebhookPayload,
@@ -208,8 +209,21 @@ pub enum ServiceError {
     Forbidden(String),
     #[error("not found: {0}")]
     NotFound(String),
+    /// The project's file cannot grow: its storage quota is reached, or the server's disk is below its watermark
+    /// (ADR-0023). Recording and writes stop; reads and deletes still work. The API answers `507`.
+    #[error(
+        "this project has no room to store more: its storage quota is reached or the server's disk is nearly full \
+         (reads and deletes still work; ask a server administrator to raise the quota, or delete data)"
+    )]
+    StorageFull,
     #[error("{0:#}")]
-    Store(#[from] anyhow::Error),
+    Store(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ServiceError {
+    fn from(e: anyhow::Error) -> Self {
+        if pm_store::is_storage_full(&e) { Self::StorageFull } else { Self::Store(e) }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ServiceError>;
@@ -255,6 +269,8 @@ pub struct Service {
     proxy_info: std::sync::OnceLock<browser::ProxyInfo>,
     /// Recent crawl-and-audit tasks.
     scan_tasks: parking_lot::Mutex<Vec<std::sync::Arc<scan_task::ScanTask>>>,
+    /// Caps a project host puts on this project (scan tasks, outbound connections); none in single-user mode.
+    limits: std::sync::Arc<hosted::HostedLimits>,
     /// Extra proxy listeners, when this process runs the proxy (cleared by [`Service::shutdown`]: they hold the proxy,
     /// and the proxy holds the recorder's queue).
     listeners: parking_lot::RwLock<Option<std::sync::Arc<pm_proxy::Listeners>>>,
@@ -402,6 +418,8 @@ fn start_text_indexer(handle: &std::sync::Arc<StoreHandle>, file_project: bool) 
                 };
                 match step() {
                     Ok(()) => CYCLE,
+                    // A project whose file cannot grow (its quota, a low disk) cannot index either: wait quietly.
+                    Err(e) if pm_store::is_storage_full(&e) => std::time::Duration::from_secs(10),
                     Err(e) => {
                         tracing::warn!("full-text indexing failed (will retry): {e:#}");
                         std::time::Duration::from_secs(2)
@@ -488,8 +506,10 @@ impl Service {
         // the integration, assistant and OIDC senders too): it reads the policy's floor each time, and does nothing
         // until a server sets one.
         let policy = std::sync::Arc::new(policy);
-        egress::attach(sender.network(), &policy);
+        let hosted_limits = std::sync::Arc::new(hosted::HostedLimits::default());
+        egress::attach(sender.network(), &policy, &hosted_limits);
         let svc = Self {
+            limits: hosted_limits,
             limiter: RateLimiter::new(limits.max_rps_per_host, limits.max_concurrency),
             policy,
             store,

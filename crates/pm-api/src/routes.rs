@@ -37,6 +37,10 @@ use crate::auth_api::{
     auth_user_disable, auth_user_enable, auth_user_reset_second_factor, auth_users,
 };
 use crate::egress_api::{egress_get, egress_set};
+use crate::lifecycle_api::{
+    admin_project_quota, admin_project_suspend, admin_project_unsuspend, admin_projects, project_archive,
+    project_delete, project_rename, project_unarchive, projects_create,
+};
 use crate::mcp_api::{MCP_BODY_LIMIT, mcp_endpoint};
 use crate::oidc_api::{
     oidc_callback, oidc_identities, oidc_identity_remove, oidc_invite, oidc_link, oidc_provider_create,
@@ -79,6 +83,7 @@ fn service_status(e: &ServiceError) -> StatusCode {
         ServiceError::Invalid(_) => StatusCode::BAD_REQUEST,
         ServiceError::Forbidden(_) => StatusCode::FORBIDDEN,
         ServiceError::Approval(_) | ServiceError::ApprovalMismatch(_) => StatusCode::CONFLICT,
+        ServiceError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
         ServiceError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -92,7 +97,12 @@ impl IntoResponse for ApiError {
             Self::Assistant(e @ A::Setup(_)) => (StatusCode::BAD_REQUEST, e.to_string()),
             Self::Assistant(e) => (StatusCode::BAD_GATEWAY, e.to_string()),
         };
-        (status, Json(json!({ "error": msg }))).into_response()
+        let body = if status == StatusCode::INSUFFICIENT_STORAGE {
+            json!({ "error": msg, "code": "storage_quota" })
+        } else {
+            json!({ "error": msg })
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -294,6 +304,11 @@ pub fn project_api() -> Router<AppState> {
         .route("/integrations/{name}/test", post(integration_test))
         .route("/integrations/{name}/deliveries", get(integration_deliveries))
         .route("/project/trust", get(project_trust).post(project_trust_confirm))
+        // The project's own life (ADR-0023 step 4): its owner renames, archives, unarchives and deletes it.
+        // Unarchive and delete work on a project that is not open (`ProjectRef`, `project::CLOSED_ROUTES`).
+        .route("/project", axum::routing::patch(project_rename).delete(project_delete))
+        .route("/project/archive", post(project_archive))
+        .route("/project/unarchive", post(project_unarchive))
         .route("/findings/{id}/issue", post(finding_issue))
         .route("/assistant", get(assistant_state))
         .route("/assistant/config", axum::routing::put(assistant_config))
@@ -329,7 +344,12 @@ pub fn project_api() -> Router<AppState> {
 /// says the same of a concrete path.
 pub fn server_api() -> Router<AppState> {
     Router::new()
-        .route("/projects", get(projects_list))
+        .route("/projects", get(projects_list).post(projects_create))
+        // A server administrator's view of the projects and what only they may do (ADR-0023): metadata, never content.
+        .route("/admin/projects", get(admin_projects))
+        .route("/admin/projects/{id}/suspend", post(admin_project_suspend))
+        .route("/admin/projects/{id}/unsuspend", post(admin_project_unsuspend))
+        .route("/admin/projects/{id}/quota", axum::routing::put(admin_project_quota))
         // Server mode (ADR-0022 step 4): accounts and sessions.
         .route("/auth/state", get(auth_state))
         .route("/auth/setup", post(auth_setup).layer(axum::extract::DefaultBodyLimit::max(AUTH_BODY_LIMIT)))
@@ -713,6 +733,10 @@ impl EventStream {
             };
             return tokio::task::spawn_blocking(move || store.is_live(&t)).await.is_ok_and(|r| r.unwrap_or(false));
         };
+        // A project that is archived, suspended or deleted ends its streams, whoever is watching.
+        if self.p.retired() {
+            return false;
+        }
         match crate::server_mode::still_valid(&sm, me).await {
             Some(role) => {
                 let mut p = me.principal();

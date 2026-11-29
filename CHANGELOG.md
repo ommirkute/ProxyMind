@@ -7,6 +7,15 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Project lifecycle, quotas and backups** (ADR-0023 step 4; threat model F-25 closed for its limits, F-28 mitigated). Server administrators create
+  projects (UI, `POST /projects`, console) and see every project's metadata (`GET /admin/projects`); owners rename, archive, unarchive and delete
+  theirs (new Projects page; fresh sign-in; delete goes to a 7-day trash with a security-log record holding the chain's last head, and trash expiry
+  removes the backups with it); administrators suspend and set quotas. Per-project size quota (10 GiB; `507 storage_quota` at the limit, reads and
+  deletes keep working, 90% and 100% notices), a free-disk watermark, daily backups kept by count (also before a migration and a delete), restore
+  at the console only, caps on running scans and outbound connections, and scheduled work skipped when the person who vouched left the project.
+  New console commands `proxymind server project archive|unarchive|suspend|unsuspend|delete|restore|backups|backup|purge|quota|set-owner|limits`;
+  new `Perm` entries `ProjectsCreate`, `ProjectArchive`, `ProjectDelete`. Fixed: a `Sender` made by `Sender::new` did not enforce the egress
+  handle attached to its own network at connect time. Console commands no longer pay for the sign-in dummy hash.
 - **A catalogue of projects and a host that serves several** (ADR-0023 step 3; threat model F-25 and F-26, mitigated). One
   `proxymind serve --accounts` process now serves many projects: `server.db` has a `projects` table and a `project_trust` table
   (F-2's records, no longer `project-trust.json`), a managed project lives in `projects/<id>/project.pmproj` with its own `home/`

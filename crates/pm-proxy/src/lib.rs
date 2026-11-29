@@ -79,6 +79,11 @@ struct RecorderStats {
     batches: std::sync::atomic::AtomicU64,
     /// Records that could not be queued because the writer thread is gone.
     lost: std::sync::atomic::AtomicU64,
+    /// Records dropped because the project's file cannot grow (its storage quota, or a disk below the server's
+    /// watermark: ADR-0023). Reads and deletes still work; recording resumes by itself when room is made.
+    dropped_full: std::sync::atomic::AtomicU64,
+    /// Set while a full-storage episode has been logged, so the log gets one line, not one per record.
+    full_logged: std::sync::atomic::AtomicBool,
 }
 
 /// Decides whether an exchange goes into history (e.g. in scope only).
@@ -174,7 +179,7 @@ impl Recorder {
                         .iter()
                         .filter_map(|r| if let Record::Flush(a) = r { Some(a.clone()) } else { None })
                         .collect();
-                    write_batch(&handle, &mut ids, &mut stream_ids, std::mem::take(&mut batch));
+                    write_batch(&handle, &st, &mut ids, &mut stream_ids, std::mem::take(&mut batch));
                     for a in acks {
                         let _ = a.send(());
                     }
@@ -211,6 +216,11 @@ impl Recorder {
     /// Records that could not be queued because the writer thread has exited (it panicked). Zero in normal use.
     pub fn lost_records(&self) -> u64 {
         self.stats.lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records dropped because the project is at its storage quota (or the server's disk is below its watermark).
+    pub fn dropped_for_storage(&self) -> u64 {
+        self.stats.dropped_full.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Queues a record, waiting while the queue is full (never dropping for load). Fails only when the writer
@@ -260,6 +270,7 @@ impl Recorder {
 /// exchange it follows (in this batch or an earlier one).
 fn write_batch(
     handle: &StoreHandle,
+    stats: &RecorderStats,
     ids: &mut std::collections::HashMap<u64, i64>,
     stream_ids: &mut std::collections::HashMap<u64, i64>,
     records: Vec<Record>,
@@ -300,7 +311,19 @@ fn write_batch(
     }
     let mut row_ids: Vec<Option<i64>> = vec![None; exchanges.len()];
     match handle.write(|s| s.insert_batch(&exchanges, &ws)) {
-        Ok(new_ids) => row_ids = new_ids.into_iter().map(Some).collect(),
+        Ok(new_ids) => {
+            row_ids = new_ids.into_iter().map(Some).collect();
+            stats.full_logged.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        // A project whose file cannot grow: drop what was queued, count it, and say so once. The records are not
+        // retried one by one (each would fail the same way) and recording resumes when room is made.
+        Err(e) if pm_store::is_storage_full(&e) => {
+            let n = (exchanges.len() + ws.len()) as u64;
+            stats.dropped_full.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            if !stats.full_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!("the project's storage is full: traffic is not being recorded until room is made");
+            }
+        }
         Err(e) if exchanges.len() + ws.len() <= 1 => tracing::error!(error = %e, "failed to record traffic"),
         Err(e) => {
             // Nothing was stored (one transaction). Find the bad record by writing one at a time.

@@ -632,7 +632,7 @@ fn a_flood_of_sign_ins_is_refused_when_the_hash_queue_is_full() {
 fn the_dummy_hash_never_logs_anyone_in() {
     let e = env();
     bootstrap(&e);
-    let dummy = e.acc.dummy_hash.clone();
+    let dummy = e.acc.dummy_hash().to_string();
     assert!(dummy.starts_with("$argon2id$"));
     // Whatever the dummy was hashed from, a guess of any user's name or the usual passwords is not it.
     assert!(!e.acc.verify_password(None, PW).unwrap());
@@ -1826,3 +1826,4 @@ mod tokens {
 }
 
 mod catalogue;
+mod lifecycle;
