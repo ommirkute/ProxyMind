@@ -1,7 +1,7 @@
 # ADR-0023: Project server: many projects in one process, each with its own scope, rules and state
 
-**Status:** Proposed (2026-11-28; roadmap work package 3.3). Nothing here is built. The owner's answers to the open
-questions at the end decide what is built. Finding ids (F-1, F-2…) refer to `docs/threat-model.md`; findings this ADR
+**Status:** Accepted (2026-11-29; roadmap work package 3.3). The owner took the recommended answer to every
+open question at the end. Proposed 2026-11-28. Finding ids (F-1, F-2…) refer to `docs/threat-model.md`; findings this ADR
 opens are numbered F-23 onward and go into the threat model when the ADR is accepted.
 
 ## Context
@@ -428,7 +428,7 @@ add: no mutable `static` outside an allow-list; every handler takes `ProjectCtx`
 `pm-service` is built from the install home in hosted mode.
 
 ## Open questions for the owner
-Each has a recommended answer; unanswered questions take the recommendation.
+Answered 2026-11-29: the owner took the recommended answer to every question below.
 
 1. **Who creates projects?** A server admin only, who names the first owner (recommended); or users with a flag; or any
    user. And may the admin see project names and sizes in `/admin/projects` (recommended: yes, never content)?

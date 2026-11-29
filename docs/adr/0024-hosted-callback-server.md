@@ -1,7 +1,7 @@
 # ADR-0024: Hosted callback server: a self-hostable OAST server with per-project ids and tokens
 
-**Status:** Proposed (2026-11-28; roadmap work package 3.6). Nothing here is built. The owner's answers to the open
-questions at the end decide what is built. Finding ids (F-1, F-2…) refer to `docs/threat-model.md`; ADR-0023 opens F-23
+**Status:** Accepted (2026-11-29; roadmap work package 3.6). The owner took the recommended answer to every
+open question at the end. Proposed 2026-11-28. Finding ids (F-1, F-2…) refer to `docs/threat-model.md`; ADR-0023 opens F-23
 to F-28, so findings this ADR opens are numbered F-29 onward and go into the threat model when the ADR is accepted.
 
 ## Context
@@ -362,7 +362,7 @@ caller, against every API route and listener, expectation committed in the test;
 and `pm-store` imports, of `unsafe` and of outbound SMTP.
 
 ## Open questions for the owner
-Each has a recommended answer; unanswered questions take the recommendation.
+Answered 2026-11-29: the owner took the recommended answer to every question below.
 
 1. **Shape.** A separate process, `proxymind oast-host`, in a new crate `pm-oastd`, with lab mode (`oast-server`) kept as is (recommended); or listeners inside `proxymind serve`.
 2. **Ids.** Client-derived keyed ids, 32 base32 characters with 128 secret bits, dropped by the server unless the MAC verifies (recommended); or server-minted ids in batches (simpler to audit, needs a
