@@ -627,6 +627,44 @@ proxymind server project limits [--backup-keep N --trash-days N --free-disk-wate
 **Scheduled work and membership.** A schedule or workflow trigger runs as the person who vouched for the project; at fire time that person
 must still be an active member with at least the tester role, or the run is skipped with a note on the schedule and a `project` event.
 
+## Export, sealed export and seal at rest
+
+ADR-0023 step 5. A project's **owner** (a person, never a token; a tester gets HAR, cURL, the evidence pack and the regression zip, a viewer gets
+redacted reports) can take the whole project file. The Projects page has **Export…**, **Seal…** and **Unseal**; the routes are
+`POST /projects/{id}/project/export`, `.../seal` and `.../unseal`.
+
+**Export** is a consistent copy of the project file (`VACUUM INTO`, taken while the project is in use) that opens as a project anywhere. By default
+it is **scrubbed**: identity cookie and header values are blank, login recipes and health checks have their requests and header values hidden,
+session macros and rules lose their request text and values, upstream proxy passwords are blank, and workflow request templates are hidden as an
+agent sees them. **Recorded traffic is not changed**: a cookie in a captured request is in the file either way (ADR-0002 forbids rewriting evidence),
+so treat every export as sensitive. Accounts, tokens, model keys and integration secrets are not in a project file at all.
+
+**With credentials** (`secrets: true`) needs a **second sign-in**: the first request is only recorded (`403 second_sign_in_required`); sign in again, and
+repeat it within fifteen minutes while that new sign-in is no older than five. It is then used up. The web UI does this for you (it opens the sign-in
+dialog and repeats the request). Without the flag the ordinary rule applies: a sign-in within the last ten minutes.
+
+**Sealed export**: give a `passphrase` (12 characters or more) and the download is a `.pmlock` (Argon2id and ChaCha20-Poly1305, as `proxymind project
+lock`); `proxymind project unlock FILE.pmlock` opens it. The passphrase is sent in the request body, so use TLS (the server insists on it off
+loopback); it is held only while the key is derived and is in no log, audit record or error. Lose it and the file cannot be opened.
+
+**The checkpoint.** Each export is recorded in the project's audit log (`project_exported`, or `project_exported_with_secrets`) and in the server's
+security log, a signed checkpoint of the chain is taken, and then the file is copied: the file carries its chain up to the export and the checkpoint.
+The response also carries the checkpoint in the `X-ProxyMind-Checkpoint` header (base64 of its JSON; the UI saves it as `NAME.checkpoint.json`
+beside the file) and the file's SHA-256 in `X-ProxyMind-Export-SHA256`. **Keep the checkpoint where the people who can write the file cannot**; the
+receiver checks the log up to that point with `proxymind audit verify --checkpoint FILE`.
+
+**Seal at rest** (`seal`, then `unseal`): the project is archived, its file is replaced by `projects/<id>/project.pmlock` made with your passphrase
+(and opened again to prove it decrypts), and the plaintext and **every backup of the project** are removed, because backups are plaintext copies. The
+state is `sealed`: nothing opens it, no schedule runs, and the server never holds the key, so a restart changes nothing. **Unseal** needs the
+passphrase again, decrypts and checks the file (it opens, passes `quick_check`, and is this project's), and leaves the project `archived`; unarchive
+it to use it. Five wrong passphrases in fifteen minutes stop further tries. A sealed project cannot be deleted until it is unsealed. This protects a
+stolen disk or backup, not a running server (transparent encryption is a Phase 4 item), and the project's `home/` (model keys, integration secrets,
+the evidence key) is not sealed. If sealing fails (the disk is full, say) the project is left archived with its plaintext file as it was. A server that stops half way through is settled at its next start from the files alone.
+
+An export, seal or unseal takes one at a time per project (`409`), needs room on the disk above the free-space watermark (`507 disk_low`), and
+makes its temporary file under `exports/` in the server home (0700), removed when the download ends and swept at start. A server administrator
+cannot export a project (they are not a member); the owner can.
+
 ## Tokens, login and the MCP bridge
 
 Agents, CI jobs and plugins use **`pm3_` tokens**, one credential per actor, owned by a person. A token is

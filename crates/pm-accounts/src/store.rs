@@ -231,6 +231,14 @@ impl Accounts {
         password::hash(password, self.cfg.argon2)
     }
 
+    /// Runs `f` while holding one of the hashing slots, so a key derivation outside this crate (sealing a project
+    /// with a passphrase: Argon2id, tens of MiB) counts against the same cap as a sign-in and cannot be used to
+    /// exhaust memory. Refused with `Throttled` when every slot is busy and the queue is full.
+    pub fn with_hash_slot<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        let _permit = self.gate.acquire()?;
+        Ok(f())
+    }
+
     /// A slot for one verification, for a caller that must do more while it holds it (the sign-in re-checks the
     /// throttle and records a failure before letting the next attempt in).
     pub(crate) fn hash_slot(&self) -> Result<password::Permit<'_>> {

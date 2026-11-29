@@ -347,7 +347,7 @@ impl Service {
 
     /// The Ed25519 key that signs checkpoints: the server's (when set), else the home folder's, made on first use
     /// when `create` is true.
-    fn checkpoint_signing_key(&self, create: bool) -> Result<Vec<u8>> {
+    pub(crate) fn checkpoint_signing_key(&self, create: bool) -> Result<Vec<u8>> {
         if let Some(k) = self.audit_security.read().signing_key.clone() {
             return Ok(k.as_ref().clone());
         }
@@ -452,7 +452,7 @@ impl Service {
 }
 
 /// Signs and stores a checkpoint of `rec` (the newest record).
-fn store_checkpoint(
+pub(crate) fn store_checkpoint(
     store: &mut Store,
     signing_key: &[u8],
     rec: &AuditRecord,

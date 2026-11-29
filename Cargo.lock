@@ -1465,6 +1465,7 @@ dependencies = [
  "pm-replay",
  "pm-service",
  "pm-tls",
+ "pm-vault",
  "ring",
  "rusqlite",
  "schemars",
@@ -1473,6 +1474,7 @@ dependencies = [
  "tokio",
  "tower-layer",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 

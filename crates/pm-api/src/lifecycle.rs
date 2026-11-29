@@ -419,6 +419,189 @@ impl Lifecycle {
     }
 }
 
+/// Why sealing or unsealing a file failed. The messages never carry the passphrase (nothing here ever holds it in a
+/// string that is formatted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealFailure {
+    /// Fewer than 12 characters.
+    Weak,
+    /// Wrong passphrase, or the sealed file was changed or cut short (they look the same, on purpose).
+    Wrong,
+    Other(String),
+}
+
+impl From<pm_vault::VaultError> for SealFailure {
+    fn from(e: pm_vault::VaultError) -> Self {
+        match e {
+            pm_vault::VaultError::WeakPassphrase => SealFailure::Weak,
+            pm_vault::VaultError::Decrypt => SealFailure::Wrong,
+            other => SealFailure::Other(other.to_string()),
+        }
+    }
+}
+
+/// Where a project's sealed file is: its file with the extension `pmlock` (beside it, so a managed project's is
+/// `projects/<id>/project.pmlock`).
+pub fn sealed_path(file: &Path) -> PathBuf {
+    file.with_extension("pmlock")
+}
+
+/// A private temporary file name beside `file` (`<file>.<tag>`): same directory, so a rename never crosses file systems.
+fn beside(file: &Path, tag: &str) -> PathBuf {
+    PathBuf::from(format!("{}.{tag}", file.display()))
+}
+
+impl Lifecycle {
+    /// Replaces a closed project's file with a sealed one (ADR-0023 step 5; `pm-vault`: Argon2id and
+    /// ChaCha20-Poly1305). A consistent snapshot is sealed to `<sealed>.partial`, the result is **opened again with the
+    /// passphrase** to prove it decrypts, and only then renamed into place. The plaintext file is not touched here:
+    /// the caller marks the project `sealed` and then calls [`Lifecycle::finish_seal`], so a stop at any point leaves
+    /// either the plaintext alone or both files with the sealed one complete (`settle_sealed` finishes it).
+    pub fn seal_file(&self, row: &Project, passphrase: &str, cost: pm_vault::Cost) -> Result<PathBuf, SealFailure> {
+        if passphrase.chars().count() < 12 {
+            return Err(SealFailure::Weak);
+        }
+        let (file, _) = self.paths(row);
+        if !file.exists() {
+            return Err(SealFailure::Other(format!("the project file {} is missing", file.display())));
+        }
+        let sealed = sealed_path(&file);
+        if sealed.exists() {
+            return Err(SealFailure::Other(format!("{} exists already", sealed.display())));
+        }
+        let (snap, partial) = (beside(&file, "sealing-snapshot"), beside(&sealed, "partial"));
+        let _ = std::fs::remove_file(&snap);
+        let _ = std::fs::remove_file(&partial);
+        let made = (|| -> Result<(), SealFailure> {
+            pm_store::snapshot(&file, &snap).map_err(|e| SealFailure::Other(format!("{e:#}")))?;
+            let io = |e: std::io::Error| SealFailure::Other(e.to_string());
+            {
+                let mut input = std::io::BufReader::new(std::fs::File::open(&snap).map_err(io)?);
+                let mut output = std::io::BufWriter::new(pm_store::create_private(&partial).map_err(io)?);
+                pm_vault::seal(&mut input, &mut output, passphrase, cost)?;
+                let file = output.into_inner().map_err(|e| SealFailure::Other(e.to_string()))?;
+                file.sync_all().map_err(io)?;
+            }
+            // Open it again: a sealed file that does not open is worse than none.
+            let mut check = std::io::BufReader::new(std::fs::File::open(&partial).map_err(io)?);
+            pm_vault::open(&mut check, &mut std::io::sink(), passphrase)?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&snap);
+        if let Err(e) = made {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+        std::fs::rename(&partial, &sealed).map_err(|e| SealFailure::Other(e.to_string()))?;
+        Ok(sealed)
+    }
+
+    /// After the project is marked `sealed`: the plaintext file (and its log) and every backup of the project go.
+    /// Backups are plaintext copies; keeping them would defeat the seal. Not a secure wipe (ADR-0013).
+    pub fn finish_seal(&self, row: &Project) {
+        let (file, _) = self.paths(row);
+        for p in with_companions(&file) {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(self.backups_dir(&row.id));
+    }
+
+    /// Opens a sealed project's `.pmlock` into its plaintext file: decrypted to `<file>.unsealing`, checked
+    /// (`pm_store::verify_project_file`: opens, schema not newer, `quick_check`, the file's project id is this
+    /// project's) and only then renamed into place. The sealed file stays until the caller has marked the project
+    /// unsealed and calls [`Lifecycle::finish_unseal`].
+    pub fn unseal_file(&self, row: &Project, passphrase: &str) -> Result<(), SealFailure> {
+        let (file, _) = self.paths(row);
+        let sealed = sealed_path(&file);
+        if !sealed.exists() {
+            return Err(SealFailure::Other(format!("the sealed file {} is missing", sealed.display())));
+        }
+        // A plaintext file beside a sealed project is what a stop left behind (or something else's): the sealed file
+        // is the project, so the plaintext does not stand in the way.
+        for p in with_companions(&file) {
+            let _ = std::fs::remove_file(p);
+        }
+        let tmp = beside(&file, "unsealing");
+        let _ = std::fs::remove_file(&tmp);
+        let opened = (|| -> Result<(), SealFailure> {
+            let io = |e: std::io::Error| SealFailure::Other(e.to_string());
+            let mut input = std::io::BufReader::new(std::fs::File::open(&sealed).map_err(io)?);
+            let mut output = std::io::BufWriter::new(pm_store::create_private(&tmp).map_err(io)?);
+            pm_vault::open(&mut input, &mut output, passphrase)?;
+            let f = output.into_inner().map_err(|e| SealFailure::Other(e.to_string()))?;
+            f.sync_all().map_err(io)?;
+            pm_store::verify_project_file(&tmp, &row.id)
+                .map_err(|e| SealFailure::Other(format!("the unsealed file failed its check: {e}")))
+        })();
+        if let Err(e) = opened {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        std::fs::rename(&tmp, &file).map_err(|e| SealFailure::Other(e.to_string()))
+    }
+
+    /// After the project is marked unsealed (`archived`): the sealed file goes.
+    pub fn finish_unseal(&self, row: &Project) {
+        let (file, _) = self.paths(row);
+        let _ = std::fs::remove_file(sealed_path(&file));
+    }
+
+    /// Makes the files match the catalogue after a stop in the middle of a seal or an unseal (nothing can be in
+    /// progress at start): a sealed project has no plaintext beside its sealed file, and a project that is not sealed
+    /// has no sealed file beside its plaintext. Leftover temporary files go. Returns what it did, for the log.
+    pub fn settle_sealed(&self) -> Vec<String> {
+        let mut done = Vec::new();
+        let rows = self.accounts.list_projects().unwrap_or_default();
+        for row in rows.iter().filter(|p| !matches!(p.state.as_str(), "deleting" | "deleted" | "importing")) {
+            let (file, _) = self.paths(row);
+            let sealed = sealed_path(&file);
+            for tmp in [beside(&sealed, "partial"), beside(&file, "unsealing"), beside(&file, "sealing-snapshot")] {
+                if std::fs::remove_file(&tmp).is_ok() {
+                    done.push(format!("{}: removed {}", row.id, tmp.display()));
+                }
+            }
+            if row.state == "sealed" {
+                // Backups are plaintext copies: a sealed project has none (one made as the seal finished goes too).
+                if self.backups_dir(&row.id).exists() && std::fs::remove_dir_all(self.backups_dir(&row.id)).is_ok() {
+                    done.push(format!("{}: removed backups of a sealed project", row.id));
+                }
+                if sealed.exists() && file.exists() {
+                    for p in with_companions(&file) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    done.push(format!("{}: removed the plaintext file beside the sealed one", row.id));
+                } else if !sealed.exists() {
+                    tracing::warn!("project {}: it is sealed but {} is missing", row.id, sealed.display());
+                }
+            } else if sealed.exists() && file.exists() {
+                let _ = std::fs::remove_file(&sealed);
+                done.push(format!("{}: removed a sealed file the project no longer is", row.id));
+            }
+        }
+        done
+    }
+
+    /// The directory exports are made in: `exports/` under the server home (0700). A library host with no server
+    /// home uses a private directory under the system's temporary folder.
+    pub fn exports_dir(&self) -> PathBuf {
+        if self.server_home.as_os_str().is_empty() {
+            std::env::temp_dir().join(format!("proxymind-exports-{}", std::process::id()))
+        } else {
+            self.server_home.join("exports")
+        }
+    }
+
+    /// Removes what is left in `exports/` (a stop in the middle of a download): nothing is in progress at start.
+    pub fn sweep_exports(&self) {
+        let dir = self.exports_dir();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.filter_map(Result::ok) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

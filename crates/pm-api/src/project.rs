@@ -138,12 +138,21 @@ impl<S: Send + Sync> FromRequestParts<S> for ProjectRef {
 }
 
 /// The project routes that do not open the project (see [`ProjectRef`]): `(method, route as the unprefixed path)`.
-pub(crate) const CLOSED_ROUTES: [(&str, &str); 2] =
-    [("POST", "/api/v1/project/unarchive"), ("DELETE", "/api/v1/project")];
+pub(crate) const CLOSED_ROUTES: [(&str, &str); 4] = [
+    ("POST", "/api/v1/project/unarchive"),
+    ("DELETE", "/api/v1/project"),
+    ("POST", "/api/v1/project/seal"),
+    ("POST", "/api/v1/project/unseal"),
+];
 
 pub(crate) fn is_closed_route(method: &str, path: &str) -> bool {
     CLOSED_ROUTES.iter().any(|(m, p)| *m == method && *p == path)
 }
+
+/// The catalogue states in which a closed route may name a project (anything else, suspended, being deleted or
+/// unknown, is the uniform 404): a sealed project is named too, so that the role check comes first, as on every route,
+/// and the handler can say "it is sealed" (unarchive, delete, seal) or "it is not sealed" (unseal) with a `409`.
+pub(crate) const CLOSED_STATES: [&str; 3] = ["active", "archived", "sealed"];
 
 /// Where the project API starts.
 pub(crate) const PROJECTS: &str = "/api/v1/projects";

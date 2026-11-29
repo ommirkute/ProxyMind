@@ -86,6 +86,9 @@ pub struct HostConfig {
     pub free_disk: FreeDisk,
     /// How often the maintenance pass runs: storage quotas and the free-disk watermark, daily backups, the trash.
     pub maintenance_every: Duration,
+    /// The Argon2id cost a project is sealed with (a sealed export, seal at rest). The default is `pm-vault`'s; a
+    /// sealed file records its own, so a different value here never stops an older file from opening.
+    pub vault_cost: pm_vault::Cost,
 }
 
 /// The one interception proxy a server may run (loopback, default project only).
@@ -105,6 +108,7 @@ impl HostConfig {
             proxy: None,
             free_disk: Arc::new(disk_free),
             maintenance_every: Duration::from_secs(60),
+            vault_cost: pm_vault::Cost::default(),
         }
     }
 }
@@ -138,6 +142,116 @@ impl RunAsCheck for MembersCheck {
             Ok(answer) => answer,
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+/// A passphrase on its way to a key derivation (ADR-0023 step 5). It has no `Debug` text, no `Display`, no `Clone`, a
+/// deserializer whose errors say nothing about the value, and it overwrites its bytes when dropped. It is never put in a
+/// log line, an audit record or an error.
+pub struct Passphrase(String);
+
+impl Passphrase {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The text, for the key derivation only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether it is long enough to seal with (12 characters, as `pm-vault` and the passwords of accounts require).
+    pub fn is_strong_enough(&self) -> bool {
+        self.0.chars().count() >= 12
+    }
+}
+
+impl std::fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Passphrase([redacted])")
+    }
+}
+
+impl Drop for Passphrase {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Passphrase {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = Passphrase;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the passphrase as text")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Passphrase, E> {
+                Ok(Passphrase(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Passphrase, E> {
+                Ok(Passphrase(v))
+            }
+        }
+        // `invalid type` errors of serde name the value they met; this one says only what was wanted.
+        d.deserialize_str(V).map_err(|_: D::Error| serde::de::Error::custom("the passphrase must be text"))
+    }
+}
+
+impl schemars::JsonSchema for Passphrase {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        String::schema_name()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
+/// Why sealing or unsealing a project did not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealError {
+    NotFound,
+    /// The project is not in a state that allows it (the text says which).
+    State(String),
+    /// An export, seal or unseal of this project is running.
+    Busy,
+    /// Every hashing slot is busy, or too many wrong passphrases were tried.
+    Throttled,
+    /// Fewer than 12 characters.
+    Weak,
+    /// Wrong passphrase, or the sealed file was changed.
+    Wrong,
+    Failed(String),
+}
+
+impl From<crate::lifecycle::SealFailure> for SealError {
+    fn from(f: crate::lifecycle::SealFailure) -> Self {
+        match f {
+            crate::lifecycle::SealFailure::Weak => SealError::Weak,
+            crate::lifecycle::SealFailure::Wrong => SealError::Wrong,
+            crate::lifecycle::SealFailure::Other(m) => SealError::Failed(m),
+        }
+    }
+}
+
+/// The one export, seal or unseal a project may have running; dropping it makes room for the next.
+pub struct OpGuard {
+    host: Arc<ProjectHost>,
+    id: String,
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        self.host.ops.lock().remove(&self.id);
     }
 }
 
@@ -287,6 +401,10 @@ pub struct ProjectHost {
     started: Mutex<std::collections::HashSet<String>>,
     /// Projects whose deletion is being finished now (one task per project).
     finishing: Mutex<std::collections::HashSet<String>>,
+    /// Projects with an export, seal or unseal running (one at a time per project, ADR-0023 section 1).
+    ops: Mutex<std::collections::HashSet<String>>,
+    /// Wrong-passphrase attempts at unsealing, per project: how many and since when.
+    unseal_failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 impl ProjectHost {
@@ -309,6 +427,8 @@ impl ProjectHost {
             floor,
             started: Mutex::default(),
             finishing: Mutex::default(),
+            ops: Mutex::default(),
+            unseal_failures: Mutex::default(),
         });
         host.spawn_sweeper();
         host.spawn_maintenance();
@@ -800,6 +920,159 @@ impl ProjectHost {
         done.map(drop)
     }
 
+    // ---- export, seal and unseal (ADR-0023 step 5) ---------------------------------------------------------------
+
+    /// Takes the one export, seal or unseal a project may have running. `None`: another is running.
+    pub fn begin_op(self: &Arc<Self>, id: &str) -> Option<OpGuard> {
+        self.ops.lock().insert(id.to_string()).then(|| OpGuard { host: self.clone(), id: id.to_string() })
+    }
+
+    /// The directory exports are made in.
+    pub fn exports_dir(&self) -> PathBuf {
+        self.lifecycle.exports_dir()
+    }
+
+    /// The Argon2id cost sealed files are made with.
+    pub fn vault_cost(&self) -> pm_vault::Cost {
+        self.cfg.vault_cost
+    }
+
+    /// Whether the disk holds `bytes` more and still stays above the free-space watermark. Not known counts as yes.
+    pub async fn has_room_for(&self, bytes: u64) -> bool {
+        let (root, probe) = (self.cfg.server_home.clone(), self.cfg.free_disk.clone());
+        let free = tokio::task::spawn_blocking(move || probe(&root)).await.ok().flatten();
+        free.is_none_or(|f| f >= bytes.saturating_add(self.cfg.limits.free_disk_watermark))
+    }
+
+    /// Seals a project at rest (its owner's act; the caller checked the fresh sign-in and the role): an active project
+    /// is archived first (it closes), then its file is replaced by a sealed one that was opened again to prove it
+    /// decrypts, the row says `sealed`, and the plaintext and the backups go. A stop part-way is settled at the next
+    /// start (`Lifecycle::settle_sealed`). The passphrase lives in this call and the key derivation, nowhere else.
+    pub async fn seal(self: &Arc<Self>, acting: &str, id: &str, passphrase: Passphrase) -> Result<Project, SealError> {
+        let _op = self.begin_op(id).ok_or(SealError::Busy)?;
+        let row = self.row(id).await?;
+        match row.state.as_str() {
+            "active" => {
+                self.archive(acting, id).await.map_err(SealError::Failed)?;
+            }
+            "archived" => {}
+            other => {
+                return Err(SealError::State(format!(
+                    "the project is {other}: only an active or archived project can be sealed"
+                )));
+            }
+        }
+        // Wait until the project is closed, then hold its gate so nothing opens it while its file is replaced.
+        self.close_project(id, Duration::from_secs(15)).await;
+        let gate = self.gate(id);
+        let _held = gate.lock().await;
+        if self.state.lock().open.contains_key(id) {
+            return Err(SealError::Failed("the project is still open".into()));
+        }
+        let row = self.row(id).await?;
+        let (lc, acc, cost, r) = (self.lifecycle.clone(), self.accounts.clone(), self.cfg.vault_cost, row.clone());
+        let made =
+            tokio::task::spawn_blocking(move || acc.with_hash_slot(|| lc.seal_file(&r, passphrase.expose(), cost)))
+                .await
+                .map_err(|e| SealError::Failed(e.to_string()))?;
+        match made {
+            Err(pm_accounts::AccountError::Throttled { .. }) => return Err(SealError::Throttled),
+            Err(e) => return Err(SealError::Failed(e.to_string())),
+            Ok(Err(f)) => return Err(f.into()),
+            Ok(Ok(_)) => {}
+        }
+        let (acc, a, i) = (self.accounts.clone(), acting.to_string(), id.to_string());
+        let sealed = tokio::task::spawn_blocking(move || acc.seal_project(&a, &i))
+            .await
+            .map_err(|e| SealError::Failed(e.to_string()))?
+            .map_err(|e| SealError::Failed(e.to_string()))?;
+        let (lc, r) = (self.lifecycle.clone(), row);
+        let _ = tokio::task::spawn_blocking(move || lc.finish_seal(&r)).await;
+        Ok(sealed)
+    }
+
+    /// Unseals a project (its owner's act): the sealed file is decrypted, checked (it opens, `quick_check`, it is this
+    /// project's) and put in place, the row says `archived` (an owner then unarchives it), and the sealed file goes.
+    /// Five wrong passphrases in a quarter of an hour stop further tries for a while.
+    pub async fn unseal(
+        self: &Arc<Self>,
+        acting: &str,
+        id: &str,
+        passphrase: Passphrase,
+    ) -> Result<Project, SealError> {
+        let _op = self.begin_op(id).ok_or(SealError::Busy)?;
+        if self.unseal_blocked(id) {
+            return Err(SealError::Throttled);
+        }
+        let row = self.row(id).await?;
+        if row.state != "sealed" {
+            return Err(SealError::State(format!(
+                "the project is {}: only a sealed project can be unsealed",
+                row.state
+            )));
+        }
+        let gate = self.gate(id);
+        let _held = gate.lock().await;
+        let (lc, acc, r) = (self.lifecycle.clone(), self.accounts.clone(), row.clone());
+        let opened =
+            tokio::task::spawn_blocking(move || acc.with_hash_slot(|| lc.unseal_file(&r, passphrase.expose())))
+                .await
+                .map_err(|e| SealError::Failed(e.to_string()))?;
+        match opened {
+            Err(pm_accounts::AccountError::Throttled { .. }) => return Err(SealError::Throttled),
+            Err(e) => return Err(SealError::Failed(e.to_string())),
+            Ok(Err(f)) => {
+                if f == crate::lifecycle::SealFailure::Wrong {
+                    self.note_unseal_failure(id);
+                }
+                return Err(f.into());
+            }
+            Ok(Ok(())) => {}
+        }
+        self.unseal_failures.lock().remove(id);
+        let (acc, a, i) = (self.accounts.clone(), acting.to_string(), id.to_string());
+        let unsealed = tokio::task::spawn_blocking(move || acc.unseal_project(&a, &i))
+            .await
+            .map_err(|e| SealError::Failed(e.to_string()))?
+            .map_err(|e| SealError::Failed(e.to_string()))?;
+        let (lc, r) = (self.lifecycle.clone(), row);
+        let _ = tokio::task::spawn_blocking(move || lc.finish_unseal(&r)).await;
+        Ok(unsealed)
+    }
+
+    async fn row(&self, id: &str) -> Result<Project, SealError> {
+        let (acc, wanted) = (self.accounts.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || acc.get_project(&wanted))
+            .await
+            .map_err(|e| SealError::Failed(e.to_string()))?
+            .map_err(|e| SealError::Failed(e.to_string()))?
+            .ok_or(SealError::NotFound)
+    }
+
+    const UNSEAL_TRIES: u32 = 5;
+    const UNSEAL_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+    fn unseal_blocked(&self, id: &str) -> bool {
+        let mut m = self.unseal_failures.lock();
+        match m.get(id) {
+            Some((n, since)) if since.elapsed() < Self::UNSEAL_WINDOW => *n >= Self::UNSEAL_TRIES,
+            Some(_) => {
+                m.remove(id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn note_unseal_failure(&self, id: &str) {
+        let mut m = self.unseal_failures.lock();
+        let e = m.entry(id.to_string()).or_insert((0, Instant::now()));
+        if e.1.elapsed() >= Self::UNSEAL_WINDOW {
+            *e = (0, Instant::now());
+        }
+        e.0 += 1;
+    }
+
     /// Finishes every deletion a stop left half done.
     pub async fn resume_deletions(self: &Arc<Self>) {
         let rows = match self.accounts.deleting_projects() {
@@ -819,6 +1092,17 @@ impl ProjectHost {
     /// What a start does before it serves: finish deletions, empty the expired trash, read the disk, apply every
     /// project's size limit (for the ones that are open), take overdue backups. Idempotent.
     pub async fn recover(self: &Arc<Self>) {
+        // Files that a stop left half sealed, unsealed or exported (nothing is in progress at start).
+        let lc = self.lifecycle.clone();
+        let settled = tokio::task::spawn_blocking(move || {
+            lc.sweep_exports();
+            lc.settle_sealed()
+        })
+        .await
+        .unwrap_or_default();
+        for line in settled {
+            tracing::info!("seal: {line}");
+        }
         self.resume_deletions().await;
         self.maintenance().await;
     }
@@ -842,12 +1126,14 @@ impl ProjectHost {
     pub async fn maintenance(self: &Arc<Self>) {
         self.check_storage().await;
         let (lc, now) = (self.lifecycle.clone(), pm_core::now_ms());
+        // A project being sealed or exported is left alone: a backup taken beside a seal would be a plaintext copy.
+        let busy: std::collections::HashSet<String> = self.ops.lock().clone();
         let rows: Vec<Project> = self
             .accounts
             .list_projects()
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| matches!(p.state.as_str(), "active" | "archived" | "suspended"))
+            .filter(|p| matches!(p.state.as_str(), "active" | "archived" | "suspended") && !busy.contains(&p.id))
             .collect();
         let _ = tokio::task::spawn_blocking(move || {
             for row in rows {

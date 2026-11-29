@@ -189,6 +189,9 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `DELETE /project` | allow | deny | deny | deny | deny | deny |
 | `POST /project/archive` | allow | deny | deny | deny | deny | deny |
 | `POST /project/unarchive` | allow | deny | deny | deny | deny | deny |
+| `POST /project/export` | allow | deny | deny | deny | deny | deny |
+| `POST /project/seal` | allow | deny | deny | deny | deny | deny |
+| `POST /project/unseal` | allow | deny | deny | deny | deny | deny |
 | `GET /integrations` | allow | deny | deny | deny | deny | deny |
 | `GET /integrations/{name}` | allow | deny | deny | deny | deny | deny |
 | `PUT /integrations/{name}` | allow | deny | deny | deny | deny | deny |

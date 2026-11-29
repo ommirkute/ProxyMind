@@ -6,6 +6,8 @@
 //!
 //!   ```text
 //!   active <-> archived                 (owner: one row update; the host closes the project, nothing opens it)
+//!   archived <-> sealed                 (owner: the file is replaced by a `.pmlock`, ADR-0023 step 5; one row update
+//!                                        made after the sealed file is complete and checked, then the plaintext goes)
 //!   active|archived <-> suspended       (server administrator: for incidents; `prior_state` says where it returns)
 //!   active|archived|suspended -> deleting -> deleted -> (row removed)
 //!        ^ owner, or the console           ^ the files are in trash/      ^ the trash expired: the row, the trash
@@ -173,6 +175,42 @@ impl Accounts {
         self.project_in(id)
     }
 
+    /// Marks an archived project `sealed`: its file has been replaced by a sealed file (`.pmlock`) that the caller made
+    /// and checked, and nothing opens it until an owner unseals it. The owner, or the console. The passphrase is not
+    /// here and never was: the catalogue records that a project is sealed, not how.
+    pub fn seal_project(&self, acting: &str, id: &str) -> Result<Project> {
+        self.tx(|tx| {
+            Self::require_owner_or_console(tx, acting, id)?;
+            self.transition(tx, id, &["archived"], "sealed", None, "project_sealed", acting, "")
+        })?;
+        self.project_in(id)
+    }
+
+    /// Takes a sealed project back to `archived`: its file is plaintext again (the caller unsealed it and checked the
+    /// result). The owner, or the console.
+    pub fn unseal_project(&self, acting: &str, id: &str) -> Result<Project> {
+        self.tx(|tx| {
+            Self::require_owner_or_console(tx, acting, id)?;
+            self.transition(tx, id, &["sealed"], "archived", None, "project_unsealed", acting, "")
+        })?;
+        self.project_in(id)
+    }
+
+    /// Records a whole-file export (or the arming of an export with secrets) in the security log. `kind` is one of
+    /// `project_exported`, `project_exported_with_secrets`, `project_export_secrets_armed`; `detail` is fixed words
+    /// and ids (never a passphrase), and the log clips it.
+    pub fn note_project_export(&self, acting: &str, id: &str, kind: &str, detail: &str) -> Result<()> {
+        if !matches!(kind, "project_exported" | "project_exported_with_secrets" | "project_export_secrets_armed") {
+            return Err(AccountError::InvalidArgument("not an export record"));
+        }
+        self.tx(|tx| {
+            let Some((_, name)) = state_of(tx, id)? else {
+                return Err(AccountError::InvalidArgument("no such project"));
+            };
+            self.audit(tx, kind, Some(acting), &by_label(acting), None, &format!("{id} {detail} {name}"))
+        })
+    }
+
     /// Suspends a project, for an incident: the host will not open it. A server administrator, or the console. An
     /// active or archived project can be suspended and returns to that state.
     pub fn suspend_project(&self, acting: &str, id: &str, reason: &str) -> Result<Project> {
@@ -226,9 +264,19 @@ impl Accounts {
                 if confirm_name.map(str::trim) != Some(name.as_str()) {
                     return Err(AccountError::InvalidArgument("type the project's name to confirm deleting it"));
                 }
+                if state == "sealed" {
+                    return Err(AccountError::InvalidArgument(
+                        "the project is sealed: unseal it before deleting it (state)",
+                    ));
+                }
                 if state != "active" && state != "archived" {
                     return Err(AccountError::InvalidArgument("the project is not in a state that allows this"));
                 }
+            }
+            if state == "sealed" {
+                return Err(AccountError::InvalidArgument(
+                    "the project is sealed: unseal it before deleting it (state)",
+                ));
             }
             if !matches!(state.as_str(), "active" | "archived" | "suspended") {
                 return Err(AccountError::InvalidArgument("the project is not in a state that allows this"));

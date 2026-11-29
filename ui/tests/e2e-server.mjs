@@ -13,7 +13,7 @@
 // is refused, and an owner links and unlinks an identity. TOTP codes are computed here (RFC 6238); the server refuses a code for a step it has already
 // seen, so `nextCode` never repeats a step for one secret and waits for the clock when it has to.
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import net from "node:net";
@@ -628,6 +628,54 @@ try {
     await page.getByTestId("project-unarchive-E2E Renamed").click();
     await page.locator('[data-testid="project-E2E Renamed"] .chip:text("active")').waitFor();
     check(true, "and comes back");
+
+    // Export (ADR-0023 step 5): the project file without credentials, with the signed checkpoint saved beside it.
+    const got = [];
+    const onDownload = (d) => got.push(d);
+    page.on("download", onDownload);
+    const waitDownloads = async (n) => {
+      for (let i = 0; i < 1200 && got.length < n; i++) await sleep(100);
+      return got.splice(0, got.length);
+    };
+    await page.getByTestId("project-export-E2E Renamed").click();
+    await page.getByTestId("project-export-form").waitFor();
+    await page.getByTestId("project-export-go").click();
+    const plain = await waitDownloads(2);
+    const projectFile = plain.find((d) => d.suggestedFilename().endsWith(".pmproj"));
+    const checkpointFile = plain.find((d) => d.suggestedFilename().endsWith(".checkpoint.json"));
+    check(!!projectFile && readFileSync(await projectFile.path()).subarray(0, 15).toString("latin1") === "SQLite format 3", "an export downloads the project file");
+    const checkpoint = checkpointFile ? JSON.parse(readFileSync(await checkpointFile.path(), "utf8")) : {};
+    check(checkpoint.format === "proxymind-audit-checkpoint-1" && checkpoint.seq > 0 && checkpoint.signature, "and the signed audit checkpoint is saved beside it");
+    // A sealed export needs a passphrase of 12 characters, typed twice, and downloads a sealed file.
+    await page.getByTestId("project-export-E2E Renamed").click();
+    await page.getByTestId("project-export-seal").check();
+    await page.getByTestId("project-export-pass").fill("sealed export passphrase");
+    await page.getByTestId("project-export-again").fill("not the same passphrase");
+    check(await page.getByTestId("project-export-go").isDisabled(), "a sealed export waits for the passphrase to be typed twice");
+    await page.getByTestId("project-export-again").fill("sealed export passphrase");
+    await page.getByTestId("project-export-go").click();
+    const sealedDl = await waitDownloads(2);
+    const lockFile = sealedDl.find((d) => d.suggestedFilename().endsWith(".pmlock"));
+    check(!!lockFile && readFileSync(await lockFile.path()).subarray(0, 7).toString("latin1") === "PMLOCK1", "a sealed export downloads a .pmlock");
+    page.off("download", onDownload);
+
+    // Seal at rest, and unseal: a wrong passphrase leaves it sealed, the right one brings it back as archived.
+    await page.getByTestId("project-seal-E2E Renamed").click();
+    await page.getByTestId("project-seal-pass").fill("seal at rest passphrase");
+    await page.getByTestId("project-seal-again").fill("seal at rest passphrase");
+    await page.getByTestId("project-seal-go").click();
+    await page.locator('[data-testid="project-E2E Renamed"] .chip:text("sealed")').waitFor({ timeout: 120000 });
+    await page.getByTestId("project-unseal-E2E Renamed").click();
+    await page.getByTestId("project-unseal-pass").fill("not the passphrase at all");
+    await page.getByTestId("project-unseal-go").click();
+    await page.getByRole("alert").waitFor({ timeout: 120000 });
+    check((await page.locator('[data-testid="project-E2E Renamed"] .chip:text("sealed")').count()) === 1, "a wrong passphrase leaves the project sealed");
+    await page.getByTestId("project-unseal-pass").fill("seal at rest passphrase");
+    await page.getByTestId("project-unseal-go").click();
+    await page.locator('[data-testid="project-E2E Renamed"] .chip:text("archived")').waitFor({ timeout: 120000 });
+    check(true, "the right passphrase unseals it, as archived");
+    await page.getByTestId("project-unarchive-E2E Renamed").click();
+    await page.locator('[data-testid="project-E2E Renamed"] .chip:text("active")').waitFor();
 
     // Delete: the name is typed, and the button waits for it.
     await page.getByTestId("project-delete-E2E Renamed").click();

@@ -23,6 +23,7 @@ mod auth_api;
 mod contract_table;
 pub mod contracts;
 pub mod egress_api;
+mod export_api;
 pub mod host;
 pub mod lifecycle;
 mod lifecycle_api;

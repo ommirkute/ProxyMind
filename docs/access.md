@@ -71,3 +71,5 @@ Who may do what in `pm-service` (ADR-0022, migration steps 1 and 6). Every publi
 | `ProjectsCreate` | yes | no | no | yes | Create a project and name its first owner (on a project server, a server administrator's act; the account side checks who) | `pm-api::admin` |
 | `ProjectArchive` | yes | no | no | yes | Rename, archive and unarchive the project (fresh sign-in) | `pm-api::project_archive`, `pm-api::project_rename`, `pm-api::project_unarchive`, `pm-api::route_perm` |
 | `ProjectDelete` | yes | no | no | yes | Delete the project: it goes to the server's trash, and is removed with its backups when the trash expires | `pm-api::project_delete`, `pm-api::route_perm` |
+| `ProjectExport` | yes | no | no | yes | Export the whole project file: scrubbed of credentials, with them (a second sign-in) or sealed under a passphrase | `pm-api::project_export`, `pm-api::route_perm`, `project_export` |
+| `ProjectSeal` | yes | no | no | yes | Seal the project at rest (its file becomes a passphrase-protected .pmlock) and unseal it (fresh sign-in) | `pm-api::project_seal`, `pm-api::project_unseal`, `pm-api::route_perm` |

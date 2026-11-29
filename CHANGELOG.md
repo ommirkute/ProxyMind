@@ -7,6 +7,16 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Export, sealed export and seal at rest** (ADR-0023 step 5). A project's owner (a person with a fresh sign-in; testers and viewers get 403, tokens are
+  refused) exports the whole project file (`POST /projects/{id}/project/export`, Projects page): a consistent copy that opens as a project, with identity
+  credentials, session macros, upstream proxy passwords and workflow secrets scrubbed unless `secrets: true`, which needs a **second sign-in** (the first
+  request is recorded and answers `second_sign_in_required`; sign in again and repeat it). Recorded traffic is never changed. With `passphrase` the file is
+  sealed (`.pmlock`: Argon2id and ChaCha20-Poly1305, as `proxymind project lock`); the passphrase is in no log, audit record or error. Each export is
+  recorded in the project's audit chain and the security log (distinctly for secrets) and carries a signed checkpoint of the chain, also sent in the
+  `X-ProxyMind-Checkpoint` header with the file's SHA-256. `POST .../seal` archives a project and replaces its file with a passphrase-protected one
+  (checked by opening it again; plaintext and backups removed; the server never holds the key), `POST .../unseal` brings it back as archived after
+  checking it. New `Perm` entries `ProjectExport` and `ProjectSeal`; new project state `sealed` in the Projects page; `Accounts::with_hash_slot`;
+  `pm_store::verify_project_file`.
 - **Project lifecycle, quotas and backups** (ADR-0023 step 4; threat model F-25 closed for its limits, F-28 mitigated). Server administrators create
   projects (UI, `POST /projects`, console) and see every project's metadata (`GET /admin/projects`); owners rename, archive, unarchive and delete
   theirs (new Projects page; fresh sign-in; delete goes to a 7-day trash with a security-log record holding the chain's last head, and trash expiry

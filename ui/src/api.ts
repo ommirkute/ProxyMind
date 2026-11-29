@@ -64,7 +64,7 @@ async function call<T>(method: string, path: string, body?: unknown, retried = f
   if (!res.ok) {
     const err = parseError(res, text);
     // A sensitive action needs a recent sign-in: ask once, then repeat it once.
-    if (authHooks.serverMode && !retried && err.status === 403 && err.code === "fresh_login_required" && authHooks.reauthenticate) {
+    if (authHooks.serverMode && !retried && needsSignIn(err) && authHooks.reauthenticate) {
       if (await authHooks.reauthenticate()) return call<T>(method, path, body, true);
       throw err;
     }
@@ -74,11 +74,60 @@ async function call<T>(method: string, path: string, body?: unknown, retried = f
   return (text ? JSON.parse(text) : null) as T;
 }
 
+/** `fresh_login_required`, and `second_sign_in_required` (an export with secrets: sign in again, then repeat it). */
+function needsSignIn(err: ApiError): boolean {
+  return err.status === 403 && (err.code === "fresh_login_required" || err.code === "second_sign_in_required");
+}
+
+/** A file the server made for the person: its bytes, the name it suggested and the audit checkpoint beside it. */
+export interface Downloaded {
+  blob: Blob;
+  filename: string;
+  /** The signed checkpoint of the project's audit chain, as JSON text (`X-ProxyMind-Checkpoint`), when sent. */
+  checkpoint: string | null;
+  sha256: string | null;
+}
+
+/** A POST whose answer is a file (the whole-project export). Asks for a sign-in once, like `call`. */
+async function download(path: string, body: unknown, retried = false): Promise<Downloaded> {
+  const res = await fetch(`/api/v1${path}`, {
+    method: "POST",
+    headers: { "X-ProxyMind": "1", "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = parseError(res, await res.text());
+    if (authHooks.serverMode && !retried && needsSignIn(err) && authHooks.reauthenticate) {
+      if (await authHooks.reauthenticate()) return download(path, body, true);
+      throw err;
+    }
+    noteAuthFailure(err);
+    throw err;
+  }
+  const named = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") ?? "");
+  const header = res.headers.get("X-ProxyMind-Checkpoint");
+  let checkpoint: string | null = null;
+  try {
+    checkpoint = header ? atob(header) : null;
+  } catch {
+    checkpoint = null;
+  }
+  return {
+    blob: await res.blob(),
+    filename: named?.[1] ?? "project.pmproj",
+    checkpoint,
+    sha256: res.headers.get("X-ProxyMind-Export-SHA256"),
+  };
+}
+
 export const api = {
   get: <T>(path: string) => call<T>("GET", path),
   post: <T>(path: string, body?: unknown) => call<T>("POST", path, body ?? {}),
   patch: <T>(path: string, body: unknown) => call<T>("PATCH", path, body),
   put: <T>(path: string, body: unknown) => call<T>("PUT", path, body),
+  /** A POST that answers with a file (exporting a project). */
+  download,
   /** `body`: for the few DELETE routes that take one (deleting a project asks for its name). */
   del: <T>(path: string, body?: unknown) => call<T>("DELETE", path, body),
   /** A GET whose body is text (not JSON), e.g. a rendered report. */

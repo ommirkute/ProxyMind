@@ -110,3 +110,29 @@ pub fn needs_migration(path: &Path) -> Result<bool> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     Ok(usize::try_from(version).unwrap_or(0) < crate::MIGRATIONS.len())
 }
+
+/// Checks a project file that came out of a sealed file (or any copy) before a project is allowed to open it
+/// (ADR-0023 step 5, "checks the integrity of the result"): it opens read-only, is not newer than this build's
+/// schema, passes SQLite's `quick_check`, and says it is project `expected_id`. Returns the first problem as text.
+pub fn verify_project_file(path: &Path, expected_id: &str) -> std::result::Result<(), String> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).map_err(|e| format!("the file does not open: {e}"))?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| e.to_string())?;
+    if usize::try_from(version).unwrap_or(usize::MAX) > crate::MIGRATIONS.len() {
+        return Err("the file was made by a newer release".into());
+    }
+    let verdict: String = conn.pragma_query_value(None, "quick_check", |r| r.get(0)).map_err(|e| e.to_string())?;
+    if verdict != "ok" {
+        return Err(format!("the file is damaged: {verdict}"));
+    }
+    let id: Option<String> =
+        match conn.query_row("SELECT value FROM settings WHERE key = 'project_id'", [], |r| r.get(0)) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.to_string()),
+        };
+    if id.as_deref() != Some(expected_id) {
+        return Err("the file is another project's".into());
+    }
+    Ok(())
+}

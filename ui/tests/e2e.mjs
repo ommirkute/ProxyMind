@@ -2363,7 +2363,7 @@ match:
   // dismissal, autosave and filter debounces, focusing an input, revoking a download URL). A new file that wants a
   // timer must be looked at, then added here.
   const srcDir = new URL("../src/", import.meta.url).pathname;
-  const oneShot = ["App.tsx", "api.ts", "palette.tsx", "pages/AiScan.tsx", "pages/Engage.tsx", "pages/History.tsx", "pages/Replay.tsx", "pages/WsHistory.tsx"];
+  const oneShot = ["App.tsx", "api.ts", "palette.tsx", "pages/AiScan.tsx", "pages/Engage.tsx", "pages/History.tsx", "pages/Projects.tsx", "pages/Replay.tsx", "pages/WsHistory.tsx"];
   const withTimeout = readdirSync(srcDir, { recursive: true })
     .map((f) => String(f).replace(/\\/g, "/"))
     .filter((f) => /\.tsx?$/.test(f) && readFileSync(join(srcDir, f), "utf8").includes("setTimeout("))

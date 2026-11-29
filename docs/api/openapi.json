@@ -10782,6 +10782,24 @@
         ],
         "type": "object"
       },
+      "ProjectExportBody": {
+        "additionalProperties": false,
+        "properties": {
+          "passphrase": {
+            "description": "Seal the file under this passphrase (at least 12 characters; Argon2id and ChaCha20-Poly1305): the download is a\n`.pmlock`. Sent in the body over TLS, held for the key derivation, never stored or logged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secrets": {
+            "default": false,
+            "description": "Keep the credentials (identities, session macros, upstream proxy passwords, workflow secrets) in the file. Needs a\nsecond sign-in: the first request answers `403 second_sign_in_required`; sign in again and repeat it. Recorded\ntraffic is never changed, so a cookie in a captured request is in the file either way.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "ProjectQuotaBody": {
         "additionalProperties": false,
         "properties": {
@@ -10808,6 +10826,24 @@
         ],
         "type": "object"
       },
+      "ProjectSealBody": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "description": "Must be `true`: sealing archives the project for everyone (its schedules stop, nothing opens it) and removes its\nbackups, which are plaintext copies.",
+            "type": "boolean"
+          },
+          "passphrase": {
+            "description": "The passphrase to seal the project's file under (at least 12 characters). Nothing stores it: lose it and the\nproject cannot be opened again.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "passphrase",
+          "confirm"
+        ],
+        "type": "object"
+      },
       "ProjectSuspendBody": {
         "additionalProperties": false,
         "properties": {
@@ -10819,6 +10855,19 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "ProjectUnsealBody": {
+        "additionalProperties": false,
+        "properties": {
+          "passphrase": {
+            "description": "The passphrase the project was sealed with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "passphrase"
+        ],
         "type": "object"
       },
       "ProjectView": {
@@ -25666,6 +25715,87 @@
         "summary": "Archive the project: it closes, its schedules and triggers stop, nothing opens it, and its tokens and requests get the uniform 404 until it is unarchived; it stays listed with its state. Owners only, people only, with a fresh sign-in; `confirm: true` is required. Server mode."
       }
     },
+    "/api/v1/project/export": {
+      "post": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/project/export`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "project_export_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectExportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.proxymind.project,application/vnd.proxymind.project-sealed": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "OK: a file download. The project file."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Export the whole project file as a download (`application/vnd.proxymind.project`; a `.pmlock`, `application/vnd.proxymind.project-sealed`, when `passphrase` is given). Owners only, people only, with a fresh sign-in; a tester and a viewer get 403 (they keep HAR, cURL, the evidence pack and the regression zip, and redacted reports). Identity credentials, session macros, upstream proxy passwords and workflow secrets are scrubbed unless `secrets` is true, which also needs a second sign-in (the first request answers 403 `second_sign_in_required`; sign in again and repeat it within fifteen minutes). Recorded traffic is never changed. The export is recorded in the project's chain and the security log, and the response carries the chain's signed checkpoint in `X-ProxyMind-Checkpoint` (base64 of its JSON) and the file's SHA-256 in `X-ProxyMind-Export-SHA256`. One export at a time per project. Server mode."
+      }
+    },
+    "/api/v1/project/seal": {
+      "post": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/project/seal`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "project_seal_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectSealBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Seal the project at rest: it is archived, its file becomes a passphrase-protected `.pmlock` (Argon2id, ChaCha20-Poly1305) that was opened again to prove it decrypts, and its plaintext and backups are removed. Owners only, people only, with a fresh sign-in. The server never stores the passphrase: lose it and the project cannot be opened. Works on a project that is not open. Server mode."
+      }
+    },
     "/api/v1/project/trust": {
       "get": {
         "deprecated": true,
@@ -25762,6 +25892,46 @@
           }
         },
         "summary": "Make an archived project active again. Owners only, people only, with a fresh sign-in. Works on a project that is not open. Server mode."
+      }
+    },
+    "/api/v1/project/unseal": {
+      "post": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/project/unseal`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "project_unseal_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectUnsealBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Unseal a sealed project: the file is decrypted, checked (opens, integrity, its own project id) and put back, and the project is `archived` (unarchive it to use it). Owners only, people only, with a fresh sign-in. Five wrong passphrases in a quarter of an hour stop further tries for a while. Works on a project that is not open. Server mode."
       }
     },
     "/api/v1/projects": {
@@ -32844,6 +33014,107 @@
         "summary": "Archive the project: it closes, its schedules and triggers stop, nothing opens it, and its tokens and requests get the uniform 404 until it is unarchived; it stays listed with its state. Owners only, people only, with a fresh sign-in; `confirm: true` is required. Server mode."
       }
     },
+    "/api/v1/projects/{project_id}/project/export": {
+      "post": {
+        "operationId": "project_export",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectExportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.proxymind.project,application/vnd.proxymind.project-sealed": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "OK: a file download. The project file."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Export the whole project file as a download (`application/vnd.proxymind.project`; a `.pmlock`, `application/vnd.proxymind.project-sealed`, when `passphrase` is given). Owners only, people only, with a fresh sign-in; a tester and a viewer get 403 (they keep HAR, cURL, the evidence pack and the regression zip, and redacted reports). Identity credentials, session macros, upstream proxy passwords and workflow secrets are scrubbed unless `secrets` is true, which also needs a second sign-in (the first request answers 403 `second_sign_in_required`; sign in again and repeat it within fifteen minutes). Recorded traffic is never changed. The export is recorded in the project's chain and the security log, and the response carries the chain's signed checkpoint in `X-ProxyMind-Checkpoint` (base64 of its JSON) and the file's SHA-256 in `X-ProxyMind-Export-SHA256`. One export at a time per project. Server mode."
+      }
+    },
+    "/api/v1/projects/{project_id}/project/seal": {
+      "post": {
+        "operationId": "project_seal",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectSealBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Seal the project at rest: it is archived, its file becomes a passphrase-protected `.pmlock` (Argon2id, ChaCha20-Poly1305) that was opened again to prove it decrypts, and its plaintext and backups are removed. Owners only, people only, with a fresh sign-in. The server never stores the passphrase: lose it and the project cannot be opened. Works on a project that is not open. Server mode."
+      }
+    },
     "/api/v1/projects/{project_id}/project/trust": {
       "get": {
         "operationId": "project_trust",
@@ -32970,6 +33241,56 @@
           }
         },
         "summary": "Make an archived project active again. Owners only, people only, with a fresh sign-in. Works on a project that is not open. Server mode."
+      }
+    },
+    "/api/v1/projects/{project_id}/project/unseal": {
+      "post": {
+        "operationId": "project_unseal",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectUnsealBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Unseal a sealed project: the file is decrypted, checked (opens, integrity, its own project id) and put back, and the project is `archived` (unarchive it to use it). Owners only, people only, with a fresh sign-in. Five wrong passphrases in a quarter of an hour stop further tries for a while. Works on a project that is not open. Server mode."
       }
     },
     "/api/v1/projects/{project_id}/proofs": {
