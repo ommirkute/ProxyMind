@@ -361,3 +361,101 @@ fn serve_never_makes_the_interception_ca_and_signs_a_checkpoint_when_it_stops() 
     assert!(text.contains("keyed"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sets up the first owner of a server that was just started and returns the session cookie.
+fn owner_session(port: u16, lines: &mpsc::Receiver<String>) -> String {
+    let setup = loop {
+        let l = lines.recv_timeout(Duration::from_secs(60)).expect("the server printed a setup URL");
+        if let Some(i) = l.find("#setup=") {
+            break l[i + "#setup=".len()..].trim().to_string();
+        }
+    };
+    let mut tries = 0;
+    while http(port, "GET", "/api/v1/auth/state", None, None).0 != 200 && tries < 100 {
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let pw = "correct horse battery staple";
+    let (st, _, body) = http(
+        port,
+        "POST",
+        "/api/v1/auth/setup",
+        None,
+        Some(serde_json::json!({"setup_token": setup, "username": "owner", "password": pw})),
+    );
+    assert_eq!(st, 200, "{body}");
+    let pending = serde_json::from_str::<serde_json::Value>(&body).unwrap()["pending"].as_str().unwrap().to_string();
+    let (_, _, body) =
+        http(port, "POST", "/api/v1/auth/login/enrol", None, Some(serde_json::json!({ "pending": pending })));
+    let secret =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["secret_base32"].as_str().unwrap().to_string();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let code = format!("{:06}", pm_accounts::totp(&b32(&secret), now, 30, 6));
+    let (st, head, body) = http(
+        port,
+        "POST",
+        "/api/v1/auth/login/enrol/confirm",
+        None,
+        Some(serde_json::json!({"pending": pending, "code": code})),
+    );
+    assert_eq!(st, 200, "{body}");
+    head.lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .starts_with("set-cookie: pm_session=")
+                .then(|| l.split(['=', ';']).nth(1).unwrap().to_string())
+        })
+        .expect("a session cookie")
+}
+
+/// The real `proxymind serve`: the egress floor and hosted mode are on from the first request, a project whose rules
+/// scope loopback cannot send there, the command line's networks show in the settings, and a host-local act is refused.
+#[test]
+fn serve_holds_the_egress_floor_under_a_project_that_scopes_loopback() {
+    let dir = home("floor");
+    // A listener on loopback that must never see a connection from the server's sender.
+    let canary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let canary_port = canary.local_addr().unwrap().port();
+    canary.set_nonblocking(true).unwrap();
+    let roe = dir.join("roe.yaml");
+    std::fs::write(&roe, "version: 1\nscope:\n  include: [\"http://127.0.0.1:*/\", \"http://localhost:*/\"]\n")
+        .unwrap();
+    assert!(pm(&dir, &["roe", "use", roe.to_str().unwrap()]).output().unwrap().status.success());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (mut child, lines) = spawn_server(&dir, port, &["--egress-deny", "10.99.0.0/16"]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cookie = owner_session(port, &lines);
+        for host in ["127.0.0.1", "localhost"] {
+            let (st, _, body) = http(
+                port,
+                "POST",
+                "/api/v1/replay",
+                Some(&cookie),
+                Some(serde_json::json!({
+                    "url": format!("http://{host}:{canary_port}"),
+                    "raw": format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+                })),
+            );
+            assert!(body.contains("egress floor"), "{host}: {st} {body}");
+        }
+        assert!(canary.accept().is_err(), "the canary on loopback saw no connection");
+        // The settings show what the command line added, and the built-in floor.
+        let (st, _, body) = http(port, "GET", "/api/v1/auth/settings/egress", Some(&cookie), None);
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["command_line"]["deny"], serde_json::json!(["10.99.0.0/16"]));
+        let networks = v["networks"].to_string();
+        assert!(networks.contains("127.0.0.0/8") && networks.contains("169.254.0.0/16"), "{networks}");
+        assert!(networks.contains("10.99.0.0/16") && !networks.contains("10.0.0.0/8"), "{networks}");
+        // Hosted mode: a window on the server is not the owner's to open.
+        let (st, _, body) = http(port, "POST", "/api/v1/browser/open", Some(&cookie), Some(serde_json::json!({})));
+        assert_eq!(st, 403, "{body}");
+        assert!(body.contains("not available on a project server"), "{body}");
+    }));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}

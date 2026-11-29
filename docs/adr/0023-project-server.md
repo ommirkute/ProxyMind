@@ -477,6 +477,62 @@ Each step ships alone with tests and keeps single-user mode and every existing c
    `127.0.0.1`, `[::1]`, `::ffff:127.0.0.1`, `169.254.169.254`, the server's own address, and a name that resolves to
    each, cannot send through replay, race, scan, crawl, workflow, proof, identity login, stream replay, an integration or
    the assistant; no redirect or upstream rule gets around it; the public and RFC 1918 targets still work.
+
+   *Done 2026-11-29.* What was built, and where it differs from the text above:
+   - **One enforcement point, below every send path.** `pm_replay::Egress` (a trait with `check_host`, `check_addrs`, `check_upstream` and
+     `active`) lives in the `Network` that a project's senders share, as an `EgressHandle`. `Sender::connect_alpn` (HTTP/1.1, HTTP/2, races,
+     streams, tunnels, WebSocket, the proxy) and the QUIC connect of HTTP/3 ask it **inside the connect path**: the name before any lookup, then
+     **every address the name resolved to**, once, and the connection goes to one of exactly those addresses (no second resolution; a hostname
+     override and a transparent-mode pin are checked like any other address). It runs on top of the caller's own check and cannot be lifted by it.
+     Because it is in the sender, the replay, race, group, scan, crawl, discover, fuzzer, workflow, proof, identity login, recon, stream and
+     WebSocket paths need no change of their own, and neither do the proxy, the integration sender, the assistant's two senders (the "local" one
+     is given the handle with `Sender::with_egress`), OIDC discovery and the update check. A redirect is never followed inside a send: every hop
+     a scan, crawl or macro follows is a new send through the same point. With no floor (single-user mode) the handle is empty or inactive and the
+     sender behaves exactly as before: no extra lookups, same bytes.
+   - **`Policy::set_floor(Floor)`** (`pm-policy/src/floor.rs`; `Floor::off()` is the default, `Floor::hosted(config, own_addresses)` the server's).
+     `Policy::scope_check` and `Policy::check_resolved` consult it before the ROE, so a ROE (include, exclude, `deny_networks`, a rules change)
+     cannot lift it, and an in-scope literal address or name is refused at the gate with the floor's reason. `Service::set_egress_floor` sets it
+     live; `pm-service`'s `PolicyEgress` reads it on every connection, so a change reaches senders that already exist.
+   - **What is denied** (`Floor`, always on the resolved address; candidates are the address, its IPv4-mapped form, and the IPv4 address embedded by
+     NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, the deprecated `::a.b.c.d` and ISATAP): `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16` (the metadata
+     service), `224.0.0.0/4`, `240.0.0.0/4` (reserved and broadcast), `100.100.100.200` (Alibaba Cloud), `168.63.129.16` (Azure wire server),
+     `::`, `::1`, `fe80::/10`, `fec0::/10`, `ff00::/8`, `fd00:ec2::254` (AWS, IPv6), Teredo `2001::/32` and local-use NAT64 `64:ff9b:1::/48`;
+     the server's own addresses (listen addresses, interface addresses from `/proc/net` on Linux and the default routes' source addresses
+     elsewhere, what the public origin's host and the machine's host name resolve to; a snapshot, refreshed whenever the settings are saved);
+     and what the admin lists. Names refused before any lookup: `localhost`, `*.localhost`, `metadata.google.internal`, `metadata.goog`, `metadata`,
+     `instance-data`, `instance-data.ec2.internal`. RFC 1918, unique-local and shared (100.64/10) ranges stay allowed (question 8).
+   - **Upstream proxies.** Under a floor a project may name only hosts in `egress.upstream_allow` (default none): `network_set` refuses others
+     when they are saved and the sender refuses them at every connection (an older file's rule cannot send), the proxy's own addresses go through
+     the same address check, and the proxy is given the **checked address** of the target, never the name, for SOCKS5 and CONNECT (so it cannot
+     resolve again). Two consequences: a name only the proxy can resolve (remote DNS) is refused under a floor, and plain HTTP through an HTTP
+     proxy still goes by name (the proxy takes `Host` from the absolute-form target), so that one second resolution happens on the proxy's side.
+   - **Server settings** `egress` in `server.db` (`server_settings`): `deny` (CIDRs or addresses), `upstream_allow`, `integrations_allow_private`.
+     `GET`/`PUT /api/v1/auth/settings/egress` (server admin; the change needs a fresh sign-in; audited as `egress_settings_changed`); the
+     built-in list cannot be shortened. `proxymind serve --egress-deny CIDR` and `--egress-upstream-allow HOST` add to what is saved (shown as
+     `command_line`). `serve` applies the floor and hosted mode **before** anything connects or opens a port; a saved text that does not parse
+     stops the start (fail closed). The settings are a server's, not a project's: they are not in the project file, so an import or an export
+     neither carries nor reads them.
+   - **An operator's exemption** (not in the text above): `serve --egress-allow ADDRESS`, command line only, exempts loopback and the server's own
+     addresses (an identity provider on the same machine; the plain-HTTP OIDC provider of the browser test needs it) and nothing else: metadata,
+     link-local, multicast, reserved ranges and the admin's `deny` entries cannot be exempted, and no API setting reaches it.
+   - **Integrations.** `allow_private` only counts when the admin set `integrations_allow_private` (saving it without that is refused with a
+     message naming the setting; at send time the flag is `allow_private && floor.integrations_allow_private()`); the floor still refuses
+     loopback, link-local and the server's own addresses even then.
+   - **Hosted mode** (`Service::set_hosted`, set by `serve` and by `AppState::with_server_mode`; it is a flag of the `TrustGate`, so the
+     watchers see it): `listeners_set` and any saved `proxy_listeners` (never synced), `browser_open`, `collaborator_listen`,
+     `collaborator_smtp`, plugin enable, hook and permission changes, and the update settings and check are refused with `403` and "… is not
+     available on a project server" after the role check; no plugin is listed or runs (`installed_plugins` and the registry are empty, so the
+     passive checks, hooks, panels and active checks find none). The access matrix lists these routes as denied for every caller.
+   - **Not done here, left as stated:** the project host's `ProjectHost` and a per-project egress override (step 3 and later); the shared
+     Collaborator listener (3.6); the UI page for the egress settings (step 8, the API is there); an outbound call that no `Sender` makes (the
+     headless browser reaches targets only through the sender, by request interception; `proxymind ci` and the standalone `run_regression` are
+     single-user and have no floor). `own_addresses` is a snapshot.
+   - **Tests.** `pm-policy` unit tests (every encoding, the allowed ranges, names); `pm-replay/tests/egress.rs` (name, override, pin, mapped,
+     upstream, tunnels, handle-only sender, inactive floor, bytes); `pm-service/tests/egress_floor.rs` (the step's test: 11 targets, replay,
+     race, scan, crawl, workflow, proof, identity login, stream replay, WebSocket replay and an integration, the canary on loopback never sees a
+     connection; the floor changes live and a rules change cannot lift it; allowed traffic is byte for byte; RFC 1918 and public targets pass;
+     upstream and integration rules), `pm-service/tests/hosted.rs`, `pm-assistant/tests/egress.rs`, the settings and refusals through the
+     real router in `pm-api/tests/server_mode.rs`, the access matrix, and `pm-cli/tests/serve.rs` against a running `proxymind serve`.
 3. **Catalogue and host with several projects.** `projects` and `project_trust` tables, layout, `ProjectHost` with lazy
    open, idle close, residency and limits, `default_project`, per-project home and audit key, `serve --accounts` without
    `--project` (empty catalogue), console `proxymind server project create|list`. An existing server started with

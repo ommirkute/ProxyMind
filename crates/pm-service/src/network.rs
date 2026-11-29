@@ -48,7 +48,8 @@ pub fn sync_listeners(store: &Store, listeners: &Listeners) -> Result<()> {
 /// Like [`sync_listeners`], but a project that is not trusted in this installation gets no extra listeners
 /// (safe mode, threat model F-2): the file's say-so does not open sockets.
 pub fn sync_listeners_gated(store: &Store, listeners: &Listeners, gate: &crate::TrustGate) -> Result<()> {
-    if gate.is_trusted(store) {
+    // A project server opens no ports for a project (ADR-0023): the saved listeners stay saved and unused.
+    if gate.is_trusted(store) && !gate.is_hosted() {
         sync_listeners(store, listeners)
     } else {
         listeners.sync(&[]);
@@ -126,6 +127,12 @@ impl Service {
                     )));
                 }
             }
+        }
+        // On a project server only the upstream proxies the administrator listed may be named (ADR-0023); the
+        // sender checks again at every connection.
+        let floor = self.egress_floor();
+        for p in cfg.upstream_rules.iter().filter_map(pm_replay::UpstreamRule::proxy) {
+            floor.check_upstream(&p.host).map_err(ServiceError::Invalid)?;
         }
         // Rejects settings the sender cannot use before anything is saved.
         Network::new().set(cfg.clone()).map_err(|e| ServiceError::Invalid(format!("{e:#}")))?;
@@ -294,6 +301,7 @@ impl Service {
     /// interface lets other machines use the proxy.
     pub fn listeners_set(&self, actor: &Actor, mut list: Vec<ListenerConfig>) -> Result<ListenersView> {
         self.require_actor(actor, Perm::ListenersWrite)?;
+        self.refuse_hosted("adding or changing proxy listeners")?;
         // A masked password keeps the one saved for the same address.
         let saved = self.store.read(load_listeners)?;
         for l in list.iter_mut().filter(|l| l.password == pm_proxy::listeners::MASKED_PASSWORD) {

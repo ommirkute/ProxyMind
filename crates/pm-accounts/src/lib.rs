@@ -34,6 +34,7 @@
 
 mod audit;
 mod clock;
+mod egress;
 mod error;
 mod key;
 mod login;

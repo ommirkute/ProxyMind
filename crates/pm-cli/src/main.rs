@@ -351,6 +351,20 @@ enum Command {
         /// Speak only HTTP/1.1 to proxy clients (HTTP/2 is offered by default).
         #[arg(long)]
         no_http2: bool,
+        /// Refuse these networks as send destinations, on top of the built-in egress floor (loopback, link-local and
+        /// cloud metadata addresses, this server's own addresses) and what the administrator saved in the server
+        /// settings. CIDR or single address, repeatable: e.g. the management network, 10.99.0.0/16.
+        #[arg(long = "egress-deny", value_name = "CIDR")]
+        egress_deny: Vec<String>,
+        /// An upstream proxy host that projects may use (repeatable). Without one, no project can name an upstream
+        /// proxy on this server.
+        #[arg(long = "egress-upstream-allow", value_name = "HOST")]
+        egress_upstream_allow: Vec<String>,
+        /// Exempt an address from the egress floor, for something on this machine that the server must reach (an
+        /// identity provider on loopback): only loopback and this server's own addresses can be exempted; metadata,
+        /// link-local and the other built-in ranges stay refused. Command line only. Repeatable.
+        #[arg(long = "egress-allow", value_name = "ADDRESS")]
+        egress_allow: Vec<String>,
     },
     /// Administer a project server from its own host.
     Server {
@@ -1925,6 +1939,9 @@ struct ServeArgs {
     trusted_proxy: Vec<IpAddr>,
     proxy: Option<SocketAddr>,
     no_http2: bool,
+    egress_deny: Vec<String>,
+    egress_upstream_allow: Vec<String>,
+    egress_allow: Vec<String>,
 }
 
 /// `proxymind serve --accounts`: the project server (ADR-0022 step 4).
@@ -1976,6 +1993,39 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
 
     let home = home_dir(cli)?;
     let service = Arc::new(open_service(&cli.project, None)?);
+    // Hosted mode and the egress floor (ADR-0023, F-23) come before anything can connect or open a port: a project's
+    // rules cannot point the server's senders at the server itself, loopback, link-local or a metadata address, and
+    // a project file opens no listener and runs no plugin here.
+    service.set_hosted(true);
+    let egress = pm_api::egress_api::EgressRuntime {
+        listen: vec![a.listen],
+        names: [Some(plan.public_origin.clone()), pm_service::host_name()]
+            .into_iter()
+            .flatten()
+            .filter_map(|o| {
+                let host = o.split_once("://").map_or(o.as_str(), |(_, rest)| rest);
+                let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+                let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+                let host = match host.strip_prefix('[') {
+                    Some(v6) => v6.split(']').next().unwrap_or_default(),
+                    None => host.rsplit_once(':').filter(|(_, p)| p.parse::<u16>().is_ok()).map_or(host, |(h, _)| h),
+                };
+                (!host.is_empty()).then(|| host.to_string())
+            })
+            .collect(),
+        command_line: pm_service::pm_policy::FloorConfig {
+            deny: a.egress_deny.clone(),
+            upstream_allow: a.egress_upstream_allow.clone(),
+            integrations_allow_private: false,
+        },
+        exceptions: a.egress_allow.clone(),
+    };
+    let floor = pm_api::egress_api::start(&accounts, &service, &egress).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    eprintln!(
+        "Egress floor on: {} networks refused, {} of this server's own addresses.",
+        floor.networks().len(),
+        floor.own_addresses().len()
+    );
     // The project's audit chain is keyed with a key derived from the server key (agents and members cannot read it).
     let audit_key =
         pm_service::pm_policy::audit::HmacKey::new(&accounts.server_key().derive(pm_accounts::KeyPurpose::AuditChain))?;
@@ -2035,7 +2085,7 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
 
     let project_id = service.project_id()?;
     let clock: Arc<dyn pm_accounts::Clock> = Arc::new(pm_accounts::SystemClock);
-    let sm = pm_api::ServerMode::new(accounts, clock, project_id, plan.clone());
+    let sm = pm_api::ServerMode::new(accounts, clock, project_id, plan.clone()).with_egress(egress);
     let state = pm_api::AppState::new(
         service,
         Actor::parse("human:server")?,
@@ -3234,6 +3284,9 @@ async fn run() -> Result<()> {
             trusted_proxy,
             proxy,
             no_http2,
+            egress_deny,
+            egress_upstream_allow,
+            egress_allow,
         } => {
             let args = ServeArgs {
                 accounts: *accounts,
@@ -3248,6 +3301,9 @@ async fn run() -> Result<()> {
                 trusted_proxy: trusted_proxy.clone(),
                 proxy: *proxy,
                 no_http2: *no_http2,
+                egress_deny: egress_deny.clone(),
+                egress_upstream_allow: egress_upstream_allow.clone(),
+                egress_allow: egress_allow.clone(),
             };
             serve_command(&cli, args).await?;
         }

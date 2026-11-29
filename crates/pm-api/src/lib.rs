@@ -22,6 +22,7 @@
 mod auth_api;
 mod contract_table;
 pub mod contracts;
+pub mod egress_api;
 pub mod listen;
 mod mcp_api;
 mod oidc_api;
@@ -114,6 +115,8 @@ impl AppState {
     pub fn with_server_mode(mut self, server: ServerMode) -> Self {
         // Roles come from memberships now: an actor the guard did not register is a viewer (deny by default).
         self.service.set_access_control(true);
+        // A project server acts for projects, not for the machine: no listeners, browser or plugins (ADR-0023).
+        self.service.set_hosted(true);
         // Memberships are filed under this id, so it is the one the URL names.
         self.project_id = Arc::new(server.project_id.clone());
         self.server = Some(Arc::new(server));

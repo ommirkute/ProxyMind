@@ -220,6 +220,16 @@ async fn rest_rows(server: &Server) -> Vec<(String, [bool; 6])> {
         let body = match (method.as_str(), op.path.as_str()) {
             ("POST", "/api/v1/auth/invites") => Some(json!({ "role": "viewer" })),
             ("PUT", "/api/v1/auth/settings/passkey-required") => Some(json!({ "required": false })),
+            // Host-local acts, which a project server refuses to everyone (ADR-0023): the body parses, so the refusal
+            // is what answers.
+            ("PUT", "/api/v1/proxy/listeners") => Some(json!({ "listeners": [] })),
+            ("POST", "/api/v1/collaborator/listener" | "/api/v1/collaborator/smtp") => {
+                Some(json!({ "listen": "127.0.0.1:0" }))
+            }
+            ("PUT", "/api/v1/plugins/{name}") => Some(json!({ "enabled": true })),
+            ("PUT", "/api/v1/plugins/{name}/hooks/{kind}") => Some(json!({ "action": "enable" })),
+            ("PUT", "/api/v1/update") => Some(json!({ "enabled": false })),
+            ("PUT", "/api/v1/auth/settings/egress") => Some(json!({})),
             ("POST", "/api/v1/tokens") => Some(json!({ "kind": "agent", "name": "matrix-made" })),
             // A body that parses and then fails validation (the issuer), so the role is what decides and nothing is made.
             ("POST" | "PUT", "/api/v1/auth/oidc/providers" | "/api/v1/auth/oidc/providers/{id}") => {

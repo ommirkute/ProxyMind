@@ -23,6 +23,7 @@ mod custom_checks;
 mod devices;
 mod discover;
 mod dom_test;
+mod egress;
 mod engage;
 mod events;
 mod evidence;
@@ -43,7 +44,9 @@ mod login_record;
 pub mod mcp_args;
 mod memory;
 mod mobile;
+mod own_addresses;
 pub use mobile::qr_svg;
+pub use own_addresses::{host_name, own_addresses};
 mod model;
 mod network;
 mod openapi;
@@ -460,9 +463,14 @@ impl Service {
         store.set_on_ws_messages(Box::new(move |rows| ws_bus.publish_ws(rows)));
         let stream_bus = bus.clone();
         store.set_on_streams(Box::new(move |rows| stream_bus.publish_streams(rows)));
+        // The egress floor (ADR-0023) rides on the network settings every sender of this project shares (the proxy,
+        // the integration, assistant and OIDC senders too): it reads the policy's floor each time, and does nothing
+        // until a server sets one.
+        let policy = std::sync::Arc::new(policy);
+        egress::attach(sender.network(), &policy);
         let svc = Self {
             limiter: RateLimiter::new(limits.max_rps_per_host, limits.max_concurrency),
-            policy: std::sync::Arc::new(policy),
+            policy,
             store,
             sender,
             redactors: parking_lot::Mutex::default(),

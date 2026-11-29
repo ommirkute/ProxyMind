@@ -36,6 +36,7 @@ use crate::auth_api::{
     auth_sessions_revoke_all, auth_setup, auth_state, auth_totp_begin, auth_totp_confirm, auth_totp_disable,
     auth_user_disable, auth_user_enable, auth_user_reset_second_factor, auth_users,
 };
+use crate::egress_api::{egress_get, egress_set};
 use crate::mcp_api::{MCP_BODY_LIMIT, mcp_endpoint};
 use crate::oidc_api::{
     oidc_callback, oidc_identities, oidc_identity_remove, oidc_invite, oidc_link, oidc_provider_create,
@@ -415,6 +416,10 @@ pub fn server_api() -> Router<AppState> {
         .route(
             "/auth/settings/passkey-required",
             axum::routing::put(passkey_required_set).layer(axum::extract::DefaultBodyLimit::max(AUTH_BODY_LIMIT)),
+        )
+        .route(
+            "/auth/settings/egress",
+            get(egress_get).put(egress_set).layer(axum::extract::DefaultBodyLimit::max(AUTH_BODY_LIMIT)),
         )
         .route("/auth/users/{id}/enrolment-link", post(user_enrolment_link))
         // OIDC sign-in (ADR-0022 step 8).

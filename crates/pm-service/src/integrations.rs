@@ -794,6 +794,12 @@ impl Service {
         if input.name != name {
             return invalid("the name in the body and in the path must be the same");
         }
+        if input.allow_private && !self.egress_floor().integrations_allow_private() {
+            return invalid(
+                "allowing private destinations needs this server's administrator (egress setting \
+                 integrations_allow_private)",
+            );
+        }
         let list = self.integrations_load()?;
         let old = list.iter().find(|i| i.name == name).cloned();
         if old.is_none() && list.len() >= MAX_INTEGRATIONS {

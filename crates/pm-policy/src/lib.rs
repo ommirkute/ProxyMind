@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod checkpoint;
+pub mod floor;
 pub mod payload;
 pub mod ratelimit;
 pub mod roe;
@@ -18,6 +19,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use floor::{Floor, FloorConfig};
 pub use ratelimit::{Permit, RateLimiter, Wait};
 pub use roe::Roe;
 pub use scope::{Target, UrlPattern};
@@ -202,11 +204,18 @@ pub struct Policy {
     /// carries a cap (a `pm3_` token, ADR-0022). The rules of engagement can only narrow it further, never widen it:
     /// [`Policy::evaluate`] checks the cap first, so it holds for approvals, every API, MCP and the CLI alike.
     caps: parking_lot::RwLock<std::collections::HashMap<String, Tier>>,
+    /// Where a server's senders may never connect, whatever the rules say (ADR-0023, F-23). Off unless a server sets
+    /// it; the rules cannot lift it.
+    floor: parking_lot::RwLock<std::sync::Arc<Floor>>,
 }
 
 impl Policy {
     pub fn new(roe: Roe) -> Self {
-        Self { roe: parking_lot::RwLock::new(std::sync::Arc::new(roe)), caps: Default::default() }
+        Self {
+            roe: parking_lot::RwLock::new(std::sync::Arc::new(roe)),
+            caps: Default::default(),
+            floor: Default::default(),
+        }
     }
 
     /// Caps `actor` at `cap` (or removes the cap with `None`). Credentials set this when they authenticate; a person
@@ -241,8 +250,24 @@ impl Policy {
         *self.roe.write() = std::sync::Arc::new(roe);
     }
 
+    /// Sets the egress floor (see [`Floor`]): a server calls this with the administrator's settings; it is checked next
+    /// to the rules in [`Policy::scope_check`] and [`Policy::check_resolved`], and a rules change cannot lift it.
+    pub fn set_floor(&self, floor: Floor) {
+        *self.floor.write() = std::sync::Arc::new(floor);
+    }
+
+    /// The floor in force now ([`Floor::off`] unless a server set one).
+    pub fn floor(&self) -> std::sync::Arc<Floor> {
+        self.floor.read().clone()
+    }
+
     /// Whether a target is in scope, with the reason.
     pub fn scope_check(&self, t: &Target) -> Result<(), String> {
+        let floor = self.floor();
+        floor.check_host(&t.host)?;
+        if let Some(ip) = t.ip {
+            floor.check_addrs(&[ip])?;
+        }
         if let Some(ip) = t.ip
             && let Some(net) = self.denied_network(ip)
         {
@@ -261,6 +286,7 @@ impl Policy {
     /// Checks addresses a host name resolved to, right before connecting.
     /// Stops in-scope names that point at denied networks (DNS rebinding).
     pub fn check_resolved(&self, addrs: &[IpAddr]) -> Result<(), String> {
+        self.floor().check_addrs(addrs)?;
         for &ip in addrs {
             if let Some(net) = self.denied_network(ip) {
                 return Err(format!("host resolves to {ip}, which is in a denied network ({net})"));

@@ -3632,6 +3632,39 @@
           }
         ]
       },
+      "EgressView": {
+        "properties": {
+          "command_line": {
+            "$ref": "#/components/schemas/FloorConfig",
+            "description": "What `proxymind serve` was started with (`--egress-deny`, `--egress-upstream-allow`): added to the saved lists,\nchanged only by restarting."
+          },
+          "networks": {
+            "description": "Every network refused now: the built-in ones, the saved and the command line's.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "own_addresses": {
+            "description": "The server's own addresses the floor refuses (a snapshot taken when the settings were last applied).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/FloorConfig",
+            "description": "What an administrator saved here."
+          }
+        },
+        "required": [
+          "settings",
+          "command_line",
+          "networks",
+          "own_addresses"
+        ],
+        "type": "object"
+      },
       "EngageExchange": {
         "additionalProperties": false,
         "description": "Body of `POST /engage/references`, `/engage/csrf` and `/engage/clickjacking`.",
@@ -4631,6 +4664,34 @@
         "required": [
           "id"
         ],
+        "type": "object"
+      },
+      "FloorConfig": {
+        "additionalProperties": false,
+        "description": "What a server's administrator sets (the server settings `egress.*`).",
+        "properties": {
+          "deny": {
+            "default": [],
+            "description": "Extra networks to refuse, as CIDRs or single addresses (`10.99.0.0/16`, `192.168.1.5`). Added to the built-in\nlist; nothing here can remove from it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "integrations_allow_private": {
+            "default": false,
+            "description": "Let an integration's \"allow private destinations\" setting take effect (an office Jira). Loopback, link-local\nand the rest of the floor are refused even then. Off by default.",
+            "type": "boolean"
+          },
+          "upstream_allow": {
+            "default": [],
+            "description": "Upstream proxy hosts a project may name. Empty (the default) means no project can use an upstream proxy.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "Flow": {
@@ -19956,6 +20017,70 @@
           }
         },
         "summary": "Server mode: end one of the user's sessions by its reference."
+      }
+    },
+    "/api/v1/auth/settings/egress": {
+      "get": {
+        "operationId": "egress_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EgressView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, server admins: the egress floor's settings: what an administrator saved, what the command line added, every network refused now and the server's own addresses refused."
+      },
+      "put": {
+        "operationId": "egress_set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FloorConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EgressView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, server admins: replace the egress floor's settings (`deny` more networks, `upstream_allow` proxy hosts, `integrations_allow_private`). The built-in floor (loopback, link-local and cloud metadata addresses, the server's own addresses) cannot be lifted. Needs a fresh sign-in; audited; applies at once to every sender."
       }
     },
     "/api/v1/auth/settings/passkey-required": {

@@ -1068,6 +1068,20 @@ export type Edit =
       replace: string;
     };
 
+export interface EgressView {
+  /**
+   * What `proxymind serve` was started with (`--egress-deny`, `--egress-upstream-allow`): added to the saved lists,
+   * changed only by restarting.
+   */
+  command_line: FloorConfig;
+  /** Every network refused now: the built-in ones, the saved and the command line's. */
+  networks: string[];
+  /** The server's own addresses the floor refuses (a snapshot taken when the settings were last applied). */
+  own_addresses: string[];
+  /** What an administrator saved here. */
+  settings: FloorConfig;
+}
+
 /** Body of `POST /engage/references`, `/engage/csrf` and `/engage/clickjacking`. */
 export interface EngageExchange {
   /** CSRF only: submit the form when the page loads. */
@@ -1384,6 +1398,22 @@ export interface FindingUpdate {
   severity?: "critical" | "high" | "medium" | "low" | "info";
   /** Humans: suspected, confirmed, false_positive, reported, fixed, accepted_risk. Agents: suspected. */
   status?: string | null;
+}
+
+/** What a server's administrator sets (the server settings `egress.*`). */
+export interface FloorConfig {
+  /**
+   * Extra networks to refuse, as CIDRs or single addresses (`10.99.0.0/16`, `192.168.1.5`). Added to the built-in
+   * list; nothing here can remove from it.
+   */
+  deny?: string[];
+  /**
+   * Let an integration's "allow private destinations" setting take effect (an office Jira). Loopback, link-local
+   * and the rest of the floor are refused even then. Off by default.
+   */
+  integrations_allow_private?: boolean;
+  /** Upstream proxy hosts a project may name. Empty (the default) means no project can use an upstream proxy. */
+  upstream_allow?: string[];
 }
 
 /** A marker that reached a sink. */

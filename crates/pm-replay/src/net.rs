@@ -203,7 +203,7 @@ fn valid_rule_pattern(p: &str) -> bool {
 
 impl UpstreamRule {
     /// The proxy this rule uses, in the form the sender works with; `None` for `direct`.
-    fn proxy(&self) -> Option<UpstreamProxy> {
+    pub fn proxy(&self) -> Option<UpstreamProxy> {
         match parse_via(&self.via).ok()? {
             Via::Direct => None,
             Via::Proxy { kind, host, port } => Some(UpstreamProxy {
@@ -374,19 +374,65 @@ struct Loaded {
     certs: Vec<(String, TlsConnector, TlsConnector)>,
 }
 
+/// What a server holds every outgoing connection to (the egress floor, ADR-0023 and threat model F-23). `pm-replay`
+/// only asks; the policy behind it lives in a higher crate. All three checks run inside the connect path, so every
+/// send, race, scan, crawl, stream, WebSocket and tunnel that goes through a [`crate::Sender`] is held to them.
+pub trait Egress: Send + Sync {
+    /// Whether there is a floor to enforce now. An inactive one is skipped entirely (no extra lookups): single-user
+    /// mode behaves exactly as before.
+    fn active(&self) -> bool;
+    /// A host name or literal address, before any lookup.
+    fn check_host(&self, host: &str) -> std::result::Result<(), String>;
+    /// Every address a name resolved to (or a literal address): the connection goes to one of exactly these.
+    fn check_addrs(&self, addrs: &[IpAddr]) -> std::result::Result<(), String>;
+    /// Whether this host may serve as an upstream proxy.
+    fn check_upstream(&self, host: &str) -> std::result::Result<(), String>;
+}
+
+/// A shared, replaceable [`Egress`]: `Sender`s made from one `Network` (the service's, the proxy's, the integration
+/// and assistant senders) all see a change at once. Empty (the default) refuses nothing.
+#[derive(Clone, Default)]
+pub struct EgressHandle(Arc<RwLock<Option<Arc<dyn Egress>>>>);
+
+impl EgressHandle {
+    pub fn set(&self, egress: Option<Arc<dyn Egress>>) {
+        *self.0.write() = egress;
+    }
+
+    /// The egress in force, if there is one and it has anything to enforce.
+    pub fn get(&self) -> Option<Arc<dyn Egress>> {
+        self.0.read().clone().filter(|e| e.active())
+    }
+}
+
 /// Live network settings shared by every `Sender` in a process.
 #[derive(Clone)]
-pub struct Network(Arc<RwLock<Arc<Loaded>>>);
+pub struct Network {
+    loaded: Arc<RwLock<Arc<Loaded>>>,
+    egress: EgressHandle,
+}
 
 impl Default for Network {
     fn default() -> Self {
-        Self(Arc::new(RwLock::new(Arc::new(Loaded { config: NetConfig::default(), proxies: vec![], certs: vec![] }))))
+        Self {
+            loaded: Arc::new(RwLock::new(Arc::new(Loaded {
+                config: NetConfig::default(),
+                proxies: vec![],
+                certs: vec![],
+            }))),
+            egress: EgressHandle::default(),
+        }
     }
 }
 
 impl Network {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The egress floor handle senders of this network share.
+    pub fn egress_handle(&self) -> EgressHandle {
+        self.egress.clone()
     }
 
     /// Applies new settings; on error the old ones stay in place.
@@ -399,38 +445,38 @@ impl Network {
             .map(|c| Ok((c.host.clone(), load_cert(c, false)?, load_cert(c, true)?)))
             .collect::<Result<Vec<_>>>()?;
         let proxies = config.upstream_rules.iter().map(UpstreamRule::proxy).collect();
-        *self.0.write() = Arc::new(Loaded { config, proxies, certs });
+        *self.loaded.write() = Arc::new(Loaded { config, proxies, certs });
         Ok(())
     }
 
     pub fn config(&self) -> NetConfig {
-        self.0.read().config.clone()
+        self.loaded.read().config.clone()
     }
 
     /// The proxy `host` is reached through (`None`: directly), from the first upstream rule that covers it.
     pub(crate) fn upstream_for(&self, host: &str) -> Option<UpstreamProxy> {
-        let l = self.0.read();
+        let l = self.loaded.read();
         let (i, _) = l.config.resolve(host)?;
         l.proxies.get(i).cloned().flatten()
     }
 
     /// Which upstream rule covers `host` (see [`NetConfig::resolve`]).
     pub fn resolve(&self, host: &str) -> Option<(usize, Option<String>)> {
-        self.0.read().config.resolve(host)
+        self.loaded.read().config.resolve(host)
     }
 
     /// The fixed address for a host name, if an override matches.
     pub fn address_for(&self, host: &str) -> Option<IpAddr> {
-        self.0.read().config.hosts.iter().find(|h| host_matches(&h.host, host)).map(|h| h.address)
+        self.loaded.read().config.hosts.iter().find(|h| host_matches(&h.host, host)).map(|h| h.address)
     }
 
     /// Whether the proxy should tunnel TLS to this host without intercepting it.
     pub fn passthrough(&self, host: &str) -> bool {
-        self.0.read().config.tls_passthrough.iter().any(|p| host_matches(p, host))
+        self.loaded.read().config.tls_passthrough.iter().any(|p| host_matches(p, host))
     }
 
     pub(crate) fn tls_for(&self, host: &str, verify: bool) -> Option<TlsConnector> {
-        let l = self.0.read();
+        let l = self.loaded.read();
         l.certs.iter().find(|(p, ..)| host_matches(p, host)).map(|(_, a, b)| if verify { b.clone() } else { a.clone() })
     }
 }

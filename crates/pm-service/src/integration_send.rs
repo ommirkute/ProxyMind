@@ -413,7 +413,10 @@ impl Service {
             None => return Err(fail("the address has no host".into(), None, 0)),
         };
         let ep = pm_replay::Endpoint::new(p.url.scheme(), &ep_host, p.url.port_or_known_default().unwrap_or(443));
-        let (plain, allow) = (p.url.scheme() == "http", integ.allow_private);
+        // On a project server "allow private destinations" only counts when the administrator allowed it (ADR-0023); the
+        // egress floor still refuses loopback, link-local and the server's own addresses whatever this says.
+        let (plain, allow) =
+            (p.url.scheme() == "http", integ.allow_private && self.egress_floor().integrations_allow_private());
         let check = move |ips: &[IpAddr]| guard_addresses(ips, plain, allow);
         let tuning = self.integration_tuning();
         let max = if retry { tuning.max_attempts.max(1) } else { 1 };
