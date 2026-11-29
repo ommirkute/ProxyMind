@@ -300,6 +300,10 @@ perms! {
     /// asked: the server checks the account (`project_creation = admins`: a server administrator), and the table
     /// says it is an owner's kind of act, since the person named as first owner becomes its owner.
     ProjectsCreate,
+    /// Import a project file as a new project on a project server (ADR-0023 step 6, F-24): a server administrator's act
+    /// (the project does not exist yet, so no member's role can be asked), by rebuild: the file is never opened as a
+    /// project. The person named as first owner becomes its owner, and the project opens in safe mode.
+    ProjectsImport,
     /// Rename, archive and unarchive a project (ADR-0023): its owner's act, with a fresh sign-in.
     ProjectArchive,
     /// Delete a project: it goes to the server's trash for a few days, then goes for good with its backups.
@@ -577,6 +581,12 @@ impl Perm {
                 true,
                 "Create a project and name its first owner (on a project server, a server administrator's act; the account side checks who)",
                 "only a server administrator can create projects",
+            ),
+            Perm::ProjectsImport => rule(
+                OWNER,
+                true,
+                "Import a project file as a new project by rebuild (on a project server, a server administrator's act: fresh sign-in, the file is validated and rebuilt, the project opens in safe mode)",
+                "only a server administrator can import projects",
             ),
             Perm::ProjectArchive => rule(
                 OWNER,

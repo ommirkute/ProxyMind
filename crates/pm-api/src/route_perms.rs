@@ -42,7 +42,7 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         | ("POST", "/tools/request-transform" | "/tools/token-analyzer") => Needs(Perm::Info),
         // Account endpoints, the project list and the MCP endpoint: their handlers decide.
         (_, t) if t.starts_with("/auth/") && !t.starts_with("/auth/members") => Open,
-        ("GET" | "POST", "/projects") => Open,
+        ("GET" | "POST", "/projects") | ("POST", "/projects/import") => Open,
         (_, t) if t.starts_with("/admin/projects") => Open,
         ("POST", "/mcp") => Open,
         (_, "/auth/members" | "/auth/members/{user_id}") => Needs(Perm::MembersManage),

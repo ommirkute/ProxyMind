@@ -37,6 +37,7 @@ mod hidden_paths;
 mod history;
 mod hosted;
 mod identity;
+mod import;
 mod integration_events;
 mod integration_payload;
 mod integration_send;
@@ -115,6 +116,10 @@ pub use hidden_paths::JsSweep;
 pub use history::{ExchangePage, UI_STATE_MAX};
 pub use hosted::{RunAsCheck, Slot, SlotPool, StorageState};
 pub use identity::{IdentityCheck, IdentityInfo};
+pub use import::{
+    ImportedSegmentStatus, ProjectImportOptions, check_source_audit, import_project_file, imported_record_detail,
+    setting_rule, verify_imported_segments,
+};
 pub use integration_payload::{
     WEBHOOK_VERSION, WebhookCount, WebhookData, WebhookFinding, WebhookIssue, WebhookLink, WebhookPayload,
     WebhookProof, WebhookScan, WebhookSummary, WebhookTop,

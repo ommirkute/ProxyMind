@@ -7,6 +7,16 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Import by rebuild** (ADR-0023 step 6; threat model F-24 closed). A server administrator (a person, fresh sign-in) imports a project file, or a sealed one with
+  its passphrase, as a **new project** (`POST /projects/import`, Projects page, `proxymind server project import`). The file is never opened as a project:
+  it is read in quarantine (read-only, immutable, defensive mode, no triggers or views), refused unless its schema is exactly what this release makes
+  (extra triggers, views, virtual tables, a page count that lies, a damaged page, wrong types, a blob that decompresses huge or does not match its hash), and
+  a new file is written row by row through typed readers, with a **new project id**, the traffic byte for byte, listeners dropped, schedules, workflow
+  triggers and integrations off, the assistant's address and key variable reset, live approvals denied and no trust record (the project opens in safe mode).
+  The file's audit log is kept as a read-only segment, vouched for by the new chain's first keyed record and checked by `GET /audit/verify`. The upload is
+  streamed to disk with a limit (`max_import_bytes`, 2 GiB), the catalogue state `importing` is cleaned up after a crash, and a test fails when a migration
+  adds a table or column the import does not know. New `Perm::ProjectsImport`, host limit `max_import_bytes`, migration 29 (imported audit tables), fuzz
+  target `project_import` in the Nightly matrix.
 - **Export, sealed export and seal at rest** (ADR-0023 step 5). A project's owner (a person with a fresh sign-in; testers and viewers get 403, tokens are
   refused) exports the whole project file (`POST /projects/{id}/project/export`, Projects page): a consistent copy that opens as a project, with identity
   credentials, session macros, upstream proxy passwords and workflow secrets scrubbed unless `secrets: true`, which needs a **second sign-in** (the first

@@ -819,7 +819,7 @@ async fn a_project_file_from_an_older_release_is_backed_up_before_it_is_migrated
         let conn = rusqlite::Connection::open(&file).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         conn.execute_batch("ALTER TABLE identities DROP COLUMN hosts;").unwrap();
-        conn.pragma_update(None, "user_version", version - 1).unwrap();
+        conn.pragma_update(None, "user_version", version - 2).unwrap();
     }
     assert!(pm_service::pm_store::needs_migration(&file).unwrap());
     assert!(m.host.lifecycle().list_backups(&p).is_empty());

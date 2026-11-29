@@ -632,6 +632,86 @@ impl Accounts {
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
+    // ---- import (ADR-0023 step 6) ------------------------------------------------------------------------------
+
+    /// Starts importing a project: a catalogue row in the state `importing` (nothing opens it, nobody is a member of it,
+    /// every route answers the uniform 404) under a **new** id. A server administrator, or the console. `owner` is a
+    /// user id; it must be an active account. The caller rebuilds the file and then calls
+    /// [`Accounts::finish_import_project`] or [`Accounts::abort_import_project`]; a stop in between is cleaned up at the
+    /// next start (`importing_projects`).
+    pub fn begin_import_project(
+        &self,
+        acting: &str,
+        id: &str,
+        name: &str,
+        owner: &str,
+        max_bytes: Option<i64>,
+    ) -> Result<Project> {
+        if !valid_project_id(id) {
+            return Err(AccountError::InvalidArgument("a project id is 24 lower-case hex digits"));
+        }
+        let name = crate::projects::clean_name(name)?;
+        self.tx(|tx| {
+            Self::require_admin_or_console(tx, acting)?;
+            let user = find_user(tx, owner)?.ok_or(AccountError::NoSuchUser)?;
+            if user.status != crate::model::UserStatus::Active {
+                return Err(AccountError::InvalidArgument("the first owner's account is disabled"));
+            }
+            tx.execute(
+                "INSERT INTO projects (id, name, state, created_by, created_at, path_kind, path, max_bytes, audit_key, state_at) \
+                 VALUES (?1, ?2, 'importing', ?3, ?4, 'managed', NULL, ?5, 'project', ?4)",
+                rusqlite::params![id, name, acting, self.now(), max_bytes.unwrap_or(crate::projects::DEFAULT_MAX_BYTES)],
+            )?;
+            self.audit(tx, "project_import_started", Some(owner), &by_label(acting), None, &format!("{id} {name}"))
+        })?;
+        self.project_in(id)
+    }
+
+    /// The rebuilt file is in place and checked: the project becomes `active`, `owner` its first owner. It has **no
+    /// trust record**, so it opens in safe mode until an owner confirms its settings (F-2). `detail` (the imported
+    /// file's hash and the original id) goes into the security log.
+    pub fn finish_import_project(&self, acting: &str, id: &str, owner: &str, detail: &str) -> Result<Project> {
+        self.tx(|tx| {
+            if state_of(tx, id)?.map(|s| s.0).as_deref() != Some("importing") {
+                return Err(AccountError::InvalidArgument("the project is not being imported (state)"));
+            }
+            let user = find_user(tx, owner)?.ok_or(AccountError::NoSuchUser)?;
+            if user.status != crate::model::UserStatus::Active {
+                return Err(AccountError::InvalidArgument("the first owner's account is disabled"));
+            }
+            let now = self.now();
+            tx.execute(
+                "UPDATE projects SET state = 'active', state_at = ?2, prior_state = NULL WHERE id = ?1",
+                rusqlite::params![id, now],
+            )?;
+            tx.execute(
+                "INSERT INTO memberships (project_id, user_id, role, created_at, created_by) \
+                 VALUES (?1, ?2, 'owner', ?3, ?4) ON CONFLICT(project_id, user_id) DO UPDATE SET role = 'owner'",
+                rusqlite::params![id, owner, now, acting],
+            )?;
+            tx.execute("DELETE FROM project_trust WHERE project_id = ?1", [id])?;
+            self.audit(tx, "project_imported", Some(owner), &by_label(acting), None, &format!("{id} {detail}"))
+        })?;
+        self.project_in(id)
+    }
+
+    /// An import that did not finish: the row goes (it never had members, tokens or trust). Does nothing for a project
+    /// that is not `importing`.
+    pub fn abort_import_project(&self, id: &str, why: &str) -> Result<()> {
+        self.tx(|tx| {
+            if state_of(tx, id)?.map(|s| s.0).as_deref() != Some("importing") {
+                return Ok(());
+            }
+            tx.execute("DELETE FROM projects WHERE id = ?1 AND state = 'importing'", [id])?;
+            self.audit(tx, "project_import_failed", None, "system", None, &format!("{id} {why}"))
+        })
+    }
+
+    /// Imports that a stop left half done: found at start, and cleaned up (`abort_import_project`, and the directory).
+    pub fn importing_projects(&self) -> Result<Vec<Project>> {
+        Ok(self.list_projects()?.into_iter().filter(|p| p.state == "importing").collect())
+    }
+
     /// Validates an id the caller is about to use as a directory name.
     pub fn checked_project_id(id: &str) -> Result<&str> {
         if valid_project_id(id) {

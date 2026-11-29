@@ -417,6 +417,9 @@ class _AuditVerificationRequired(TypedDict):
 class AuditVerification(_AuditVerificationRequired, total=False):
     """The result of checking the audit log."""
     error: _t.Optional[str]
+    # Audit logs this project brought from elsewhere when it was imported (ADR-0023 step 6), each kept whole and
+    # checked on its own terms: they have no key check, because they were written under another server's.
+    imported_segments: _t.List["ImportedSegmentStatus"]
 
 
 class _AuthCheckRequired(TypedDict):
@@ -2097,6 +2100,42 @@ class ImportResult(TypedDict):
     skipped: _t.List[str]
 
 
+class ImportSummaryView(TypedDict):
+    """What the rebuild left out, switched off or reset, for the person who imported the file."""
+    # Records of the file's own audit log, kept whole as a read-only segment.
+    audit_records: int
+    bytes: int
+    # Settings that were not copied, each with why.
+    dropped_settings: _t.List[str]
+    exchanges: int
+    imported_audit_segment: int
+    # What was copied but switched off or reset.
+    inert: _t.List[str]
+    # The `project_id` the file said it had (recorded only; the project has a new one). `null` when it said none or
+    # something that is not an id.
+    original_project_id: _t.Optional[str]
+    # Always true: the project opens in safe mode until an owner confirms it.
+    safe_mode: bool
+    # Tables left out on purpose, each with why.
+    skipped: _t.List[str]
+    # The schema version of the file.
+    source_schema: int
+    unreferenced_blobs: int
+
+
+class ImportedSegmentStatus(TypedDict):
+    """The state of one imported audit segment of an open project."""
+    # Hex of the segment's last record hash.
+    head: str
+    original_project_id: _t.Optional[str]
+    problems: _t.List[str]
+    records: int
+    segment: int
+    source_sha256: str
+    # `ok` (the chain, the checkpoints and the vouching record all check) or `failed`.
+    status: str
+
+
 class IntegrationEnabledBody(TypedDict):
     """Body of `PUT /integrations/{name}/enabled`."""
     # Turn it on or off. Turning it on here, as a person, is what makes an integration from a project file send.
@@ -3386,6 +3425,12 @@ class ProjectExportBody(TypedDict, total=False):
     # second sign-in: the first request answers `403 second_sign_in_required`; sign in again and repeat it. Recorded
     # traffic is never changed, so a cookie in a captured request is in the file either way.
     secrets: bool
+
+
+ProjectImportedView = TypedDict("ProjectImportedView", {
+    "import": "ImportSummaryView",
+    "project": "AdminProjectView",
+})
 
 
 class ProjectQuotaBody(TypedDict):

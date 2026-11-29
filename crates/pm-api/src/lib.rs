@@ -25,6 +25,7 @@ pub mod contracts;
 pub mod egress_api;
 mod export_api;
 pub mod host;
+pub mod import_api;
 pub mod lifecycle;
 mod lifecycle_api;
 pub mod listen;

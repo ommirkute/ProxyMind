@@ -591,6 +591,29 @@ impl Lifecycle {
         }
     }
 
+    /// Cleans up after a stop in the middle of an import (nothing is in progress at start): every catalogue row still
+    /// `importing` is removed with its directory (an import has no members, tokens or trust yet), and `incoming/` is
+    /// emptied. Returns what it did, for the log.
+    pub fn settle_imports(&self) -> Vec<String> {
+        let mut done = Vec::new();
+        for row in self.accounts.importing_projects().unwrap_or_default() {
+            let dir = self.server_home.join("projects").join(&row.id);
+            if dir.exists() && std::fs::remove_dir_all(&dir).is_ok() {
+                done.push(format!("{}: removed the directory of an unfinished import", row.id));
+            }
+            match self.accounts.abort_import_project(&row.id, "the server stopped during the import") {
+                Ok(()) => done.push(format!("{}: an unfinished import was abandoned", row.id)),
+                Err(e) => tracing::warn!("project {}: the unfinished import could not be removed: {e}", row.id),
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(crate::import_api::incoming_dir(&self.server_home)) {
+            for e in rd.filter_map(Result::ok) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        done
+    }
+
     /// Removes what is left in `exports/` (a stop in the middle of a download): nothing is in progress at start.
     pub fn sweep_exports(&self) {
         let dir = self.exports_dir();

@@ -659,6 +659,44 @@ try {
     check(!!lockFile && readFileSync(await lockFile.path()).subarray(0, 7).toString("latin1") === "PMLOCK1", "a sealed export downloads a .pmlock");
     page.off("download", onDownload);
 
+    // Import (ADR-0023 step 6): the administrator imports the exported file. It is rebuilt as a new project (listed, the
+    // administrator its owner), and the page says what was done. A file that is no project file is refused with its
+    // reason and nothing is made; a sealed file needs its passphrase.
+    await page.getByTestId("project-import-file").setInputFiles(await projectFile.path());
+    await page.getByTestId("project-import-name").fill("E2E Imported");
+    await page.getByTestId("project-import").click();
+    await page.getByTestId("project-import-result").waitFor({ timeout: 120000 });
+    await page.getByTestId("project-E2E Imported").waitFor();
+    check((await page.getByTestId("project-import-result").textContent()).includes("safe mode"), "an imported project is reported as in safe mode");
+    check((await page.getByTestId("admin-project-E2E Imported").textContent()).includes("active"), "and is listed as a project of its own");
+    await page.getByTestId("project-import-file").setInputFiles({ name: "junk.pmproj", mimeType: "application/octet-stream", buffer: Buffer.from("this is not a project file".repeat(20)) });
+    await page.getByTestId("project-import-name").fill("E2E Junk");
+    await page.getByTestId("project-import").click();
+    await page.getByRole("alert").waitFor();
+    check((await page.getByRole("alert").first().textContent()).includes("not accepted") && (await page.getByTestId("admin-project-E2E Junk").count()) === 0, "a file that is not a project file is refused and makes nothing");
+    await page.getByTestId("project-import-file").setInputFiles(await lockFile.path());
+    await page.getByTestId("project-import-name").fill("E2E Sealed Import");
+    await page.getByTestId("project-import-pass").fill("not the sealed export passphrase");
+    await page.getByTestId("project-import").click();
+    await page.getByRole("alert").waitFor({ timeout: 120000 });
+    check((await page.getByTestId("admin-project-E2E Sealed Import").count()) === 0, "a sealed file with the wrong passphrase makes nothing");
+    await page.getByTestId("project-import-pass").fill("sealed export passphrase");
+    await page.getByTestId("project-import").click();
+    await page.getByTestId("project-E2E Sealed Import").waitFor({ timeout: 120000 });
+    check(true, "the right passphrase imports a sealed file");
+    for (const name of ["E2E Imported", "E2E Sealed Import"]) {
+      await page.getByTestId(`project-delete-${name}`).click();
+      await page.getByTestId("project-delete-name").fill(name);
+      await page.getByTestId("project-delete-confirm").click();
+      for (let i = 0; i < 100; i++) {
+        await page.reload();
+        await page.getByTestId("projects-page").waitFor();
+        await page.getByTestId("projects-table").waitFor();
+        if ((await page.getByTestId(`project-${name}`).count()) === 0) break;
+        await sleep(150);
+      }
+    }
+
     // Seal at rest, and unseal: a wrong passphrase leaves it sealed, the right one brings it back as archived.
     await page.getByTestId("project-seal-E2E Renamed").click();
     await page.getByTestId("project-seal-pass").fill("seal at rest passphrase");

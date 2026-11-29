@@ -556,7 +556,7 @@ mod tests {
                  ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (crate::MIGRATIONS.len() - 6) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (crate::MIGRATIONS.len() - 7) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         assert_eq!(s.get_setting("keep").unwrap().as_deref(), Some("me"));

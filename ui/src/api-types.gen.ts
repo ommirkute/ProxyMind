@@ -388,6 +388,11 @@ export interface AuditVerification {
   error?: string | null;
   /** Hex of the newest record's hash (note it: `proxymind audit verify --anchor` checks it later). */
   head: string;
+  /**
+   * Audit logs this project brought from elsewhere when it was imported (ADR-0023 step 6), each kept whole and
+   * checked on its own terms: they have no key check, because they were written under another server's.
+   */
+  imported_segments?: ImportedSegmentStatus[];
   /** The chain, the key (when one applies) and the checkpoints all passed. */
   intact: boolean;
   /** `verified`, `skipped` (records are keyed, no key was given), `not_keyed` or `failed`. */
@@ -2029,6 +2034,44 @@ export interface ImportResult {
   skipped: string[];
 }
 
+/** What the rebuild left out, switched off or reset, for the person who imported the file. */
+export interface ImportSummaryView {
+  /** Records of the file's own audit log, kept whole as a read-only segment. */
+  audit_records: number;
+  bytes: number;
+  /** Settings that were not copied, each with why. */
+  dropped_settings: string[];
+  exchanges: number;
+  imported_audit_segment: number;
+  /** What was copied but switched off or reset. */
+  inert: string[];
+  /**
+   * The `project_id` the file said it had (recorded only; the project has a new one). `null` when it said none or
+   * something that is not an id.
+   */
+  original_project_id: string | null;
+  /** Always true: the project opens in safe mode until an owner confirms it. */
+  safe_mode: boolean;
+  /** Tables left out on purpose, each with why. */
+  skipped: string[];
+  /** The schema version of the file. */
+  source_schema: number;
+  unreferenced_blobs: number;
+}
+
+/** The state of one imported audit segment of an open project. */
+export interface ImportedSegmentStatus {
+  /** Hex of the segment's last record hash. */
+  head: string;
+  original_project_id: string | null;
+  problems: string[];
+  records: number;
+  segment: number;
+  source_sha256: string;
+  /** `ok` (the chain, the checkpoints and the vouching record all check) or `failed`. */
+  status: string;
+}
+
 /** Body of `PUT /integrations/{name}/enabled`. */
 export interface IntegrationEnabledBody {
   /** Turn it on or off. Turning it on here, as a person, is what makes an integration from a project file send. */
@@ -3346,6 +3389,11 @@ export interface ProjectExportBody {
    * traffic is never changed, so a cookie in a captured request is in the file either way.
    */
   secrets?: boolean;
+}
+
+export interface ProjectImportedView {
+  import: ImportSummaryView;
+  project: AdminProjectView;
 }
 
 export interface ProjectQuotaBody {

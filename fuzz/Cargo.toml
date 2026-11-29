@@ -24,6 +24,8 @@ pm-tools = { path = "../crates/pm-tools" }
 pm-fuzz = { path = "../crates/pm-fuzz" }
 pm-scan = { path = "../crates/pm-scan" }
 pm-openapi = { path = "../crates/pm-openapi" }
+pm-store = { path = "../crates/pm-store" }
+rusqlite = { version = "0.41", features = ["bundled"] }
 url = "2"
 
 # Not part of the main workspace.
@@ -117,6 +119,13 @@ bench = false
 [[bin]]
 name = "http3_text"
 path = "fuzz_targets/http3_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "project_import"
+path = "fuzz_targets/project_import.rs"
 test = false
 doc = false
 bench = false

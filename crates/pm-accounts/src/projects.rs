@@ -166,6 +166,8 @@ pub struct HostLimits {
     pub max_projects: usize,
     /// The size limit a new project gets. Default 10 GiB.
     pub default_max_bytes: i64,
+    /// The largest project file an import accepts (ADR-0023 section 8). Default 2 GiB.
+    pub max_import_bytes: u64,
 }
 
 impl Default for HostLimits {
@@ -184,6 +186,7 @@ impl Default for HostLimits {
             free_disk_watermark: 5 * 1024 * 1024 * 1024,
             max_projects: 1000,
             default_max_bytes: DEFAULT_MAX_BYTES,
+            max_import_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -503,6 +506,7 @@ impl Accounts {
         if let Some(n) = get("default_max_bytes").and_then(|n| i64::try_from(n).ok()).filter(|n| *n > 0) {
             limits.default_max_bytes = n;
         }
+        limits.max_import_bytes = get("max_import_bytes").map_or(limits.max_import_bytes, |n| n.max(1));
         Ok(limits)
     }
 
@@ -522,6 +526,7 @@ impl Accounts {
             "free_disk_watermark": limits.free_disk_watermark,
             "max_projects": limits.max_projects,
             "default_max_bytes": limits.default_max_bytes,
+            "max_import_bytes": limits.max_import_bytes,
         })
         .to_string();
         self.tx(|tx| {

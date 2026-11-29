@@ -123,6 +123,10 @@ pub struct AuditVerification {
     /// The key check in words.
     pub key_note: String,
     pub checkpoints: AuditCheckpointStatus,
+    /// Audit logs this project brought from elsewhere when it was imported (ADR-0023 step 6), each kept whole and
+    /// checked on its own terms: they have no key check, because they were written under another server's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_segments: Vec<crate::import::ImportedSegmentStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -144,6 +148,7 @@ pub fn verify_audit_report(store: &Store, opts: &AuditVerifyOptions) -> AuditVer
         key_check: "not_keyed".into(),
         key_note: String::new(),
         checkpoints: AuditCheckpointStatus { status: "none".into(), ..Default::default() },
+        imported_segments: Vec::new(),
         error: None,
     };
     let records = match store.audit_records() {
@@ -244,6 +249,14 @@ pub fn verify_audit_report(store: &Store, opts: &AuditVerifyOptions) -> AuditVer
     }
     problems.extend(cp_problems.iter().cloned());
     out.checkpoints.problems = cp_problems;
+
+    let segments = crate::import::verify_imported_segments(store, &records);
+    for s in &segments {
+        for p in &s.problems {
+            problems.push(format!("imported segment {}: {p}", s.segment));
+        }
+    }
+    out.imported_segments = segments;
 
     out.intact = chain_ok && problems.is_empty();
     if !problems.is_empty() {
