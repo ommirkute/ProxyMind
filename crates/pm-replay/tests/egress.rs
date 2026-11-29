@@ -223,6 +223,18 @@ async fn tunnels_and_streams_are_held_to_it_too() {
 }
 
 #[tokio::test]
+async fn a_floor_attached_through_the_senders_own_network_holds_its_connections() {
+    // A plain sender whose floor is attached afterwards through `sender.network()` (what a service does to the
+    // senders it owns): the connect path must ask that same floor. It once read a separate handle, so the floor was
+    // checked only at the policy gate, before a second DNS lookup at connect (a rebinding gap).
+    let (port, hits) = server().await;
+    let s = Sender::new(false).unwrap();
+    s.network().egress_handle().set(Some(Arc::new(Fixed::new(&["127.0.0.1"]))));
+    refused(&s, &Endpoint::new("http", "127.0.0.1", port)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a_sender_given_only_the_handle_is_held_to_it() {
     let (port, hits) = server().await;
     let net = Network::new();
