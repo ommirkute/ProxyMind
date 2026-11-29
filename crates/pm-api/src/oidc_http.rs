@@ -136,7 +136,7 @@ impl OidcRuntime {
         // Verification is always on: there is no insecure option.
         let s = Sender::new(true)
             .map_err(|e| FlowError::Fetch(format!("cannot set up TLS: {e:#}")))?
-            .with_network(st.service.network().clone())
+            .with_network(st.host.as_ref().map(|h| h.network().clone()).unwrap_or_default())
             .with_timeouts(Duration::from_secs(8), Duration::from_secs(15));
         Ok(self.sender.get_or_init(|| Arc::new(s)).clone())
     }

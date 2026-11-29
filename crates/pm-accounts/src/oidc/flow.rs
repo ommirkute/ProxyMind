@@ -502,11 +502,15 @@ impl Accounts {
                 }
                 let display = claims.name.as_deref().map_or_else(|| handle.clone(), |n| display_text(n, 100));
                 let user = self.insert_user(tx, &handle, &display, false, None, None)?;
-                tx.execute(
-                    "INSERT INTO memberships (project_id, user_id, role, created_at, created_by) \
-                     VALUES (?1, ?2, 'viewer', ?3, ?4)",
-                    rusqlite::params![project, user.id, self.now(), format!("oidc:{}", p.id)],
-                )?;
+                // `project` is the server's default project; a server with none (an empty catalogue) makes the
+                // account and leaves its memberships to the people who own projects.
+                if !project.is_empty() {
+                    tx.execute(
+                        "INSERT INTO memberships (project_id, user_id, role, created_at, created_by) \
+                         VALUES (?1, ?2, 'viewer', ?3, ?4)",
+                        rusqlite::params![project, user.id, self.now(), format!("oidc:{}", p.id)],
+                    )?;
+                }
                 self.audit(
                     tx,
                     "user_created",

@@ -34,6 +34,7 @@ mod graphql_authz;
 mod group;
 mod hidden_paths;
 mod history;
+mod hosted;
 mod identity;
 mod integration_events;
 mod integration_payload;
@@ -164,8 +165,9 @@ pub use streams::{
 pub use tools::{DecodeRequest, RequestTransform, TokenAnalyzerRequest, TokenAnalyzerResult};
 pub use traffic::{CurlParsed, ExportRequest, ImportRequest, ImportResult, MAX_IMPORT_BYTES};
 pub use trust::{
-    HeldBack, PROJECT_ID_SETTING, ReviewItem, TRUST_FILE, TrustConfirmRequest, TrustGate, TrustRecord, TrustReview,
-    TrustView, default_person, project_trusted_in, trust_gate_for,
+    HeldBack, PROJECT_ID_SETTING, ReviewItem, TRUST_FILE, TrustBackend, TrustConfirmRequest, TrustGate, TrustRecord,
+    TrustReview, TrustView, default_person, digest_of, ensure_project_id, legacy_trust_record, project_trusted_in,
+    trust_gate_for,
 };
 pub use update::{UpdateState, UpdateStatus};
 pub use workflow::{
@@ -426,7 +428,23 @@ impl Service {
         Self::with_sender(store, policy, Sender::new(false)?)
     }
 
-    pub fn with_sender(mut store: Store, policy: Policy, sender: Sender) -> Result<Self> {
+    pub fn with_sender(store: Store, policy: Policy, sender: Sender) -> Result<Self> {
+        Self::build(store, policy, sender, None)
+    }
+
+    /// The `Service` of one project on a project server (ADR-0023): hosted from the start, with its trust records in
+    /// the server's table (`trust`). Nothing here reads or writes the install's home folder: the caller gives the
+    /// project's own home with [`Service::attach_plugin_home`].
+    pub fn new_hosted(store: Store, policy: Policy, trust: std::sync::Arc<dyn TrustBackend>) -> Result<Self> {
+        Self::build(store, policy, Sender::new(false)?, Some(trust))
+    }
+
+    fn build(
+        mut store: Store,
+        policy: Policy,
+        sender: Sender,
+        trust_backend: Option<std::sync::Arc<dyn TrustBackend>>,
+    ) -> Result<Self> {
         store.set_text_extractor(search::searchable);
         let file_project = store.path().is_some();
         if file_project {
@@ -439,7 +457,10 @@ impl Service {
         let limits = policy.roe().limits;
         // Every project has an id (trust is filed under it); a project this process just created is trusted.
         let project_id = trust::ensure_project_id(&mut store)?;
-        let trust = TrustGate::new(store.path().is_none());
+        let trust = match trust_backend {
+            Some(b) => TrustGate::with_backend(store.path().is_none(), b),
+            None => TrustGate::new(store.path().is_none()),
+        };
         trust.note_creation(&store);
         // Saved network settings apply from the start unless the project is not trusted here (safe mode); a bad
         // entry (say, a moved certificate file) is reported but doesn't stop the project opening.

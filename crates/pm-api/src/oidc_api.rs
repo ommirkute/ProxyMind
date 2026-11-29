@@ -666,7 +666,8 @@ async fn callback(
         Err(e) => return Err(fail(sm, &client, e.reason(), e.code(), &next).await),
     };
     // 6. Who it is.
-    let (project, cl, kind) = (sm.project_id.clone(), client.clone(), pending.kind);
+    // Auto-created accounts and group claims apply to the default project (none: no membership is made).
+    let (project, cl, kind) = (sm.default_project().await.unwrap_or_default(), client.clone(), pending.kind);
     let outcome = match sm.run(move |a| a.oidc_complete(pending, &claims, &project, &cl)).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err((refusal_code(&e), next)),
@@ -674,8 +675,8 @@ async fn callback(
     };
     match outcome {
         OidcOutcome::SignedIn { login, role_change, .. } => {
-            if let Some(role) = role_change {
-                st.service.principals_of_user_changed(&login.user.id, Some(access_role(role)));
+            if let (Some(role), Some(host)) = (role_change, &st.host) {
+                host.for_each_open(|s| s.principals_of_user_changed(&login.user.id, Some(access_role(role))));
             }
             let cookie = session_set_cookie(sm.cookie_name(), login.session.id.expose(), sm.cookie_secure());
             Ok(Landing { location: next, cookies: vec![cookie] })

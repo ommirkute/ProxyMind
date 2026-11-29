@@ -12,6 +12,7 @@ publish = false
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["http2"] }
 futures-util = "0.3.34"
+parking_lot = "0.12.5"
 pm-accounts = { version = "0.2.0", path = "../pm-accounts" }
 pm-assistant = { version = "0.2.0", path = "../pm-assistant" }
 pm-core = { version = "0.2.0", path = "../pm-core" }

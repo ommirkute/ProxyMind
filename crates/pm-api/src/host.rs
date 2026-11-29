@@ -1,0 +1,753 @@
+//! The project host (ADR-0023 section 1): many projects in one process, each opened on first use.
+//!
+//! `ProjectHost::get(id)` returns a [`Lease`] on the project's open [`Service`], opening the file if it is not open.
+//! The host knows nothing about who is asking: callers check membership first, so a non-member never causes a project
+//! to be opened.
+//!
+//! * **Lazy open, LRU, idle close.** At most `max_open_projects` are open. When the cap is reached the least recently
+//!   used project that nothing needs closes; if every one is needed the caller gets [`HostError::Busy`] (`503 busy`
+//!   with `Retry-After`). A project nothing needs for `idle_close` closes by itself.
+//! * **What pins a project:** a [`Lease`] (an open request, an event stream), a running scan task, attack, AI scan,
+//!   workflow run or integration delivery (`Service::busy_work`), and **residency** (`Service::resident`: an enabled
+//!   schedule, workflow trigger or integration). A fixed project (the default project when `serve --proxy` runs, or one
+//!   handed in with [`ProjectHost::adopt`]) is never closed.
+//! * **One transition at a time per project.** Opening and closing a project hold that project's gate, so a request
+//!   that arrives while a project closes waits for it and then opens it afresh; two files are never open for one id.
+//!   A closing victim is chosen only among projects whose gate is free, so two opens cannot wait for each other.
+//! * **Storage** (`serve` and the console): `<server home>/projects/<id>/project.pmproj` and `.../home/` for a
+//!   managed project, the registered path for an external one (its `home/` is still under the server home). A hosted
+//!   `Service` has the project's `home/` as its home and the server's `project_trust` table as its trust store, and
+//!   reads nothing from the install's home folder.
+//! * **Keys:** the audit chain's HMAC key is `derive_for(AuditChain, project_id)` (a registered project that already
+//!   had a chain keyed with the server-wide key keeps that key: `audit_key = server` in the catalogue).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::{Mutex, RwLock};
+use pm_accounts::{
+    Accounts, AuditKeyScheme, CONSOLE, HostLimits, KeyPurpose, NewProject, PathKind, Project, TrustRow,
+    valid_project_id,
+};
+use pm_service::pm_policy::{Floor, Policy, Roe};
+use pm_service::pm_store::Store;
+use pm_service::{
+    AuditSecurity, BackgroundOptions, PROJECT_ID_SETTING, ProxyOptions, ROE_SETTING, Service, TrustBackend, TrustRecord,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::ProxySetup;
+
+/// Why [`ProjectHost::get`] gave no project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostError {
+    /// No such project, or one that is not active (archived, suspended...): the caller answers the uniform 404.
+    NotFound,
+    /// Every open project is needed and the cap is reached: `503 busy`, try again shortly.
+    Busy,
+    /// The project could not be opened (a missing or damaged file). The text goes to the log, not to the client.
+    Failed(String),
+}
+
+/// What opening a project on this server needs beyond the catalogue.
+#[derive(Clone)]
+pub struct HostConfig {
+    pub server_home: PathBuf,
+    pub limits: HostLimits,
+    /// The server's checkpoint signing key (PKCS#8 Ed25519), shared by every project.
+    pub signing_key: Option<Arc<Vec<u8>>>,
+    /// Sign a checkpoint this often while a project's log grows.
+    pub checkpoint_every: Option<Duration>,
+    /// `serve --proxy`: the loopback proxy of the default project (which is then fixed and opened at start).
+    pub proxy: Option<DefaultProxy>,
+}
+
+/// The one interception proxy a server may run (loopback, default project only).
+#[derive(Debug, Clone)]
+pub struct DefaultProxy {
+    pub listen: std::net::SocketAddr,
+    pub http2: bool,
+}
+
+impl HostConfig {
+    pub fn new(server_home: PathBuf, limits: HostLimits) -> Self {
+        Self { server_home, limits, signing_key: None, checkpoint_every: None, proxy: None }
+    }
+}
+
+/// Trust records in `server.db`'s `project_trust` table.
+struct AccountsTrust(Arc<Accounts>);
+
+impl TrustBackend for AccountsTrust {
+    fn get(&self, project_id: &str) -> Option<TrustRecord> {
+        let r = self.0.project_trust(project_id).ok().flatten()?;
+        Some(TrustRecord { digest: r.digest, by: r.by, at_ms: r.at_ms, basis: r.basis })
+    }
+
+    fn put(&self, project_id: &str, record: &TrustRecord) -> Result<(), String> {
+        let row = TrustRow {
+            digest: record.digest.clone(),
+            by: record.by.clone(),
+            at_ms: record.at_ms,
+            basis: record.basis.clone(),
+        };
+        self.0.set_project_trust(project_id, &row).map_err(|e| e.to_string())
+    }
+}
+
+/// One open project.
+pub struct Entry {
+    id: String,
+    name: String,
+    service: Arc<Service>,
+    assistant: Arc<pm_assistant::Assistant>,
+    setup: Arc<ProxySetup>,
+    pins: AtomicUsize,
+    last_used: Mutex<Instant>,
+    fixed: bool,
+    resident: AtomicBool,
+    streams: AtomicUsize,
+    inflight: Arc<Semaphore>,
+    max_streams: usize,
+}
+
+impl Entry {
+    fn touch(&self) {
+        *self.last_used.lock() = Instant::now();
+    }
+}
+
+/// A hold on an open project: while it exists the project is not closed. Requests and event streams keep one.
+pub struct Lease {
+    entry: Arc<Entry>,
+}
+
+impl Lease {
+    pub fn id(&self) -> &str {
+        &self.entry.id
+    }
+    pub fn name(&self) -> &str {
+        &self.entry.name
+    }
+    pub fn service(&self) -> &Arc<Service> {
+        &self.entry.service
+    }
+    pub fn assistant(&self) -> &Arc<pm_assistant::Assistant> {
+        &self.entry.assistant
+    }
+    pub fn setup(&self) -> &Arc<ProxySetup> {
+        &self.entry.setup
+    }
+
+    /// A slot for one request in this project (`max_inflight_requests`), or `None` when they are all taken.
+    pub fn try_inflight(&self) -> Option<OwnedSemaphorePermit> {
+        self.entry.inflight.clone().try_acquire_owned().ok()
+    }
+
+    /// A slot for one event stream (`max_event_streams`), or `None` when they are all taken. Held until dropped.
+    pub fn stream_slot(&self) -> Option<StreamSlot> {
+        let n = self.entry.streams.fetch_add(1, Ordering::SeqCst);
+        if n >= self.entry.max_streams {
+            self.entry.streams.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(StreamSlot(self.entry.clone()))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.entry.touch();
+        self.entry.pins.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One of a project's event stream slots.
+pub struct StreamSlot(Arc<Entry>);
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.0.streams.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct State {
+    open: HashMap<String, Arc<Entry>>,
+    /// Slots promised to opens in progress.
+    reserved: usize,
+}
+
+/// The egress floor every project is opened with, and changed live (ADR-0023, F-23).
+#[derive(Clone)]
+pub struct FloorSlot(Arc<RwLock<Arc<Floor>>>);
+
+impl Default for FloorSlot {
+    fn default() -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(Floor::off()))))
+    }
+}
+
+impl FloorSlot {
+    pub fn get(&self) -> Arc<Floor> {
+        self.0.read().clone()
+    }
+}
+
+/// The server's floor as an [`pm_replay::Egress`], read live: what the server's own senders (OIDC discovery and key
+/// fetches, which belong to no project) are held to.
+struct FloorEgress(FloorSlot);
+
+impl pm_replay::Egress for FloorEgress {
+    fn active(&self) -> bool {
+        self.0.get().is_active()
+    }
+    fn check_host(&self, host: &str) -> Result<(), String> {
+        self.0.get().check_host(host)
+    }
+    fn check_addrs(&self, addrs: &[std::net::IpAddr]) -> Result<(), String> {
+        self.0.get().check_addrs(addrs)
+    }
+    fn check_upstream(&self, host: &str) -> Result<(), String> {
+        self.0.get().check_upstream(host)
+    }
+}
+
+/// See the module documentation.
+pub struct ProjectHost {
+    network: pm_replay::Network,
+    accounts: Arc<Accounts>,
+    cfg: HostConfig,
+    state: Mutex<State>,
+    gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    floor: FloorSlot,
+    trust: Arc<AccountsTrust>,
+    /// Projects opened since this process started (`server_start` goes into a chain once per process).
+    started: Mutex<std::collections::HashSet<String>>,
+}
+
+impl ProjectHost {
+    pub fn new(accounts: Arc<Accounts>, cfg: HostConfig) -> Arc<Self> {
+        let floor = FloorSlot::default();
+        let network = pm_replay::Network::new();
+        network.egress_handle().set(Some(Arc::new(FloorEgress(floor.clone()))));
+        let host = Arc::new(Self {
+            network,
+            trust: Arc::new(AccountsTrust(accounts.clone())),
+            accounts,
+            cfg,
+            state: Mutex::default(),
+            gates: Mutex::default(),
+            floor,
+            started: Mutex::default(),
+        });
+        host.spawn_sweeper();
+        host
+    }
+
+    /// The network of the server's own senders (identity-provider fetches), held to the server floor.
+    pub fn network(&self) -> &pm_replay::Network {
+        &self.network
+    }
+
+    pub fn limits(&self) -> &HostLimits {
+        &self.cfg.limits
+    }
+
+    /// The server-wide floor (what a project is opened with).
+    pub fn floor(&self) -> Arc<Floor> {
+        self.floor.get()
+    }
+
+    /// Sets the floor of the server: every project opened later gets it, every open one gets it now.
+    pub fn set_floor(&self, floor: Floor) {
+        *self.floor.0.write() = Arc::new(floor.clone());
+        for e in self.state.lock().open.values() {
+            e.service.set_egress_floor(floor.clone());
+        }
+    }
+
+    /// Runs `f` on every open project's `Service` (a change that reaches the principals each registered).
+    pub fn for_each_open(&self, f: impl Fn(&Arc<Service>)) {
+        let list: Vec<Arc<Entry>> = self.state.lock().open.values().cloned().collect();
+        for e in list {
+            f(&e.service);
+        }
+    }
+
+    /// Ids of the projects that are open now.
+    pub fn open_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.state.lock().open.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Hands in a `Service` that is already running as a fixed project (the library path and tests: one project,
+    /// opened by the caller). It is registered in the catalogue under its own id when it is not there yet and becomes
+    /// the default project when there is none.
+    pub fn adopt(&self, service: Arc<Service>, assistant: Arc<pm_assistant::Assistant>, name: &str, path: &str) {
+        let Ok(id) = service.project_id() else { return };
+        // A floor the caller already set on its service is the server's floor.
+        if !self.floor.get().is_active() && service.egress_floor().is_active() {
+            *self.floor.0.write() = service.egress_floor();
+        }
+        let entry = Arc::new(self.entry(&id, name, service, assistant, Arc::new(ProxySetup::default()), true));
+        self.state.lock().open.insert(id.clone(), entry);
+        let new = NewProject {
+            id: &id,
+            name,
+            path_kind: PathKind::External,
+            path: Some(path),
+            owner: None,
+            max_bytes: None,
+            audit_key: AuditKeyScheme::Server,
+        };
+        if valid_project_id(&id) {
+            match self.accounts.register_project(CONSOLE, &new) {
+                Ok(_) => {
+                    let _ = self.accounts.set_default_project_if_unset(CONSOLE, &id);
+                }
+                Err(e) => tracing::warn!("the served project is not in the catalogue: {e}"),
+            }
+        }
+    }
+
+    fn entry(
+        &self,
+        id: &str,
+        name: &str,
+        service: Arc<Service>,
+        assistant: Arc<pm_assistant::Assistant>,
+        setup: Arc<ProxySetup>,
+        fixed: bool,
+    ) -> Entry {
+        Entry {
+            id: id.to_string(),
+            name: name.to_string(),
+            service,
+            assistant,
+            setup,
+            pins: AtomicUsize::new(0),
+            last_used: Mutex::new(Instant::now()),
+            fixed,
+            resident: AtomicBool::new(false),
+            streams: AtomicUsize::new(0),
+            inflight: Arc::new(Semaphore::new(self.cfg.limits.max_inflight_requests)),
+            max_streams: self.cfg.limits.max_event_streams,
+        }
+    }
+
+    fn pin(&self, id: &str) -> Option<Lease> {
+        let st = self.state.lock();
+        let e = st.open.get(id)?;
+        e.pins.fetch_add(1, Ordering::SeqCst);
+        Some(Lease { entry: e.clone() })
+    }
+
+    fn gate(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.gates.lock().entry(id.to_string()).or_default().clone()
+    }
+
+    /// The open project `id`, opened first if need be. The caller has checked the caller's membership.
+    pub async fn get(self: &Arc<Self>, id: &str) -> Result<Lease, HostError> {
+        if !valid_project_id(id) {
+            return Err(HostError::NotFound);
+        }
+        if let Some(l) = self.pin(id) {
+            return Ok(l);
+        }
+        // A host made around one project (the library path) opens nothing else.
+        if self.cfg.server_home.as_os_str().is_empty() {
+            return Err(HostError::NotFound);
+        }
+        let gate = self.gate(id);
+        let _held = gate.lock().await;
+        if let Some(l) = self.pin(id) {
+            return Ok(l);
+        }
+        let acc = self.accounts.clone();
+        let wanted = id.to_string();
+        let row = tokio::task::spawn_blocking(move || acc.get_project(&wanted))
+            .await
+            .map_err(|e| HostError::Failed(e.to_string()))?
+            .map_err(|e| HostError::Failed(e.to_string()))?;
+        let row = row.filter(Project::is_active).ok_or(HostError::NotFound)?;
+        self.make_room().await?;
+        let result = self.open(&row).await;
+        self.state.lock().reserved -= 1;
+        let entry = result.map_err(HostError::Failed)?;
+        let mut st = self.state.lock();
+        entry.pins.fetch_add(1, Ordering::SeqCst);
+        st.open.insert(id.to_string(), entry.clone());
+        Ok(Lease { entry })
+    }
+
+    /// Reserves a slot, closing the least recently used idle project when the cap is reached.
+    async fn make_room(self: &Arc<Self>) -> Result<(), HostError> {
+        loop {
+            let victim = {
+                let mut st = self.state.lock();
+                if st.open.len() + st.reserved < self.cfg.limits.max_open_projects {
+                    st.reserved += 1;
+                    return Ok(());
+                }
+                let mut candidates: Vec<Arc<Entry>> = st
+                    .open
+                    .values()
+                    .filter(|e| !e.fixed && e.pins.load(Ordering::SeqCst) == 0 && !e.resident.load(Ordering::SeqCst))
+                    .cloned()
+                    .collect();
+                candidates.sort_by_key(|e| *e.last_used.lock());
+                candidates
+            };
+            let mut closed = false;
+            for v in victim {
+                if self.close_if_unneeded(&v, None).await {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return Err(HostError::Busy);
+            }
+        }
+    }
+
+    /// Closes `e` when nothing needs it (and, with `idle`, it has been unused that long). Skips a project whose gate
+    /// is taken (someone is opening or closing it). Returns whether it closed.
+    async fn close_if_unneeded(self: &Arc<Self>, e: &Arc<Entry>, idle: Option<Duration>) -> bool {
+        let gate = self.gate(&e.id);
+        let Ok(_held) = gate.try_lock() else { return false };
+        e.resident.store(e.service.resident(), Ordering::SeqCst);
+        if e.fixed || e.resident.load(Ordering::SeqCst) || !e.service.busy_work().is_empty() {
+            return false;
+        }
+        if idle.is_some_and(|d| e.last_used.lock().elapsed() < d) {
+            return false;
+        }
+        {
+            let mut st = self.state.lock();
+            let still = st.open.get(&e.id).is_some_and(|c| Arc::ptr_eq(c, e));
+            if !still || e.pins.load(Ordering::SeqCst) != 0 {
+                return false;
+            }
+            st.open.remove(&e.id);
+        }
+        self.close_entry(e).await;
+        true
+    }
+
+    async fn close_entry(&self, e: &Arc<Entry>) {
+        self.note_stats(e);
+        let report = e.service.shutdown().await;
+        if let Some(err) = &report.checkpoint_error {
+            tracing::warn!("project {}: final audit checkpoint not written: {err}", e.id);
+        }
+    }
+
+    fn note_stats(&self, e: &Entry) {
+        let (count, last, size) = e.service.catalogue_stats();
+        let activity = (count > 0).then(|| pm_core::now_ms() / 1000);
+        let _ = last;
+        if let Err(err) = self.accounts.note_project_stats(
+            &e.id,
+            activity,
+            i64::try_from(size).unwrap_or(i64::MAX),
+            count,
+            e.resident.load(Ordering::SeqCst),
+        ) {
+            tracing::warn!("project {}: catalogue not updated: {err}", e.id);
+        }
+    }
+
+    fn project_paths(&self, row: &Project) -> (PathBuf, PathBuf) {
+        let dir = self.cfg.server_home.join("projects").join(&row.id);
+        let file = match (&row.path_kind, &row.path) {
+            (PathKind::External, Some(p)) => PathBuf::from(p),
+            _ => dir.join("project.pmproj"),
+        };
+        (file, dir.join("home"))
+    }
+
+    fn audit_key(&self, row: &Project) -> Result<Arc<dyn pm_service::pm_policy::audit::AuditKey>, String> {
+        let key = self.accounts.server_key();
+        let bytes = match row.audit_key {
+            AuditKeyScheme::Project => key.derive_for(KeyPurpose::AuditChain, &row.id),
+            AuditKeyScheme::Server => key.derive(KeyPurpose::AuditChain),
+        };
+        let k = pm_service::pm_policy::audit::HmacKey::new(&bytes).map_err(|e| e.to_string())?;
+        Ok(Arc::new(k))
+    }
+
+    /// Opens a project's file as a hosted `Service` and starts its background work. A reserved slot is held.
+    async fn open(self: &Arc<Self>, row: &Project) -> Result<Arc<Entry>, String> {
+        let (file, home) = self.project_paths(row);
+        let me = self.clone();
+        let r = row.clone();
+        let (path2, home2) = (file.clone(), home.clone());
+        let service = tokio::task::spawn_blocking(move || me.open_blocking(&r, &path2, &home2))
+            .await
+            .map_err(|e| e.to_string())??;
+        let service = Arc::new(service);
+        let is_default = self.accounts.default_project().ok().flatten().as_deref() == Some(row.id.as_str());
+        let proxy = self.cfg.proxy.clone().filter(|_| is_default);
+        let opts = BackgroundOptions {
+            project: Some(file),
+            proxy: proxy.as_ref().map(|p| ProxyOptions {
+                listen: p.listen,
+                ca_home: home.clone(),
+                http2: p.http2,
+                required: true,
+                open_browser_as: None,
+                client_filter: Default::default(),
+            }),
+            audit_checkpoint_every: self.cfg.checkpoint_every,
+        };
+        let running = service.start_background(opts).await.map_err(|e| e.to_string())?;
+        let setup = match running.proxy() {
+            Some(p) => ProxySetup { proxy: Some(p.addr.to_string()), ca_pem: Some(p.ca_pem) },
+            None => ProxySetup::default(),
+        };
+        let assistant = Arc::new(pm_assistant::Assistant::new(service.clone()).map_err(|e| e.to_string())?);
+        if self.started.lock().insert(row.id.clone())
+            && let Err(e) = service.audit_system("server_start", serde_json::json!({}))
+        {
+            tracing::warn!("project {}: server_start not recorded: {e}", row.id);
+        }
+        let entry = self.entry(&row.id, &row.name, service, assistant, Arc::new(setup), proxy.is_some());
+        entry.resident.store(entry.service.resident(), Ordering::SeqCst);
+        Ok(Arc::new(entry))
+    }
+
+    fn open_blocking(&self, row: &Project, file: &Path, home: &Path) -> Result<Service, String> {
+        if row.path_kind == PathKind::External && !file.exists() {
+            return Err(format!("the project file {} is missing", file.display()));
+        }
+        private_dir(home).map_err(|e| format!("creating the project's home: {e}"))?;
+        let store = Store::open(file).map_err(|e| format!("{e:#}"))?;
+        let id = store.get_setting(PROJECT_ID_SETTING).map_err(|e| e.to_string())?.unwrap_or_default();
+        if id != row.id {
+            return Err("the file's project id is not the one the catalogue has for it".into());
+        }
+        let text = store
+            .get_setting(ROE_SETTING)
+            .map_err(|e| e.to_string())?
+            .ok_or("the project has no rules of engagement")?;
+        let policy = Policy::new(Roe::parse(&text).map_err(|e| e.to_string())?);
+        let service = Service::new_hosted(store, policy, self.trust.clone()).map_err(|e| e.to_string())?;
+        service.attach_plugin_home(home.to_path_buf());
+        service.set_access_control(true);
+        // The floor before anything can connect.
+        service.set_egress_floor((*self.floor.get()).clone());
+        service.set_audit_security(AuditSecurity {
+            key: Some(self.audit_key(row)?),
+            require_keyed: true,
+            signing_key: self.cfg.signing_key.clone(),
+            checkpoint_every: Some(100),
+        });
+        Ok(service)
+    }
+
+    /// Opens every project that must be running without a request (`resident` in the catalogue) and, with a proxy
+    /// configured, the default project. Errors are logged: one bad project does not stop the server.
+    pub async fn open_resident(self: &Arc<Self>) {
+        let mut ids: Vec<String> = Vec::new();
+        if self.cfg.proxy.is_some()
+            && let Ok(Some(d)) = self.accounts.default_project()
+        {
+            ids.push(d);
+        }
+        if let Ok(all) = self.accounts.list_projects() {
+            ids.extend(all.into_iter().filter(|p| p.resident && p.is_active()).map(|p| p.id));
+        }
+        ids.dedup();
+        for id in ids {
+            match self.get(&id).await {
+                Ok(_) => {}
+                Err(e) => tracing::warn!("project {id} not opened at start: {e:?}"),
+            }
+        }
+    }
+
+    fn spawn_sweeper(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let idle = Duration::from_secs(self.cfg.limits.idle_close_secs);
+        let tick = (idle / 4).clamp(Duration::from_millis(50), Duration::from_secs(30));
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(tick).await;
+                let Some(host) = weak.upgrade() else { return };
+                host.sweep(idle).await;
+            }
+        });
+    }
+
+    /// Closes the projects that nothing has needed for `idle`.
+    pub async fn sweep(self: &Arc<Self>, idle: Duration) {
+        let list: Vec<Arc<Entry>> = self.state.lock().open.values().cloned().collect();
+        for e in list {
+            if e.fixed || e.pins.load(Ordering::SeqCst) != 0 || e.last_used.lock().elapsed() < idle {
+                continue;
+            }
+            self.close_if_unneeded(&e, Some(idle)).await;
+        }
+    }
+
+    /// Closes every open project (the server stops). `stop_note` is written to each chain first.
+    pub async fn shutdown(self: &Arc<Self>) -> Vec<(String, pm_service::ShutdownReport)> {
+        let list: Vec<Arc<Entry>> = {
+            let mut st = self.state.lock();
+            st.open.drain().map(|(_, e)| e).collect()
+        };
+        let mut out = Vec::new();
+        for e in list {
+            if let Err(err) = e.service.audit_system("server_stop", serde_json::json!({})) {
+                tracing::warn!("project {}: server_stop not recorded: {err}", e.id);
+            }
+            self.note_stats(&e);
+            let report = e.service.shutdown().await;
+            out.push((e.id.clone(), report));
+        }
+        out
+    }
+}
+
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = dir;
+        // The project's own directory and its home, both private.
+        for _ in 0..2 {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+            match p.parent() {
+                Some(up) if up.ends_with("projects") || up.parent().is_none() => break,
+                Some(up) => p = up,
+                None => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn random_id() -> Result<String, String> {
+    let mut b = [0u8; 12];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).map_err(|_| "no randomness")?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Creates a managed project under `server_home`, with `owner` (a user id) as its first owner: the file with its
+/// rules of engagement, the catalogue row and the owner's membership, and a trust record `created` (the server made
+/// the file, so it is trusted: F-2). `acting` is the console or a server administrator. Works without a running host
+/// (the console) and with one (the next request finds the project in the catalogue).
+pub fn create_managed(
+    accounts: &Accounts,
+    server_home: &Path,
+    acting: &str,
+    name: &str,
+    owner: &str,
+    roe_text: &str,
+) -> Result<Project, String> {
+    Roe::parse(roe_text).map_err(|e| format!("the rules of engagement are not valid: {e}"))?;
+    let owner_user = accounts.get_user(owner).map_err(|e| e.to_string())?.ok_or("no such user")?;
+    let id = random_id()?;
+    let dir = server_home.join("projects").join(&id);
+    let home = dir.join("home");
+    private_dir(&home).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let file = dir.join("project.pmproj");
+    let made = (|| -> Result<String, String> {
+        let mut store = Store::open(&file).map_err(|e| format!("{e:#}"))?;
+        store.init_setting(PROJECT_ID_SETTING, &id).map_err(|e| e.to_string())?;
+        store.set_setting(ROE_SETTING, roe_text).map_err(|e| e.to_string())?;
+        pm_service::digest_of(&store).map_err(|e| e.to_string())
+    })();
+    let digest = match made {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    };
+    let new = NewProject {
+        id: &id,
+        name,
+        path_kind: PathKind::Managed,
+        path: None,
+        owner: Some(owner),
+        max_bytes: None,
+        audit_key: AuditKeyScheme::Project,
+    };
+    let project = match accounts.create_project(acting, &new) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e.to_string());
+        }
+    };
+    let by = pm_service::pm_policy::Actor::parse(&format!("human:{}", owner_user.username))
+        .or_else(|_| pm_service::pm_policy::Actor::parse(&format!("human:{}", owner_user.id)))
+        .map_or_else(|_| "human:owner".to_string(), |a| a.id());
+    accounts
+        .set_project_trust(&id, &TrustRow { digest, by, at_ms: pm_core::now_ms(), basis: "created".into() })
+        .map_err(|e| e.to_string())?;
+    // The first project a server gets is the one the legacy `/api/v1/<route>` form means, until someone sets another.
+    accounts.set_default_project_if_unset(acting, &id).map_err(|e| e.to_string())?;
+    Ok(project)
+}
+
+/// Registers a project file in place under the id it has (`serve --project FILE`): the catalogue row (`external`),
+/// the default project when none is set, and the trust record this server's single project had in the install's home
+/// (`legacy_home`), copied once. Returns the project.
+pub fn register_external(accounts: &Accounts, file: &Path, legacy_home: Option<&Path>) -> Result<Project, String> {
+    if !file.exists() {
+        return Err(format!("{} does not exist", file.display()));
+    }
+    let (id, name, has_chain) = {
+        let mut store = Store::open(file).map_err(|e| format!("{e:#}"))?;
+        if store.get_setting(ROE_SETTING).map_err(|e| e.to_string())?.is_none() {
+            return Err(format!(
+                "{} has no rules of engagement yet; run `proxymind roe use <file>` on it first (see examples/roe.yaml)",
+                file.display()
+            ));
+        }
+        let id = pm_service::ensure_project_id(&mut store).map_err(|e| e.to_string())?;
+        let name = store
+            .get_setting(ROE_SETTING)
+            .ok()
+            .flatten()
+            .and_then(|t| Roe::parse(&t).ok())
+            .and_then(|r| r.engagement.name)
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "project".into());
+        let has_chain = store.last_audit().map_err(|e| e.to_string())?.is_some();
+        (id, name, has_chain)
+    };
+    let abs = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let new = NewProject {
+        id: &id,
+        name: &name,
+        path_kind: PathKind::External,
+        path: Some(&abs.to_string_lossy()),
+        owner: None,
+        max_bytes: None,
+        audit_key: if has_chain { AuditKeyScheme::Server } else { AuditKeyScheme::Project },
+    };
+    let fresh = accounts.get_project(&id).map_err(|e| e.to_string())?.is_none();
+    let project = accounts.register_project(CONSOLE, &new).map_err(|e| e.to_string())?;
+    if fresh
+        && accounts.project_trust(&id).map_err(|e| e.to_string())?.is_none()
+        && let Some(rec) = legacy_home.and_then(|h| pm_service::legacy_trust_record(h, &id))
+    {
+        accounts
+            .set_project_trust(&id, &TrustRow { digest: rec.digest, by: rec.by, at_ms: rec.at_ms, basis: rec.basis })
+            .map_err(|e| e.to_string())?;
+    }
+    accounts.set_default_project_if_unset(CONSOLE, &id).map_err(|e| e.to_string())?;
+    Ok(project)
+}

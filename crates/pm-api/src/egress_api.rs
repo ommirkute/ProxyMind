@@ -73,6 +73,18 @@ pub async fn start(
     Ok(floor)
 }
 
+/// The same for a host with a catalogue: builds the floor and sets it for every project opened from now on (and the
+/// server's own senders). Call it before any project opens.
+pub async fn start_host(
+    accounts: &pm_accounts::Accounts,
+    host: &crate::host::ProjectHost,
+    rt: &EgressRuntime,
+) -> Result<Floor, String> {
+    let floor = build_floor(&load_saved(accounts)?, rt).await?;
+    host.set_floor(floor.clone());
+    Ok(floor)
+}
+
 #[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct EgressView {
     /// What an administrator saved here.
@@ -95,6 +107,10 @@ fn view(saved: FloorConfig, sm: &ServerMode, floor: &Floor) -> EgressView {
     }
 }
 
+fn host(st: &AppState) -> Result<&std::sync::Arc<crate::host::ProjectHost>, AuthError> {
+    st.host.as_ref().ok_or_else(|| AuthError::new(StatusCode::NOT_FOUND, "not_server_mode", "not a project server"))
+}
+
 fn admin(me: &Me) -> Result<&crate::server_mode::AuthContext, AuthError> {
     let c = signed_in(me)?;
     if c.user.server_admin {
@@ -112,7 +128,7 @@ pub(crate) async fn egress_get(State(st): State<AppState>, me: Me) -> AuthResult
         .run(load_saved)
         .await?
         .map_err(|e| AuthError::new(StatusCode::INTERNAL_SERVER_ERROR, "egress_unreadable", &e))?;
-    let floor = st.service.egress_floor();
+    let floor = host(&st)?.floor();
     Ok(reply(StatusCode::OK, &view(saved, &sm, &floor), &[]))
 }
 
@@ -141,6 +157,6 @@ pub(crate) async fn egress_set(
         config.integrations_allow_private
     );
     sm.run(move |a| a.set_egress_settings(&acting, &json, &summary)).await??;
-    st.service.set_egress_floor(floor.clone());
+    host(&st)?.set_floor(floor.clone());
     Ok(reply(StatusCode::OK, &view(config, &sm, &floor), &[]))
 }

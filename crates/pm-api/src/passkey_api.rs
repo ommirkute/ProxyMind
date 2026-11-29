@@ -329,14 +329,15 @@ pub(crate) async fn setup_passkey(
     let sm = server(&st)?;
     check_registration(&b.response)?;
     limit(&[(b.name.as_deref().unwrap_or(""), MAX_NAME)])?;
-    let (rp, client, project, next) = (rp(&sm)?, conn.client(), sm.project_id.clone(), safe_next(b.next.as_deref()));
+    let project = sm.default_project().await;
+    let (rp, client, next) = (rp(&sm)?, conn.client(), safe_next(b.next.as_deref()));
     let ok = sm
         .run(move |a| {
             a.passkey_finish_setup(
                 &rp,
                 b.name.as_deref().unwrap_or_default(),
                 &b.response.into(),
-                Some(&project),
+                project.as_deref(),
                 &client,
             )
         })
@@ -451,16 +452,20 @@ pub(crate) async fn user_enrolment_link(
         return Err(AuthError::new(StatusCode::FORBIDDEN, "not_authorised", "not authorised"));
     }
     fresh(&sm, c)?;
-    let (acting, project, target) = (c.user.id.clone(), sm.project_id.clone(), id.clone());
+    // A project owner may make a link for a member of the default project; a server admin for anyone.
+    let project = sm.default_project().await;
+    let (acting, target) = (c.user.id.clone(), id.clone());
     let (link, username) = sm
         .run(move |a| -> Result<_, AccountError> {
-            let link = a.create_enrolment_link(&acting, &target, Some(&project))?;
+            let link = a.create_enrolment_link(&acting, &target, project.as_deref())?;
             let username = a.get_user(&target)?.map(|u| u.username).unwrap_or_default();
             Ok((link, username))
         })
         .await??;
     // Sessions of that account that are already registered with the service lose their principal at once.
-    st.service.principals_of_user_changed(&id, None);
+    if let Some(host) = &st.host {
+        host.for_each_open(|s| s.principals_of_user_changed(&id, None));
+    }
     let token = link.token.expose().to_string();
     Ok(reply(
         StatusCode::OK,

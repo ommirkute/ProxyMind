@@ -43,6 +43,7 @@ mod model;
 pub mod oidc;
 mod passkeys;
 mod password;
+mod projects;
 mod sessions;
 mod store;
 mod throttle;
@@ -73,6 +74,9 @@ pub use passkeys::{
     counter_allows, user_handle,
 };
 pub use password::{Argon2Cost, check_policy as check_password_policy};
+pub use projects::{
+    AuditKeyScheme, DEFAULT_MAX_BYTES, HostLimits, NewProject, PathKind, Project, TrustRow, valid_project_id,
+};
 pub use store::{Accounts, Config};
 pub use throttle::ThrottleConfig;
 pub use token::{

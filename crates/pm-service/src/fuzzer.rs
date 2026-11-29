@@ -238,6 +238,14 @@ fn invalid(e: impl ToString) -> ServiceError {
 }
 
 impl Service {
+    /// Is any attack running or paused (a paused one resumes by itself when asked, and holds the project)?
+    pub(crate) fn any_attack_running(&self) -> bool {
+        self.attacks
+            .lock()
+            .iter()
+            .any(|a| matches!(a.state.lock().status, AttackStatus::Running | AttackStatus::Paused))
+    }
+
     /// Builds the attack and asks the gate. Fuzzing is at least
     /// active-intrusive, and the attack takes the highest tier any of its
     /// requests calls for.

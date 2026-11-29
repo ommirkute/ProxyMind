@@ -365,6 +365,13 @@ enum Command {
         /// link-local and the other built-in ranges stay refused. Command line only. Repeatable.
         #[arg(long = "egress-allow", value_name = "ADDRESS")]
         egress_allow: Vec<String>,
+        /// How many projects may be open at once (default 16, or what the server settings say). Others open when
+        /// needed and the least recently used idle one closes; with all of them in use a request gets `503 busy`.
+        #[arg(long)]
+        max_open_projects: Option<usize>,
+        /// Close a project that nothing has needed for this many minutes (default 15).
+        #[arg(long)]
+        idle_close_minutes: Option<u64>,
     },
     /// Administer a project server from its own host.
     Server {
@@ -1435,6 +1442,39 @@ enum ServerAction {
         #[arg(long)]
         public_url: Option<String>,
     },
+    /// The server's projects (the authority is write access to the server home, as for `reset-owner`).
+    Project {
+        #[command(subcommand)]
+        action: ServerProjectAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServerProjectAction {
+    /// Create a project and name its first owner, an account that already exists. The rules of engagement are
+    /// required (see examples/roe.yaml); the project is trusted (this server made it).
+    Create {
+        /// The name people see.
+        #[arg(long)]
+        name: String,
+        /// The first owner's username.
+        #[arg(long)]
+        owner: String,
+        /// The rules of engagement (YAML).
+        #[arg(long)]
+        roe: PathBuf,
+        /// The server home that holds server.db and server.key. Default: <home>/server
+        #[arg(long, env = "PROXYMIND_SERVER_HOME")]
+        server_home: Option<PathBuf>,
+    },
+    /// List the server's projects: id, name, state, where the file is, the cached size and exchange count, owners.
+    List {
+        #[arg(long, env = "PROXYMIND_SERVER_HOME")]
+        server_home: Option<PathBuf>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1927,6 +1967,11 @@ fn reset_owner(home: &std::path::Path, public_url: Option<&str>) -> Result<Strin
 
 /// What `proxymind serve` was given.
 struct ServeArgs {
+    /// `--project FILE`: registered in place as the default project. `None`: the catalogue is whatever the server
+    /// home holds (empty on a new server).
+    project: Option<PathBuf>,
+    max_open_projects: Option<usize>,
+    idle_close_minutes: Option<u64>,
     accounts: bool,
     server_home: Option<PathBuf>,
     listen: SocketAddr,
@@ -1991,12 +2036,31 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
     let key = pm_accounts::ServerKey::load_or_create(&server_home.join("server.key"))?;
     let accounts = Arc::new(pm_accounts::Accounts::open(&server_home.join("server.db"), key)?);
 
-    let home = home_dir(cli)?;
-    let service = Arc::new(open_service(&cli.project, None)?);
-    // Hosted mode and the egress floor (ADR-0023, F-23) come before anything can connect or open a port: a project's
-    // rules cannot point the server's senders at the server itself, loopback, link-local or a metadata address, and
-    // a project file opens no listener and runs no plugin here.
-    service.set_hosted(true);
+    // The install's home folder is read for one thing only: the trust record a server that served one project before
+    // kept there, which moves into `server.db` when that project is registered (ADR-0023 step 3). Nothing is written
+    // to it, and no project reads it.
+    let legacy_home = home_dir(cli).ok();
+    let mut limits = accounts.host_limits()?;
+    if let Some(n) = a.max_open_projects {
+        limits.max_open_projects = n.max(1);
+    }
+    if let Some(m) = a.idle_close_minutes {
+        limits.idle_close_secs = m.saturating_mul(60);
+    }
+    let mut host_cfg = pm_api::HostConfig::new(server_home.clone(), limits.clone());
+    // Signed checkpoints (head hash, count, time) go to each project every 100 records, every hour while the log has
+    // grown, and when it closes; the one signing key lives in the server home beside `server.key`. Each project's
+    // chain is keyed with its own key, derived from the server key and the project id.
+    host_cfg.signing_key =
+        Some(Arc::new(pm_service::load_or_create_signing_key(&server_home.join(pm_service::CHECKPOINT_KEY_FILE))?));
+    host_cfg.checkpoint_every = Some(std::time::Duration::from_secs(3600));
+    // The proxy here is loopback only (checked above), and belongs to the default project.
+    host_cfg.proxy = a.proxy.map(|listen| pm_api::host::DefaultProxy { listen, http2: !a.no_http2 });
+    let host = pm_api::ProjectHost::new(accounts.clone(), host_cfg);
+
+    // Hosted mode and the egress floor (ADR-0023, F-23) come before any project opens or anything connects: a
+    // project's rules cannot point the server's senders at the server itself, loopback, link-local or a metadata
+    // address, and a project file opens no listener and runs no plugin here.
     let egress = pm_api::egress_api::EgressRuntime {
         listen: vec![a.listen],
         names: [Some(plan.public_origin.clone()), pm_service::host_name()]
@@ -2020,36 +2084,32 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
         },
         exceptions: a.egress_allow.clone(),
     };
-    let floor = pm_api::egress_api::start(&accounts, &service, &egress).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let floor = pm_api::egress_api::start_host(&accounts, &host, &egress).await.map_err(|e| anyhow::anyhow!("{e}"))?;
     eprintln!(
         "Egress floor on: {} networks refused, {} of this server's own addresses.",
         floor.networks().len(),
         floor.own_addresses().len()
     );
-    // The project's audit chain is keyed with a key derived from the server key (agents and members cannot read it).
-    let audit_key =
-        pm_service::pm_policy::audit::HmacKey::new(&accounts.server_key().derive(pm_accounts::KeyPurpose::AuditChain))?;
-    // Signed checkpoints (head hash, count, time) go to the project every 100 records, every hour while the log has
-    // grown, and at shutdown; the signing key lives in the server home beside `server.key`. Verification refuses a
-    // log with no keyed record (a chain rebuilt without the key).
-    let signing_key = pm_service::load_or_create_signing_key(&server_home.join(pm_service::CHECKPOINT_KEY_FILE))?;
-    service.set_audit_security(pm_service::AuditSecurity {
-        key: Some(Arc::new(audit_key)),
-        require_keyed: true,
-        signing_key: Some(Arc::new(signing_key)),
-        checkpoint_every: Some(100),
-    });
-    service.audit_system("server_start", serde_json::json!({}))?;
-    let service_at_exit = service.clone();
-    // The proxy here is loopback only (checked above), so no allow-list is needed.
-    let rt = Runtime {
-        proxy: a.proxy,
-        no_http2: a.no_http2,
-        proxy_filter: pm_proxy::ClientFilter::default(),
-        open_browser_as: None,
-        audit_checkpoints: true,
-    };
-    let setup = start_runtime(cli, &service, &home, rt).await?;
+
+    // `--project FILE` registers that file in place, under the id it has, as the default project when there is none:
+    // memberships, tokens and trust filed under that id carry over.
+    if let Some(file) = &a.project {
+        let p = pm_api::host::register_external(&accounts, file, legacy_home.as_deref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        eprintln!("Project {} \"{}\" ({}) is in the catalogue.", p.id, p.name, file.display());
+        // Open it now, as a server with one project always did: a file that cannot be opened stops the start, and the
+        // project is running (and its `server_start` is in its chain) before the first request.
+        if let Err(e) = host.get(&p.id).await {
+            anyhow::bail!("the project {} cannot be opened: {e:?}", file.display());
+        }
+    }
+    anyhow::ensure!(
+        a.proxy.is_none() || accounts.default_project()?.is_some(),
+        "--proxy runs the interception proxy of the default project, and this server has none: start with \
+         --project FILE, or create a project and make it the default"
+    );
+    // Projects that must run without a request (schedules, triggers, integrations) and the proxy's project open now.
+    host.open_resident().await;
 
     let tls = match tls_kind {
         TlsKind::None => None,
@@ -2083,34 +2143,110 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
         eprintln!("(Setup is served over TLS or from this machine only.)");
     }
 
-    let project_id = service.project_id()?;
     let clock: Arc<dyn pm_accounts::Clock> = Arc::new(pm_accounts::SystemClock);
-    let sm = pm_api::ServerMode::new(accounts, clock, project_id, plan.clone()).with_egress(egress);
-    let state = pm_api::AppState::new(
-        service,
-        Actor::parse("human:server")?,
-        pm_api::new_token()?,
-        cli.project.display().to_string(),
-    )?
-    .with_setup(setup)
-    .with_server_mode(sm);
+    let sm = pm_api::ServerMode::multi(accounts.clone(), clock, plan.clone()).with_egress(egress);
+    let state = pm_api::AppState::for_host(host.clone(), sm)?;
     let how = match (plan.behind_proxy, tls_kind) {
         (true, _) => "behind a reverse proxy",
         (_, TlsKind::None) => "plain HTTP on loopback",
         (_, TlsKind::Own) => "TLS",
         (_, TlsKind::SelfSigned) => "TLS (self-signed)",
     };
-    eprintln!("ProxyMind server on {} ({how}), project {}", plan.public_origin, cli.project.display());
+    let count = accounts.list_projects().map(|l| l.len()).unwrap_or(0);
+    eprintln!("ProxyMind server on {} ({how}), {count} project(s)", plan.public_origin);
     let result = tokio::select! {
         r = pm_api::listen::serve_app(l, pm_api::router(state), tls.map(|t| t.config)) => r.map_err(Into::into),
         _ = shutdown_signal() => { eprintln!("\nShutting down"); Ok(()) },
     };
-    // The last checkpoint (written by `shutdown`, after the tasks have stopped) covers everything up to the stop.
-    if let Err(e) = service_at_exit.audit_system("server_stop", serde_json::json!({})) {
-        eprintln!("audit record for the shutdown not written: {e}");
+    // Every open project writes its `server_stop` record and its last checkpoint (after its tasks have stopped).
+    for (id, report) in host.shutdown().await {
+        eprintln!("Project {id}:");
+        report_shutdown(report);
     }
-    report_shutdown(service_at_exit.shutdown().await);
     result
+}
+
+/// Opens `server.db` in a server home for a console command (the authority is write access to the home).
+fn console_accounts(home: &std::path::Path) -> Result<pm_accounts::Accounts> {
+    anyhow::ensure!(
+        home.join("server.db").exists() && home.join("server.key").exists(),
+        "no server.db and server.key in {}: this is not a server home (pass --server-home)",
+        home.display()
+    );
+    let key = pm_accounts::ServerKey::load_or_create(&home.join("server.key"))?;
+    Ok(pm_accounts::Accounts::open(&home.join("server.db"), key)?)
+}
+
+/// `proxymind server project create|list`.
+fn server_project_command(cli: &Cli, action: &ServerProjectAction) -> Result<()> {
+    match action {
+        ServerProjectAction::Create { name, owner, roe, server_home } => {
+            let home = server_home_dir(cli, server_home.as_deref())?;
+            let accounts = console_accounts(&home)?;
+            let user = accounts
+                .get_user_by_username(owner)?
+                .with_context(|| format!("no account named {owner:?} on this server: the first owner must exist"))?;
+            let text = std::fs::read_to_string(roe).with_context(|| format!("reading {}", roe.display()))?;
+            let p = pm_api::host::create_managed(&accounts, &home, pm_accounts::CONSOLE, name, &user.id, &text)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            accounts.set_default_project_if_unset(pm_accounts::CONSOLE, &p.id)?;
+            out!("Created project {} \"{}\"; {} is its owner.", p.id, p.name, user.username);
+            out!("A running server finds it at once: {}", format_args!("/api/v1/projects/{}", p.id));
+        }
+        ServerProjectAction::List { server_home, json } => {
+            let home = server_home_dir(cli, server_home.as_deref())?;
+            let accounts = console_accounts(&home)?;
+            let default = accounts.default_project()?;
+            let rows: Vec<_> = accounts
+                .list_projects()?
+                .into_iter()
+                .map(|p| {
+                    let owners: Vec<String> = accounts
+                        .members_of_project(&p.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|m| m.role == pm_accounts::Role::Owner)
+                        .filter_map(|m| accounts.get_user(&m.user_id).ok().flatten().map(|u| u.username))
+                        .collect();
+                    (p, owners)
+                })
+                .collect();
+            if *json {
+                let v: Vec<_> = rows
+                    .iter()
+                    .map(|(p, owners)| {
+                        serde_json::json!({
+                            "id": p.id, "name": p.name, "state": p.state, "path_kind": p.path_kind.as_str(),
+                            "path": p.path, "size_bytes": p.size_bytes, "exchange_count": p.exchange_count,
+                            "last_activity": p.last_activity, "resident": p.resident,
+                            "default": default.as_deref() == Some(p.id.as_str()), "owners": owners,
+                        })
+                    })
+                    .collect();
+                out!("{}", serde_json::to_string_pretty(&v)?);
+            } else if rows.is_empty() {
+                out!(
+                    "No projects yet. Create one: proxymind server project create --name N --owner USERNAME --roe FILE"
+                );
+            } else {
+                for (p, owners) in rows {
+                    out!(
+                        "{}{}  {:<9} {:<8} {:>12} bytes {:>8} exchanges  owners: {}  {}",
+                        p.id,
+                        if default.as_deref() == Some(p.id.as_str()) { "*" } else { " " },
+                        p.state,
+                        p.path_kind.as_str(),
+                        p.size_bytes,
+                        p.exchange_count,
+                        owners.join(", "),
+                        p.name
+                    );
+                }
+                out!("(* is the default project, which the legacy /api/v1/<route> paths mean)");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Says what `Service::shutdown` found worth saying.
@@ -2341,6 +2477,11 @@ async fn run() -> Result<()> {
         || matches
             .subcommand()
             .is_some_and(|(_, m)| m.value_source("project") == Some(clap::parser::ValueSource::CommandLine));
+    // Whether a project was named at all (the command line or PROXYMIND_PROJECT), as opposed to the default file name:
+    // `proxymind serve` with none starts with an empty catalogue.
+    let named =
+        |m: &clap::ArgMatches| m.value_source("project").is_some_and(|v| v != clap::parser::ValueSource::DefaultValue);
+    let project_explicit = named(&matches) || matches.subcommand().is_some_and(|(_, m)| named(m));
     match &cli.command {
         Command::Ci(args) => {
             let code = match run_ci(&cli, project_given, args).await {
@@ -3256,7 +3397,7 @@ async fn run() -> Result<()> {
             let state = pm_api::AppState::new(service, me.clone(), token.clone(), cli.project.display().to_string())?
                 .with_setup(setup)
                 .with_tokens(tokens);
-            let service_at_exit = state.service.clone();
+            let service_at_exit = state.local_service().expect("ui has its project").clone();
             let l = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding UI on {listen}"))?;
             eprintln!("ProxyMind UI for {} on project {}", me.id(), cli.project.display());
             let shown =
@@ -3287,8 +3428,13 @@ async fn run() -> Result<()> {
             egress_deny,
             egress_upstream_allow,
             egress_allow,
+            max_open_projects,
+            idle_close_minutes,
         } => {
             let args = ServeArgs {
+                project: project_explicit.then(|| cli.project.clone()),
+                max_open_projects: *max_open_projects,
+                idle_close_minutes: *idle_close_minutes,
                 accounts: *accounts,
                 server_home: server_home.clone(),
                 listen: *listen,
@@ -3307,6 +3453,7 @@ async fn run() -> Result<()> {
             };
             serve_command(&cli, args).await?;
         }
+        Command::Server { action: ServerAction::Project { action } } => server_project_command(&cli, action)?,
         Command::Server { action: ServerAction::ResetOwner { server_home, public_url } } => {
             let home = server_home_dir(&cli, server_home.as_deref())?;
             let url = reset_owner(&home, public_url.as_deref())?;

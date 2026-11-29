@@ -480,8 +480,8 @@ curl -H "Authorization: Bearer $PROXYMIND_TOKEN" https://pm.example.com/api/v1/p
 ```
 
 - **The same operations.** `/api/v1/projects/{project_id}/exchanges` and `/api/v1/exchanges` are one route table (`docs/api/openapi.json`
-  lists each project operation under the canonical path, and the unprefixed path marked `deprecated`). The server serves one
-  project today, so the id is that project's.
+  lists each project operation under the canonical path, and the unprefixed path marked `deprecated`). The id is the project's
+  own (see "Several projects" below).
 - **The legacy paths keep working** and answer exactly as before: a session means the server's project, a token means its own,
   and a signed-in person who is not a member still gets `403 not_a_member`. Every answer to a legacy project path now carries
   `Deprecation: true` and `Link: </api/v1/projects/ID/<route>>; rel="successor-version"`; they are removed only by a later
@@ -492,10 +492,96 @@ curl -H "Authorization: Bearer $PROXYMIND_TOKEN" https://pm.example.com/api/v1/p
   serve, and a project you are not a member of all answer the same `404 {"code": "project_not_found"}`: same body, same headers,
   decided before anything is opened, so the answer does not say which it was. An unauthenticated request is `401` first.
 - **A token belongs to one project.** At another project's path it gets that same 404; a token made for a project this server
-  does not serve is simply not valid here (`401`, as for a token that never existed).
+  does not have in its catalogue is simply not valid here (`401`, as for a token that never existed).
 - **Members, tokens, MCP and events** are project routes: `/api/v1/projects/{project_id}/auth/members` (the member routes keep their
   `/auth/` name), `/tokens`, `/mcp` and `/events` (an event stream carries only its project's events and re-checks your
   membership of *that* project every two seconds).
+
+## Several projects
+
+One server process serves many projects (ADR-0023 step 3). Each project is its own file with its own rules of engagement,
+members, tokens, findings, audit chain and background work; what separates them is authorization, separate files and
+separate `Service` state, and `crates/pm-api/tests/isolation.rs` proves it (see below). A server for people who must not trust
+each other at all runs one server each: this is not an operating-system boundary.
+
+**The catalogue.** `server.db` has a `projects` table (id, name, state, where the file is, the cached size, exchange count and
+last activity, whether the project is resident) and a `project_trust` table (F-2's trust records, which on a server live here
+and not in `project-trust.json`). Listing a person's projects (`GET /api/v1/projects`: the projects they are a member of, with
+role, name, state and the cached numbers) is a join over their memberships and never opens a project. A server administrator
+who is a member of nothing sees none by themselves.
+
+**Layout** under the server home (directories 0700, files 0600):
+
+```
+server.db  server.key  audit-checkpoint-key.pk8  server-tls.*
+projects/<project_id>/project.pmproj   (+ -wal, -shm)       a managed project's file
+projects/<project_id>/home/            what single-user mode keeps in ~/.proxymind, for this project: integration secrets and
+                                       trust, model keys, the evidence signing key, skills (and the proxy's CA, when `--proxy`
+                                       is on for the default project)
+```
+
+A registered project (`--project FILE`) stays where it is (`path_kind external`); its `home/` is still under the server home.
+A hosted `Service` reads and writes nothing in the install's home folder (`~/.proxymind`): a test runs a server with `HOME`
+pointing at an empty folder and finds it empty afterwards. If a server that served one project before kept model keys or
+integration secrets there, they are **not** carried over (a project owner would otherwise be handed keys of the machine's
+user): enter them again in the project.
+
+**Starting.** `proxymind serve --accounts` with no `--project` starts with an empty catalogue (only the server-scoped routes
+work until a project exists; the first owner of the server is a server administrator and a member of nothing). With
+`--project FILE` the file is registered **in place, under the id it already has, as the default project** (when there is none),
+and opened at once so a broken file stops the start. Memberships, tokens and trust filed under that id carry over, and the
+trust record the old single-project server kept in `<home>/project-trust.json` is copied into the table once. Restarting with
+the same flag registers nothing new.
+
+**The console** (write access to the server home is the authority, as for `reset-owner`):
+
+```bash
+proxymind server project create --name "Acme web test" --owner alice --roe roe.yaml   # alice must have an account
+proxymind server project list [--json]                                              # id, name, state, size, owners; * marks the default
+```
+
+Creation makes `projects/<id>/project.pmproj` with the rules of engagement (required: a project with none could not open),
+the catalogue row, `alice`'s membership as owner and a trust record `created` (the server made the file, F-2); the first project
+made is the default project. A running server finds the project at once. Creating, archiving, deleting and quotas through the
+API and the UI come with ADR-0023 step 4.
+
+**The default project** (`default_project` in `server.db`) is what the legacy `/api/v1/<route>` form means for a signed-in
+person; a token's legacy path is its own project. With no default project the legacy form is `404 no_default_project`. It is
+also where a first server owner, and accounts an identity provider creates, get their first membership. An invite names its
+project (`project_id` in the body of `POST /auth/invites`, the default when omitted); only a server administrator or an owner of
+that project may make it.
+
+**Opening and closing** (the project host, `crates/pm-api/src/host.rs`):
+
+- A project is opened on first use, after the caller's membership was checked: someone who may not use a project never causes
+  it to open, and cannot tell whether it exists.
+- At most `max_open_projects` (default 16) are open. At the cap, the least recently used project that nothing needs closes; if
+  every one is needed the request gets `503 busy` with `Retry-After`. A project nothing has needed for `idle_close` (default 15
+  minutes) closes by itself (final audit checkpoint, the write-ahead log folded into the file, every thread stopped).
+- **What keeps a project open:** an open request or event stream; a running scan task, attack, AI scan, workflow run or
+  integration delivery; and **residency**: an enabled scan schedule, workflow trigger or integration that would run (work that
+  safe mode holds back does not count). Resident projects are never idle-closed and are opened when the server starts (the
+  catalogue remembers which they are), so `max_open_projects` is also a limit on how many such projects a server can hold. With
+  `--proxy` the default project is kept open for the proxy.
+- Limits are `server_settings` (`project_limits`, JSON) with defaults, and `serve --max-open-projects N` and
+  `--idle-close-minutes N` override them: `max_open_projects` 16, `idle_close_secs` 900, `max_inflight_requests` 64 (a project
+  at its limit answers `503 busy`), `max_event_streams` 16 (the next stream is `429 too_many_streams`).
+- **A heavy search in one project does not stall another.** Searches and the site map run on the blocking pool, so one project's
+  search holds a blocking thread and never an async worker another project needs. The bound that is tested
+  (`crates/pm-api/tests/host.rs`): while project A runs a regular-expression search over 12,000 exchanges (about 1.5 s in a debug
+  build), simple requests to project B keep being answered with a 95th percentile under 200 ms (measured: about 3 ms).
+- Each project's **audit chain** is keyed with its own key, derived from the server key and the project id (HKDF), so records
+  copied into another project's chain do not verify there. A registered project that already had a chain keyed with the old
+  server-wide key keeps that key (`audit_key = server` in the catalogue) until the segment mechanism of a later step.
+- The egress floor (F-23) and the hosted-mode refusals apply to every project, as they were opened.
+
+**Isolation, as tested** (`crates/pm-api/tests/isolation.rs`): two projects with canary data (a finding title, an exchange host,
+a note, a model snapshot, an audit entry), alice (owner of A, viewer of B), bob (owner of B), carol (a member of nothing), an agent
+token for each project and an anonymous caller. Every operation of the contract table and every MCP tool is driven as each caller
+against A, B and a project that does not exist (5,490 answers), and each answer must be the one `docs/access-matrix.md` gives that
+role, or the one `404 project_not_found` for anyone who is not a member (byte for byte the same everywhere), or `401`. No allowed
+answer contains the other project's canaries, a stream on one project never carries an event of the other while both are written
+to, and one account with two roles gets each on its own project when its requests interleave.
 
 ## Tokens, login and the MCP bridge
 

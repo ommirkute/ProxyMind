@@ -2219,11 +2219,13 @@ class InviteAcceptBody(_InviteAcceptBodyRequired, total=False):
 
 
 class _InviteCreateBodyRequired(TypedDict):
-    # The role the invited person gets on the served project.
+    # The role the invited person gets on the project.
     role: "RoleName"
 
 
 class InviteCreateBody(_InviteCreateBodyRequired, total=False):
+    # The project (its id) the invite is for; omit it for the server's default project.
+    project_id: _t.Optional[str]
     # How long the invite lives, in hours (default 72, at most 720).
     ttl_hours: _t.Optional[int]
 
@@ -3334,13 +3336,18 @@ class ProjectView(TypedDict):
     """What `GET /projects` says about a project."""
     # The project the legacy `/api/v1/<route>` form answers for.
     default: bool
+    exchange_count: int
     # The id to use in `/api/v1/projects/{project_id}/...`.
     id: str
+    last_activity: _t.Optional[int]
     # The engagement's name, or the file's name.
     name: str
     # The caller's role on it: `owner`, `tester` or `viewer`.
     role: str
-    # `active` (the only state this server has until projects have a lifecycle).
+    # Cached by the server when the project was last open: the file's size in bytes, the number of exchanges and
+    # when something was last recorded (Unix seconds). Reading the list never opens a project.
+    size_bytes: int
+    # `active`, or why the project cannot be opened (`archived`, `suspended`...).
     state: str
 
 

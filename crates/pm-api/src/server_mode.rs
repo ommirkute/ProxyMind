@@ -57,9 +57,9 @@ pub struct ServerMode {
     pub accounts: Arc<Accounts>,
     /// The clock `accounts` runs on (tests use a manual one); the freshness check reads it too.
     pub clock: Arc<dyn Clock>,
-    /// The id the served project's memberships are filed under: the `project_id` setting inside the project file
-    /// (`Service::project_id`), a random value made once. It survives renaming or moving the file, which a path
-    /// would not, and it is the id `pm-accounts` memberships and invites already use.
+    /// The id of the project this state was made with (`AppState::with_server_mode`, the library path and the
+    /// tests): empty for a server with a catalogue. The live default project, which the legacy `/api/v1/<route>` form
+    /// means, is `server.db`'s `default_project` ([`ServerMode::default_project`]).
     pub project_id: String,
     pub plan: ListenPlan,
     /// The relying party for passkeys, or why there is none (an IP-address public URL). Decided once from the plan.
@@ -74,6 +74,16 @@ impl ServerMode {
     pub fn new(accounts: Arc<Accounts>, clock: Arc<dyn Clock>, project_id: String, plan: ListenPlan) -> Self {
         let passkey_rp = plan.passkey_rp();
         Self { accounts, clock, project_id, plan, passkey_rp, oidc: Default::default(), egress: Default::default() }
+    }
+
+    /// A server with a catalogue of projects (`proxymind serve`): no project of its own.
+    pub fn multi(accounts: Arc<Accounts>, clock: Arc<dyn Clock>, plan: ListenPlan) -> Self {
+        Self::new(accounts, clock, String::new(), plan)
+    }
+
+    /// The default project (the legacy form's, and where a new account's first membership goes), if there is one.
+    pub async fn default_project(self: &Arc<Self>) -> Option<String> {
+        self.run(|a| a.default_project()).await.ok().and_then(Result::ok).flatten()
     }
 
     /// Tells the settings API where this server listens and what names it is reached by, and what the command line
@@ -198,8 +208,11 @@ pub struct AuthContext {
     pub session: SessionInfo,
     /// The session id from the cookie. A secret: never logged, never in `Debug`.
     session_id: String,
-    /// The user's role on the served project, `None` for a server admin who is not a member.
+    /// The user's role on the project the request addresses (for the account endpoints and the legacy form: the
+    /// default project), `None` for a server admin who is not a member.
     pub role: Option<pm_accounts::Role>,
+    /// Every project the user is a member of, with the role.
+    pub memberships: Vec<Membership>,
     /// How many passkeys the account has.
     pub passkeys: usize,
     /// The server requires a passkey from every account ("require a passkey" is on).
@@ -346,14 +359,29 @@ pub(crate) fn actor_for(user: &User) -> Actor {
 /// with the token id, its owner and its effective role. Everything is read from `server.db` now: expiry, revocation,
 /// the owner's state and membership. `Err` for every failure, which the caller answers with one 401; the security log
 /// has the reason. The install token is not a `pm3_` token and never gets here.
-pub(crate) async fn authenticate_bearer(sm: &Arc<ServerMode>, token: &str, conn: &ConnInfo) -> Result<Me, ()> {
-    let (t, project, client) = (token.to_string(), sm.project_id.clone(), conn.client());
-    let auth = match sm.run(move |a| a.authenticate_token(&t, &project, &client)).await {
-        Ok(Ok(auth)) => auth,
-        _ => return Err(()),
-    };
+/// The project is the token's own (`Accounts::token_project`); a token whose project is not an active project of the
+/// catalogue is as invalid as one that never existed.
+pub(crate) async fn authenticate_bearer(
+    sm: &Arc<ServerMode>,
+    token: &str,
+    conn: &ConnInfo,
+) -> Result<(Me, String), ()> {
+    let (t, client) = (token.to_string(), conn.client());
+    let auth = sm
+        .run(move |a| {
+            // An unknown or malformed token fails inside `authenticate_token`, which writes the security log entry.
+            let Some(project) = a.token_project(&t)? else { return a.authenticate_token(&t, "", &client) };
+            let auth = a.authenticate_token(&t, &project, &client)?;
+            if !a.get_project(&project)?.is_some_and(|p| p.is_active()) {
+                return Err(AccountError::InvalidToken);
+            }
+            Ok(auth)
+        })
+        .await;
+    let Ok(Ok(auth)) = auth else { return Err(()) };
     let actor = Actor::parse(&auth.info.actor_id()).map_err(|_| ())?;
-    Ok(Me::with_token(actor, TokenContext::of(&auth), conn.client_ip.map(|i| i.to_string())))
+    let project = auth.info.project_id.clone().ok_or(())?;
+    Ok((Me::with_token(actor, TokenContext::of(&auth), conn.client_ip.map(|i| i.to_string())), project))
 }
 
 /// The value of `Authorization: Bearer <value>` (the scheme in any case), if there is one.
@@ -566,21 +594,30 @@ fn deny(status: StatusCode, code: &'static str, msg: &str) -> Response {
     (status, Json(json!({ "error": msg, "code": code }))).into_response()
 }
 
-pub(crate) async fn server_guard(sm: Arc<ServerMode>, st: AppState, req: Request, next: Next) -> Response {
+/// What one `server.db` read about a session gives the guard: the session, the account, its memberships, how many
+/// passkeys it has, whether the server requires one, and the default project.
+type LookedUp = (SessionInfo, User, Vec<Membership>, usize, bool, Option<String>);
+
+/// The project a request ended up addressed to, filled in by the gate for [`server_guard`]'s `Link` header.
+#[derive(Clone, Default)]
+struct Resolved(Arc<parking_lot::Mutex<Option<String>>>);
+
+pub(crate) async fn server_guard(sm: Arc<ServerMode>, st: AppState, mut req: Request, next: Next) -> Response {
     let conn = sm.conn_info(&req);
     let https = conn.https;
     // A request for a project route in the legacy form is answered as before and marked deprecated (ADR-0023).
     let legacy = req.uri().path().starts_with("/api/v1/")
         && matches!(project::addressing(req.uri().path()), Addressing::Legacy)
         && !project::is_server_path(req.uri().path());
-    let successor = legacy.then(|| {
-        let tail = req.uri().path().strip_prefix("/api/v1").unwrap_or_default();
-        let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
-        format!("</api/v1/projects/{}{tail}{query}>; rel=\"successor-version\"", sm.project_id)
-    });
+    let resolved = Resolved::default();
+    req.extensions_mut().insert(resolved.clone());
+    let tail = req.uri().path().strip_prefix("/api/v1").unwrap_or_default().to_string();
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     let mut resp = gate(&sm, &st, conn, req, next).await;
-    if let Some(link) = successor {
+    let project = resolved.0.lock().clone();
+    if legacy && let Some(id) = project {
         resp.headers_mut().insert("deprecation", HeaderValue::from_static("true"));
+        let link = format!("</api/v1/projects/{id}{tail}{query}>; rel=\"successor-version\"");
         if let Ok(v) = HeaderValue::from_str(&link) {
             resp.headers_mut().insert(header::LINK, v);
         }
@@ -589,6 +626,34 @@ pub(crate) async fn server_guard(sm: Arc<ServerMode>, st: AppState, req: Request
         resp.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     }
     resp
+}
+
+/// `503 busy`: every project slot is in use (or this project's request slots are). Tells the client to come back.
+fn busy(code: &'static str, msg: &str) -> Response {
+    let mut r = deny(StatusCode::SERVICE_UNAVAILABLE, code, msg);
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    r
+}
+
+/// Opens (or finds open) the project `id` through the host, as an authorized caller's context. `Err` is the answer:
+/// the uniform 404 for a project that does not exist or is not active, `503 busy` when no slot is free.
+async fn open_project(st: &AppState, id: &str) -> Result<ProjectCtx, Box<Response>> {
+    let Some(host) = st.host.clone() else { return Err(Box::new(project::not_found())) };
+    match host.get(id).await {
+        Ok(lease) => Ok(ProjectCtx::leased(lease)),
+        Err(crate::host::HostError::NotFound) => Err(Box::new(project::not_found())),
+        Err(crate::host::HostError::Busy) => {
+            Err(Box::new(busy("busy", "every project slot on this server is in use: try again in a moment")))
+        }
+        Err(crate::host::HostError::Failed(why)) => {
+            tracing::warn!("project {id} could not be opened: {why}");
+            Err(Box::new(deny(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "project_unavailable",
+                "this project cannot be opened right now",
+            )))
+        }
+    }
 }
 
 async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Request, next: Next) -> Response {
@@ -601,7 +666,7 @@ async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Requ
     }
     let original = req.uri().path().to_string();
     // `/api/v1/projects/{id}/<route>`: `path` is the route as the unprefixed path every check below reads, and `seg`
-    // the id as written. The request is rewritten to the unprefixed route once the caller is known (`project_scope`).
+    // the id as written. The request is rewritten to the unprefixed route once the caller is known.
     let (seg, path) = match project::addressing(&original) {
         Addressing::Legacy => (None, original.clone()),
         Addressing::Prefixed { seg, rest } => (Some(seg.to_string()), rest),
@@ -662,19 +727,30 @@ async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Requ
 
     let Some(session_id) = cookie_value(&headers, name) else {
         if let Some(token) = token_bearer {
-            let Ok(me) = authenticate_bearer(sm, &token, &conn).await else {
+            let Ok((me, token_project)) = authenticate_bearer(sm, &token, &conn).await else {
                 let mut r = deny(StatusCode::UNAUTHORIZED, "invalid_token", "the token is not valid");
                 r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
                 return r;
             };
             // The project first: a token that addresses another project is told the one 404, whatever it asks for.
-            let Some(ctx) = project_scope(sm, st, &mut req, prefixed, &path, true) else {
+            if prefixed.is_some_and(|s| s != token_project || !project::valid_id(s)) {
                 return run_next_response(project::not_found());
-            };
+            }
+            if let Some(r) = req.extensions().get::<Resolved>() {
+                *r.0.lock() = Some(token_project.clone());
+            }
             if let Err(r) = token_restrictions(&me, req.method(), &path) {
                 return *r;
             }
-            st.service.policy().set_tier_cap(&me.actor, me.token.as_ref().and_then(|t| t.tier_cap));
+            if prefixed.is_some() && !project::rewrite(&mut req, &path) {
+                return run_next_response(project::not_found());
+            }
+            // Account endpoints are refused to tokens above; everything else here is a project route.
+            let ctx = match open_project(st, &token_project).await {
+                Ok(c) => c,
+                Err(r) => return run_next_response(*r),
+            };
+            ctx.service.policy().set_tier_cap(&me.actor, me.token.as_ref().and_then(|t| t.tier_cap));
             return run_as(ctx, me, req, next).await;
         }
         return deny(StatusCode::UNAUTHORIZED, "unauthenticated", "not signed in");
@@ -682,7 +758,7 @@ async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Requ
     let now = sm.clock.now();
     let id = session_id.clone();
     let looked_up = sm
-        .run(move |a| -> Result<(SessionInfo, User, Vec<Membership>, usize, bool), AccountError> {
+        .run(move |a| -> Result<LookedUp, AccountError> {
             let mut info = a.validate_session(&id)?;
             if now.saturating_sub(info.last_seen_at) >= TOUCH_EVERY {
                 info = a.touch_session(&id)?;
@@ -690,10 +766,10 @@ async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Requ
             let user = a.get_user(&info.user_id)?.ok_or(AccountError::SessionInvalid)?;
             let memberships = a.memberships_of_user(&user.id)?;
             let (passkeys, required) = (a.passkey_count(&user.id)?, a.passkey_required()?);
-            Ok((info, user, memberships, passkeys, required))
+            Ok((info, user, memberships, passkeys, required, a.default_project()?))
         })
         .await;
-    let (session, user, memberships, passkeys, passkey_required) = match looked_up {
+    let (session, user, memberships, passkeys, passkey_required, default_project) = match looked_up {
         Ok(Ok(x)) => x,
         Ok(Err(AccountError::SessionInvalid)) => {
             let mut r = deny(StatusCode::UNAUTHORIZED, "unauthenticated", "not signed in");
@@ -704,7 +780,9 @@ async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Requ
         }
         _ => return deny(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error"),
     };
-    let role = memberships.iter().find(|m| m.project_id == sm.project_id).map(|m| m.role);
+    // The project the request is about: the one in the URL, else the default project.
+    let target: Option<String> = prefixed.map(str::to_string).or(default_project);
+    let role = target.as_deref().and_then(|t| memberships.iter().find(|m| m.project_id == t).map(|m| m.role));
     // "Require a passkey": an account that has none signed in with a password and authenticator only to enrol one.
     if passkey_required && passkeys == 0 && session.auth_method != "oidc" && !restricted_allows(req.method(), &path) {
         return deny(
@@ -713,25 +791,49 @@ async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Requ
             "this server requires a passkey: add one on the Account page before using anything else",
         );
     }
-    // A project route is for members. Prefixed, a caller who is not one (or who names another project, or none that
-    // exists) gets the one 404 of `project::not_found`, decided here for all three at the same point, without opening or
-    // touching anything; legacy keeps the 403. The account endpoints and the project list answer for themselves.
-    if prefixed.is_some() {
-        if role.is_none() || project_scope(sm, st, &mut req, prefixed, &path, role.is_some()).is_none() {
+    // A project route is for members. Prefixed, a caller who is not one (or who names a project that does not exist)
+    // gets the one 404 of `project::not_found`, decided before anything is opened or touched; legacy keeps the 403.
+    // The account endpoints and the project list answer for themselves and open nothing.
+    let mut ctx = None;
+    if let Some(seg) = prefixed {
+        if !project::valid_id(seg) || role.is_none() || !project::rewrite(&mut req, &path) {
             return run_next_response(project::not_found());
         }
-    } else if role.is_none() && !is_account_path(&path) && path != project::PROJECTS {
-        return deny(StatusCode::FORBIDDEN, "not_a_member", "you are not a member of this project");
+        match open_project(st, seg).await {
+            Ok(c) => ctx = Some(c),
+            Err(r) => return run_next_response(*r),
+        }
+    } else if !project::is_server_path(&path) {
+        let Some(default) = target.as_deref() else {
+            return deny(StatusCode::NOT_FOUND, "no_default_project", "this server has no default project");
+        };
+        if role.is_none() {
+            return deny(StatusCode::FORBIDDEN, "not_a_member", "you are not a member of this project");
+        }
+        match open_project(st, default).await {
+            Ok(c) => ctx = Some(c),
+            Err(r) => return run_next_response(*r),
+        }
+    }
+    if ctx.is_some()
+        && let (Some(r), Some(t)) = (req.extensions().get::<Resolved>(), target.as_deref())
+    {
+        *r.0.lock() = Some(t.to_string());
     }
     let me = Me {
         actor: actor_for(&user),
         addr: conn.client_ip.map(|i| i.to_string()),
-        auth: Some(Arc::new(AuthContext { user, session, session_id, role, passkeys, passkey_required })),
+        auth: Some(Arc::new(AuthContext { user, session, session_id, role, memberships, passkeys, passkey_required })),
         token: None,
         project: None,
     };
-    let ctx = ProjectCtx::of(&sm.project_id, st);
-    run_as(ctx, me, req, next).await
+    match ctx {
+        Some(ctx) => run_as(ctx, me, req, next).await,
+        None => {
+            req.extensions_mut().insert(me);
+            run_next(req, next, true).await
+        }
+    }
 }
 
 /// A response that went through the same tail as every API answer (`Cache-Control: no-store`).
@@ -740,30 +842,15 @@ fn run_next_response(mut resp: Response) -> Response {
     resp
 }
 
-/// Resolves the project a prefixed request names against the one served project and rewrites the request to the
-/// unprefixed route. `None`: the id is malformed or is not this server's project, or `member` is false: the caller
-/// answers the uniform 404. Legacy requests (no id) resolve to the served project.
-fn project_scope(
-    sm: &Arc<ServerMode>,
-    st: &AppState,
-    req: &mut Request,
-    prefixed: Option<&str>,
-    rest: &str,
-    member: bool,
-) -> Option<ProjectCtx> {
-    if let Some(seg) = prefixed
-        && (!member || !project::valid_id(seg) || seg != sm.project_id || !project::rewrite(req, rest))
-    {
-        return None;
-    }
-    Some(ProjectCtx::of(&sm.project_id, st))
-}
-
 /// Runs the rest of the stack for an authenticated request: the principal is registered with the service (so the role
 /// read from `server.db` just now is the one every `require` of this and later work sees: a demotion takes effect on
 /// the next request) and put in scope for the audit writer (so every audit record of this request names the account,
-/// session or token and address of exactly this request).
+/// session or token and address of exactly this request). The request holds a slot of the project's request limit
+/// (F-25), and its context holds the project open.
 pub(crate) async fn run_as(ctx: ProjectCtx, mut me: Me, mut req: Request, next: Next) -> Response {
+    let Some(_slot) = ctx.try_inflight() else {
+        return run_next_response(busy("busy", "this project is serving as many requests as it allows: retry shortly"));
+    };
     me.project = Some(ctx.id.to_string());
     let principal = me.principal();
     ctx.service.register_principal(&principal);
@@ -778,7 +865,7 @@ pub(crate) async fn run_as(ctx: ProjectCtx, mut me: Me, mut req: Request, next: 
 /// was removed. Read from `server.db` each time, so a revocation or a demotion reaches a stream that is already open.
 pub(crate) async fn still_valid(sm: &Arc<ServerMode>, me: &Me) -> Option<Role> {
     // The project the stream was opened on, never another one.
-    let project = me.project.clone().unwrap_or_else(|| sm.project_id.clone());
+    let project = me.project.clone()?;
     let now = sm.clock.now();
     if let Some(c) = &me.auth {
         let sid = c.session_id().to_string();

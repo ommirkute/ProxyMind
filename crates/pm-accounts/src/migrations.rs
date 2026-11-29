@@ -190,6 +190,38 @@ CREATE TABLE oidc_providers (
     updated_by          TEXT
 );
 "#,
+    // The project catalogue (ADR-0023 step 3): which projects this server has, where their files are, and what is known
+    // about them without opening them (`size_bytes`, `exchange_count`, `last_activity` and `resident` are caches the
+    // host writes), and F-2's trust records, which on a server live here and not in `<home>/project-trust.json`.
+    // `audit_key` says which key the project's audit chain was started with: `project` (derived from the server key and
+    // the project id) or `server` (a project that already had a chain keyed with the server-wide key when it was
+    // registered: its earlier records only verify under that key).
+    r#"
+CREATE TABLE projects (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    state          TEXT NOT NULL CHECK (state IN
+                       ('active', 'archived', 'sealed', 'suspended', 'deleting', 'deleted', 'importing')),
+    created_by     TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    path_kind      TEXT NOT NULL CHECK (path_kind IN ('managed', 'external')),
+    path           TEXT,
+    max_bytes      INTEGER NOT NULL,
+    last_activity  INTEGER,
+    size_bytes     INTEGER NOT NULL DEFAULT 0,
+    exchange_count INTEGER NOT NULL DEFAULT 0,
+    resident       INTEGER NOT NULL DEFAULT 0,
+    audit_key      TEXT NOT NULL DEFAULT 'project' CHECK (audit_key IN ('project', 'server'))
+);
+
+CREATE TABLE project_trust (
+    project_id TEXT PRIMARY KEY,
+    digest     TEXT NOT NULL,
+    by_user    TEXT NOT NULL,
+    at         INTEGER NOT NULL,
+    basis      TEXT NOT NULL
+);
+"#,
 ];
 
 pub(crate) fn apply(conn: &mut rusqlite::Connection) -> crate::error::Result<()> {
