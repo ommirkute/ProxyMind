@@ -145,7 +145,16 @@ async fn one_life(project: &std::path::Path, ca_home: &std::path::Path, upstream
         .await
         .unwrap();
     assert!(!rt.running_tasks().is_empty());
-    assert_eq!(threads_named("text-indexer"), 1, "a file project has one indexer thread");
+    // A thread's name is set by the thread itself once it runs, so give a just-spawned indexer a moment to show up
+    // in `/proc` (only Linux names threads there; elsewhere the count is not available).
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while threads_named("text-indexer") == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(threads_named("text-indexer"), 1, "a file project has one indexer thread");
+    }
 
     // Use it: rows through the shared write connection, a traffic row through the proxy and its recorder, a
     // search as an agent (a redactor and a pooled read connection), the audit log.
