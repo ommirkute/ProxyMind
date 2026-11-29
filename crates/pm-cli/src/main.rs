@@ -221,6 +221,10 @@ enum Command {
         action: TokenAction,
     },
     /// Save a project server's address, certificate pin and your token, and check them by asking who you are.
+    ///
+    /// `--project ID` (the global option, here the project's id on the server, 24 hex digits from the web UI or
+    /// `GET /api/v1/projects`, not a file) is checked against what the server says the token reaches; without it the
+    /// token's own project is looked up and saved with it.
     Login {
         /// The server's address, e.g. https://pm.example.com:7777
         url: String,
@@ -233,11 +237,16 @@ enum Command {
         token_env: Option<String>,
     },
     /// Forget a server saved by `proxymind login` (its address, pin and token).
+    ///
+    /// With `--project ID` only the entry for that project; without it every project saved for the server.
     Logout {
         /// The server's address, as given to `login`
         url: String,
     },
     /// Run an MCP server on stdin/stdout so AI agents (e.g. Claude Code) can use ProxyMind.
+    ///
+    /// With `--server`, `--project ID` (the global option, here the project's id on the server, not a file) says which
+    /// project to work in: it must be the token's own project, and is needed when several are saved for the server.
     Mcp {
         /// Rules of engagement to use (saved to the project). Defaults to the project's saved ROE.
         #[arg(long)]
@@ -2243,6 +2252,27 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// `--project ID` for the commands that talk to a project server (`login`, `logout`, `mcp --server`): the global
+/// `--project` option, whose value there is the project's id on the server (24 lower-case hex digits). `None` when it was
+/// not given on the command line, and also when what was given is a file (a path, or something that exists): these commands
+/// never read a project file, and `proxymind -p file.pmproj mcp --server URL` has always been accepted. Anything else that
+/// is not an id is an error rather than a guess.
+fn server_project(cli: &Cli, given: bool) -> Result<Option<String>> {
+    if !given {
+        return Ok(None);
+    }
+    let id = cli.project.to_string_lossy().to_string();
+    if id.len() == 24 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Ok(Some(id));
+    }
+    anyhow::ensure!(
+        id.contains(['/', '\\', '.']) || cli.project.exists(),
+        "with a project server, --project is the project's id (24 hex digits, from the web UI or `GET /api/v1/projects`): \
+         {id:?} is not one"
+    );
+    Ok(None)
+}
+
 async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -3065,22 +3095,28 @@ async fn run() -> Result<()> {
         }
         Command::Token { action } => token_command(&cli, action)?,
         Command::Login { url, pin, token_env } => {
+            let project = server_project(&cli, project_given)?;
             let home = home_dir(&cli)?;
             let token = remote::read_token(token_env.as_deref())?;
-            let done = remote::login(&home, url, pin.as_deref(), &token).await?;
+            let done = remote::login(&home, url, pin.as_deref(), &token, project.as_deref()).await?;
             out!("Signed in to {} as {} (project {}).", done.url, done.you_are, done.project);
             out!("Saved the address, pin and token in {} (owner-only).", done.saved_to.display());
-            out!("Use it with: proxymind mcp --server {}", done.url);
+            match &done.project_id {
+                Some(id) => out!("Use it with: proxymind mcp --server {} --project {id}", done.url),
+                None => out!("Use it with: proxymind mcp --server {}", done.url),
+            }
         }
         Command::Logout { url } => {
+            let project = server_project(&cli, project_given)?;
             let home = home_dir(&cli)?;
-            if remote::forget_server(&home, url)? {
+            if remote::forget_server(&home, url, project.as_deref())? {
                 out!("Forgot {url}. (The token still works until it is revoked on the server.)");
             } else {
                 out!("No saved server {url}.");
             }
         }
         Command::Mcp { server: Some(url), token_env, pin, roe, actor, oast_listen, oast_public_url } => {
+            let project = server_project(&cli, project_given)?;
             anyhow::ensure!(
                 roe.is_none() && oast_listen.is_none() && oast_public_url.is_none(),
                 "--roe and --oast-listen belong to a local MCP server; with --server the tools run on the server"
@@ -3089,17 +3125,25 @@ async fn run() -> Result<()> {
                 eprintln!("Note: with --server the agent's identity is the token's, not --actor.");
             }
             let home = home_dir(&cli)?;
-            let saved = remote::saved_server(&home, url)?;
+            let saved = remote::saved_server(&home, url, project.as_deref())?;
             let token = match (token_env, &saved) {
                 (Some(var), _) => remote::read_token(Some(var))?,
                 (None, Some(s)) => s.token.clone(),
-                (None, None) => {
-                    anyhow::bail!("no token for {url}: run `proxymind login {url}` first, or pass --token-env VAR")
-                }
+                (None, None) => match &project {
+                    Some(p) => anyhow::bail!(
+                        "no token saved for project {p} on {url}: run `proxymind login {url} --project {p}` with a token made \
+                         for that project, or pass --token-env VAR"
+                    ),
+                    None => {
+                        anyhow::bail!("no token for {url}: run `proxymind login {url}` first, or pass --token-env VAR")
+                    }
+                },
             };
             // A pin given now wins; else the one saved by `login` (a saved pin is never dropped silently).
+            // The project: the one asked for, else the one the saved entry was made for, else the token's own.
+            let project = project.clone().or_else(|| saved.as_ref().and_then(|s| s.project.clone()));
             let pin = pin.clone().or_else(|| saved.and_then(|s| s.pin));
-            remote::mcp_bridge(remote::Remote::new(url, pin.as_deref(), &token)?).await?;
+            remote::mcp_bridge(remote::Remote::new(url, pin.as_deref(), &token)?, project.as_deref()).await?;
         }
         Command::Mcp { roe, actor, oast_listen, oast_public_url, .. } => {
             let actor = Actor::parse(actor)?;

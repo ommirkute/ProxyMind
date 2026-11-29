@@ -3257,6 +3257,20 @@ export interface ProbesQuery {
   limit?: number | null;
 }
 
+/** What `GET /projects` says about a project. */
+export interface ProjectView {
+  /** The project the legacy `/api/v1/<route>` form answers for. */
+  default: boolean;
+  /** The id to use in `/api/v1/projects/{project_id}/...`. */
+  id: string;
+  /** The engagement's name, or the file's name. */
+  name: string;
+  /** The caller's role on it: `owner`, `tester` or `viewer`. */
+  role: string;
+  /** `active` (the only state this server has until projects have a lifecycle). */
+  state: string;
+}
+
 export interface ProofRequest {
   /** From a previous pending_approval result: runs the approved proof. All other fields must be identical. */
   approval_id?: string | null;

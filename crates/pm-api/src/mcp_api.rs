@@ -11,12 +11,11 @@
 //!   views an agent does; the tools that send traffic, write or configure are refused with `access denied: ...`.
 
 use axum::body::Bytes;
-use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-use crate::AppState;
+use crate::project::ProjectCtx;
 use crate::server_mode::Me;
 
 /// JSON-RPC messages are small; a replay with a large body is the biggest thing an agent sends.
@@ -30,7 +29,7 @@ fn json_response(status: StatusCode, v: &Value) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response()
 }
 
-pub(crate) async fn mcp_endpoint(State(st): State<AppState>, me: Me, body: Bytes) -> Response {
+pub(crate) async fn mcp_endpoint(p: ProjectCtx, me: Me, body: Bytes) -> Response {
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -41,7 +40,7 @@ pub(crate) async fn mcp_endpoint(State(st): State<AppState>, me: Me, body: Bytes
         }
     };
     // The actor is the request's own. Nothing in `msg` can change it.
-    let server = pm_mcp::McpServer::new(st.service.clone(), me.actor.clone());
+    let server = pm_mcp::McpServer::new(p.service.clone(), me.actor.clone());
     let one = |m: Value| {
         let server = &server;
         async move { server.handle(m).await }

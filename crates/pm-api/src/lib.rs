@@ -27,12 +27,14 @@ mod mcp_api;
 mod oidc_api;
 mod oidc_http;
 mod passkey_api;
+mod project;
 mod route_perms;
 mod routes;
 pub mod server_mode;
 mod tokens_api;
 
-pub use route_perms::{RoutePerm, route_perm};
+pub use project::ProjectCtx;
+pub use route_perms::{RoutePerm, Scope, route_perm, route_scope};
 pub use server_mode::{AuthContext, ConnInfo, Me, ServerMode, TokenContext, safe_next};
 
 use std::sync::Arc;
@@ -57,6 +59,8 @@ pub struct AppState {
     pub actor: Actor,
     pub token: Arc<String>,
     pub project: Arc<String>,
+    /// The served project's id (setting `project_id`): what `/api/v1/projects/{project_id}/...` names (ADR-0023).
+    pub project_id: Arc<String>,
     /// The built-in assistant (acts as agent:assistant, not as `actor`).
     pub assistant: Arc<pm_assistant::Assistant>,
     /// How browsers connect: the proxy address and the CA to trust.
@@ -91,8 +95,10 @@ impl ProxySetup {
 impl AppState {
     pub fn new(service: Arc<Service>, actor: Actor, token: String, project: String) -> anyhow::Result<Self> {
         let assistant = Arc::new(pm_assistant::Assistant::new(service.clone()).map_err(|e| anyhow::anyhow!("{e}"))?);
+        let project_id = Arc::new(service.project_id().map_err(|e| anyhow::anyhow!("{e}"))?);
         Ok(Self {
             service,
+            project_id,
             actor,
             token: Arc::new(token),
             project: Arc::new(project),
@@ -108,6 +114,8 @@ impl AppState {
     pub fn with_server_mode(mut self, server: ServerMode) -> Self {
         // Roles come from memberships now: an actor the guard did not register is a viewer (deny by default).
         self.service.set_access_control(true);
+        // Memberships are filed under this id, so it is the one the URL names.
+        self.project_id = Arc::new(server.project_id.clone());
         self.server = Some(Arc::new(server));
         self
     }
@@ -164,12 +172,16 @@ pub fn load_or_create_token(path: &std::path::Path) -> anyhow::Result<String> {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let routes = Router::new()
         .nest("/api/v1", routes::api().route_layer(middleware::from_fn_with_state(state.clone(), perm_layer)))
         .route("/auth", axum::routing::get(routes::auth))
         .fallback(static_asset)
-        .layer(middleware::from_fn_with_state(state.clone(), guard))
-        .with_state(state)
+        .with_state(state.clone());
+    // The guard runs *before* routing, around the whole router: it reads the project out of `/api/v1/projects/{id}/...`
+    // and rewrites the path to the route's unprefixed form, which `Router::layer` (a layer on each route, after the
+    // match) could not do. Everything else it decides (host, credentials, membership) is as before.
+    let guarded = tower_layer::Layer::layer(&middleware::from_fn_with_state(state, guard), routes);
+    Router::new().fallback_service(guarded)
 }
 
 /// Server mode: the route's permission (`route_perms`), asked of the service before the handler runs. A route without
@@ -181,6 +193,8 @@ async fn perm_layer(State(st): State<AppState>, req: Request, next: Next) -> Res
     // No `Me`: a public auth route, which the guard let through without a session.
     let Some(me) = req.extensions().get::<Me>().cloned() else { return next.run(req).await };
     let matched = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string());
+    // The guard rewrote a `/projects/{project_id}/...` path to the unprefixed route before routing, so the template is
+    // the same for both forms.
     let template = matched.as_deref().map(|m| m.strip_prefix("/api/v1").unwrap_or(m));
     let refuse = |msg: String| {
         (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": msg, "code": "forbidden" }))).into_response()
@@ -298,9 +312,22 @@ async fn single_user_token(st: &AppState, token: &str, method: &Method, path: &s
     Ok(me)
 }
 
+/// Resolves the project a request addresses (single-user mode: the one project, by its id) and puts its context in the
+/// request. A prefixed path is rewritten to the unprefixed route; a wrong, malformed or foreign id answers the uniform
+/// 404 (ADR-0023). Runs after the caller was authenticated, as in server mode.
+fn resolve_project(st: &AppState, req: &mut Request, prefixed: Option<(&str, &str)>) -> Result<(), Box<Response>> {
+    if let Some((seg, rest)) = prefixed
+        && (!project::valid_id(seg) || seg != st.project_id.as_str() || !project::rewrite(req, rest))
+    {
+        return Err(Box::new(project::not_found()));
+    }
+    req.extensions_mut().insert(ProjectCtx::of(&st.project_id, st));
+    Ok(())
+}
+
 async fn guard(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     if let Some(sm) = st.server.clone() {
-        let mut resp = server_mode::server_guard(sm, st.service.clone(), req, next).await;
+        let mut resp = server_mode::server_guard(sm, st.clone(), req, next).await;
         add_security_headers(resp.headers_mut());
         return resp;
     }
@@ -308,8 +335,19 @@ async fn guard(State(st): State<AppState>, mut req: Request, next: Next) -> Resp
         return (StatusCode::FORBIDDEN, "ProxyMind only answers requests addressed to localhost").into_response();
     }
     let headers = req.headers();
-    let path = req.uri().path();
-    let is_api = path.starts_with("/api/");
+    let is_api = req.uri().path().starts_with("/api/");
+    // `/api/v1/projects/{id}/<route>`: the route, as the unprefixed path every check below reads, and the id.
+    let original = req.uri().path().to_string();
+    let (seg, path) = match project::addressing(&original) {
+        project::Addressing::Legacy => (None, original.clone()),
+        project::Addressing::Prefixed { seg, rest } => (Some(seg.to_string()), rest),
+    };
+    if is_api && seg.is_some() && project::is_server_path(&path) {
+        let mut r = project::no_such_route();
+        add_security_headers(r.headers_mut());
+        return r;
+    }
+    let prefixed = seg.as_deref().map(|s| (s, path.as_str()));
     let changes_state = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     // A `pm3_` token is a bearer credential of its own (agents, CI, plugins): the actor comes from the token. With no
     // install cookie on the request there is no ambient credential, so `X-ProxyMind` is not needed (a plain bearer
@@ -333,10 +371,17 @@ async fn guard(State(st): State<AppState>, mut req: Request, next: Next) -> Resp
             )
                 .into_response();
         }
-        let (token, method, path) = (token.to_string(), req.method().clone(), path.to_string());
+        let (token, method) = (token.to_string(), req.method().clone());
         return match single_user_token(&st, &token, &method, &path).await {
             Ok(me) => {
+                if let Err(r) = resolve_project(&st, &mut req, prefixed) {
+                    let mut r = *r;
+                    add_security_headers(r.headers_mut());
+                    return r;
+                }
                 // The token's account (none in single-user mode), id and tier go into every audit record it makes.
+                let mut me = me;
+                me.project = Some(st.project_id.to_string());
                 let principal = me.principal();
                 // So that a viewer token's ceiling holds in the service here too.
                 st.service.register_principal(&principal);
@@ -384,7 +429,14 @@ async fn guard(State(st): State<AppState>, mut req: Request, next: Next) -> Resp
             .into_response();
     }
     // Single-user mode: every request is from the process's actor.
-    req.extensions_mut().insert(Me::single_user(st.actor.clone()));
+    if is_api && let Err(r) = resolve_project(&st, &mut req, prefixed) {
+        let mut r = *r;
+        add_security_headers(r.headers_mut());
+        return r;
+    }
+    let mut me = Me::single_user(st.actor.clone());
+    me.project = Some(st.project_id.to_string());
+    req.extensions_mut().insert(me);
     let mut resp = next.run(req).await;
     add_security_headers(resp.headers_mut());
     resp

@@ -421,6 +421,56 @@ Each step ships alone with tests and keeps single-user mode and every existing c
    per project, `GET /projects` listing the one project. Test: the existing API suites run once with each prefix; a wrong
    or foreign id is the same 404 as a missing one; the legacy alias answers as before (`403 not_a_member`); a token
    at a path of another project fails; a source scan: every handler takes `ProjectCtx` or is on the server-scope list.
+
+   *Done 2026-11-29.* What was built, and where it differs from the text above:
+   - **`ProjectCtx`** (`pm-api/src/project.rs`) is `{ id, service, assistant }`, put in the request by the guard; handlers of project routes
+     take it instead of `st.service` and `st.assistant` (about 210 handlers, a mechanical edit). `pm-service` has no `host` module yet
+     (step 3), so the context of the one served project is built from `AppState`. `ProjectCtx` is in `pm-api`, not `pm-service::host`.
+   - **One route table, a rewritten path.** The ADR says the router nests `routes::api()` twice. Axum's `Path<T>` extractor takes *every*
+     parameter of the matched route, so a nest under `/projects/{project_id}` would have changed the extraction of every `{id}` handler. The
+     guard instead reads `/api/v1/projects/{id}/<route>`, decides about the project, and rewrites the request path to `/api/v1/<route>` before
+     routing, so the router, `MatchedPath`, `route_perms` and every handler see one form. For that the guard moved from a layer on the routes
+     to a wrapper around the whole router (`router()` builds the inner router and wraps it; a `Router::layer` runs after the route matched).
+     `routes::api()` is now `project_api().merge(server_api())`; `server_api()` is the explicit server-scope list (the account and sign-in
+     routes and `GET /projects`); a prefixed path whose route is on it is `404 not_found`, before authentication.
+   - **Server scope** is narrower than the text lists: `/status`, `/setup`, `/setup/mobile` and `/ca.pem` read the project's `Service`, so they
+     are project routes (the unprefixed paths still work). The members routes keep their names (`/projects/{id}/auth/members`); tokens, MCP and
+     events are project routes. There are no `/members` and `/tokens` aliases beyond that.
+   - **Principal and second line.** `Principal.project` (set by the guard from the resolved project, also in single-user mode);
+     `Service::require` refuses a principal whose project is not the service's (`Forbidden`), the audit writer refuses a record whose context
+     names another project (`audit_principal` now carries the principal's project), and `Service::project_id()` is a cached field (it was a
+     store write on every call). Tests: `pm-service/tests/project_scope.rs`.
+   - **Uniform 404.** A malformed id (`^[0-9a-f]{24}$` is checked before anything), an unknown id, an id that is not the served project and a
+     caller who is not a member all answer `404 {"code":"project_not_found"}` produced by one function at one point of the request, after
+     authentication and before anything else (so before `token_restrictions` too); `tests/projects.rs` compares status, body and headers across
+     those cases for sessions and tokens, and a median-of-40 timing check between a real project the caller is not in and an unknown one. A
+     token valid for the served project at another id gets that 404; a token made for a project this server does not serve is `401`, as a token
+     that never existed. Legacy: `403 not_a_member` as before. Unauthenticated: `401` for every id.
+   - **Legacy alias.** In server mode a response to a legacy project path carries `Deprecation: true` and `Link: <canonical>; rel="successor-version"`
+     (query kept); server routes carry neither; single-user mode has no deprecation headers. `default_project` does not exist yet: the served
+     project is the default (step 3).
+   - **Contracts.** `Operation.scope` (`Server` | `Project`; `.server()` marks a row), `route_perms::route_scope`, tests that the scope column, the
+     router function a route is in and `project::is_server_path` agree and that a server route is `Open` in `route_perms`. OpenAPI: a project
+     operation appears under `/api/v1/projects/{project_id}/...` (with its operation id and a `project_id` path parameter) and under the unprefixed
+     path as `<id>_legacy`, `deprecated`. New type `ProjectView`. `cargo xtask contracts --check` keeps the drift check.
+   - **MCP, bridge, `servers.json`, events.** `POST /api/v1/projects/{id}/mcp` (legacy `/api/v1/mcp` follows the alias rule, no project argument
+     on a tool). `proxymind mcp --server URL --project ID`: the bridge asks `GET /projects` what the token reaches, exits with a message naming the
+     token's project when `ID` is not it, and posts to the project's endpoint (against a server older than this step it uses the legacy address and
+     `--project` is an error). `--project` is the CLI's existing global option (a project *file* for local commands); with `login`, `logout` and `mcp
+     --server` its value is the id, and a path-like value is ignored so `proxymind -p file.pmproj mcp --server URL` keeps working. `proxymind login URL [--project ID]` saves the project with the token; `servers.json` entries are keyed by (server,
+     project), entries without a project keep working, a lookup by address with several entries asks for `--project`. Event streams re-check the
+     membership on the stream's own project (`still_valid` reads the project from the request's `Me`). `GET /projects` lists the one project (role,
+     name, `default: true`); a token sees its own.
+   - **A finding on the way (F-29 in the threat model, fixed).** The guard tested `path.starts_with("/api/v1/auth")` for "an account endpoint",
+     which also matched `/api/v1/authz/...`: a member of nothing was let past the membership check there (and could read `GET /authz/results`
+     and `/authz/candidates`), and an agent token was refused those routes. `is_account_path` checks the boundary; the access matrix now drives
+     every project route as a member of nothing and shows the authz routes open to tokens as the role table says.
+   - **Access matrix and tests.** `docs/access-matrix.md` has a project axis; `tests/matrix.rs` runs every route and tool under both forms for
+     six callers (equal class of answer), as a member of nothing (uniform 404 prefixed, 403 legacy) and at an id that is foreign or names nothing.
+     The `api` and `tokens` suites run once with each prefix, the CSRF walk covers both forms, `tests/project_scope.rs` is the source scan (every
+     project handler takes `ProjectCtx` and does not use `st.service`; the server-scope list equals the scope column). New: `tests/projects.rs`.
+   - **Not done here:** the web UI and the SDKs' default clients keep the legacy paths (the SDKs have `project(id)` and `projects()`); `server_mode.rs`'s
+     own suite runs on the legacy paths only (its flows are account flows). Several projects, `default_project` and the project host are step 3.
 2. **Egress floor and hosted-mode refusals (F-23).** Server settings, `Policy::set_floor`, resolved-address checks in
    every send path, integrations, assistant and upstream rules; refusals of listeners, browser, plugins and collaborator
    listeners in hosted mode. Works with one project, so it also protects servers today. Test: a project whose ROE scopes

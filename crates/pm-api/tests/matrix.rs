@@ -31,9 +31,19 @@ const PRINCIPALS: [&str; 6] = ["owner", "tester", "viewer", "agent token", "view
 struct Server {
     port: u16,
     accounts: Arc<Accounts>,
-    ids: [String; 3],
+    /// owner, tester, viewer, and carol (an account that is a member of nothing).
+    ids: [String; 4],
     tokens: [String; 2],
+    /// The served project's id, and one this server does not serve that the owner is a member of.
+    project: String,
+    foreign: String,
     _svc: Arc<Service>,
+}
+
+/// Is `body` the one answer for a project the caller cannot address (ADR-0023)?
+fn is_uniform_404(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .is_ok_and(|v| v == json!({ "error": "project not found", "code": "project_not_found" }))
 }
 
 enum Who {
@@ -73,6 +83,13 @@ impl Server {
             accounts.create_token(&owner.id, &owner.id, &project, &spec).unwrap().token.expose().to_string()
         };
         let tokens = [token("matrix-agent", Role::Tester), token("matrix-viewer", Role::Viewer)];
+        // An account with no membership anywhere, and a project this server does not serve that the owner belongs to.
+        let invite =
+            accounts.create_invite(&owner.id, Role::Viewer, Some(&project), Duration::from_secs(3600)).unwrap();
+        let carol = accounts.accept_invite(invite.token.expose(), "carol", "carol", PW, &client).unwrap();
+        accounts.remove_membership(&owner.id, &project, &carol.id).unwrap();
+        let foreign = "f".repeat(24);
+        accounts.set_membership(&owner.id, &foreign, &owner.id, Role::Owner).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -86,7 +103,7 @@ impl Server {
             extra_hosts: &[],
         })
         .unwrap();
-        let sm = ServerMode::new(accounts.clone(), clock as Arc<dyn Clock>, project, plan);
+        let sm = ServerMode::new(accounts.clone(), clock as Arc<dyn Clock>, project.clone(), plan);
         let state = AppState::new(
             svc.clone(),
             Actor::parse("human:unused").unwrap(),
@@ -96,7 +113,8 @@ impl Server {
         .unwrap()
         .with_server_mode(sm);
         tokio::spawn(async move { serve_app(listener, pm_api::router(state), None).await.unwrap() });
-        Self { port, accounts, ids: [ids[0].clone(), ids[1].clone(), ids[2].clone()], tokens, _svc: svc }
+        let ids = [ids[0].clone(), ids[1].clone(), ids[2].clone(), carol.id];
+        Self { port, accounts, ids, tokens, project, foreign, _svc: svc }
     }
 
     /// One request as `who`. A session principal gets a fresh session each time, so a route that ends sessions
@@ -134,7 +152,7 @@ impl Server {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
         s.write_all(req.as_bytes()).await.unwrap();
         // An event stream never ends: the status line and headers are the answer.
-        let events = path.starts_with("/api/v1/events");
+        let events = path.ends_with("/events") || path.contains("/events?");
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let read = async {
@@ -188,6 +206,11 @@ fn letter(allowed: bool) -> &'static str {
     if allowed { "allow" } else { "deny" }
 }
 
+/// The canonical form of a legacy path: `/api/v1/projects/{id}/<route>`.
+fn prefixed(project: &str, legacy: &str) -> String {
+    format!("/api/v1/projects/{project}{}", legacy.strip_prefix("/api/v1").unwrap())
+}
+
 async fn rest_rows(server: &Server) -> Vec<(String, [bool; 6])> {
     let mut rows = Vec::new();
     for op in pm_api::contracts::operations() {
@@ -211,6 +234,37 @@ async fn rest_rows(server: &Server) -> Vec<(String, [bool; 6])> {
             assert_ne!(status, 0, "{method} {path} as {}: no answer", PRINCIPALS[i]);
             *slot = !matches!(status, 401 | 403);
         }
+        if op.scope == pm_api::Scope::Project {
+            // The same route under the project prefix is the same operation: every caller gets the same class of
+            // answer. (An id the route cannot parse is a 400 either way.)
+            let canonical = prefixed(&server.project, &path);
+            for (i, legacy) in answers.iter().enumerate() {
+                let (status, text) = server.call(&who(i), &method, &canonical, body.as_ref()).await;
+                assert_ne!(status, 0, "{method} {canonical} as {}: no answer", PRINCIPALS[i]);
+                assert_eq!(
+                    !matches!(status, 401 | 403),
+                    *legacy,
+                    "{method} {canonical} as {} is not answered like the legacy path (got {status}: {text})",
+                    PRINCIPALS[i]
+                );
+            }
+            // Someone who is a member of nothing: the uniform 404 under the prefix (nothing is opened or run), 403 as
+            // before under the legacy path.
+            let (status, body_text) = server.call(&Who::Session(3), &method, &canonical, body.as_ref()).await;
+            assert_eq!(status, 404, "{method} {canonical} as a non-member");
+            assert!(is_uniform_404(&body_text), "{method} {canonical} as a non-member: {body_text}");
+            let (status, _) = server.call(&Who::Session(3), &method, &path, body.as_ref()).await;
+            assert_eq!(status, 403, "{method} {path} as a non-member (legacy path)");
+            // A project that exists but is not this server's (the owner is a member of it), and one that does not
+            // exist at all, answer alike for a signed-in person and for a token.
+            for other in [&server.foreign, &"0".repeat(24)] {
+                let to = prefixed(other, &path);
+                for who in [Who::Session(0), Who::Token(0)] {
+                    let (status, body_text) = server.call(&who, &method, &to, body.as_ref()).await;
+                    assert!(status == 404 && is_uniform_404(&body_text), "{method} {to}: {status} {body_text}");
+                }
+            }
+        }
         rows.push((format!("{method} {}", op.path.trim_start_matches("/api/v1")), answers));
     }
     rows
@@ -223,24 +277,67 @@ async fn mcp_rows(server: &Server) -> Vec<(String, [bool; 6])> {
         let msg =
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": {} } });
         let mut answers = [false; 6];
+        let canonical = prefixed(&server.project, "/api/v1/mcp");
         for (i, slot) in answers.iter_mut().enumerate() {
-            let (status, body) = server.call(&who(i), "POST", "/api/v1/mcp", Some(&msg)).await;
-            *slot = match status {
-                401 | 403 => false,
-                200 => {
-                    let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{name}: {e}: {body}"));
-                    let text = v["result"]["content"][0]["text"].as_str().unwrap_or_default();
-                    !(v["result"]["isError"] == true && text.starts_with("access denied:"))
-                }
-                other => panic!("{name} as {}: unexpected status {other}: {body}", PRINCIPALS[i]),
-            };
+            // Both addresses of the endpoint give the same answer.
+            let mut both = [false; 2];
+            for (k, path) in ["/api/v1/mcp", canonical.as_str()].into_iter().enumerate() {
+                let (status, body) = server.call(&who(i), "POST", path, Some(&msg)).await;
+                both[k] = match status {
+                    401 | 403 => false,
+                    200 => {
+                        let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{name}: {e}: {body}"));
+                        let text = v["result"]["content"][0]["text"].as_str().unwrap_or_default();
+                        !(v["result"]["isError"] == true && text.starts_with("access denied:"))
+                    }
+                    other => panic!("{name} as {}: unexpected status {other}: {body}", PRINCIPALS[i]),
+                };
+            }
+            assert_eq!(both[0], both[1], "tool {name} as {}: the two MCP addresses disagree", PRINCIPALS[i]);
+            *slot = both[0];
         }
         rows.push((name, answers));
     }
     rows
 }
 
-fn render(rest: &[(String, [bool; 6])], tools: &[(String, [bool; 6])]) -> String {
+/// The callers of the project axis, as columns.
+const AXIS_CALLERS: [&str; 5] = ["owner", "viewer", "non-member", "agent token", "anonymous"];
+
+/// `GET /status` addressed to each kind of project id, as each caller: the class of answer. The project axis of ADR-0023.
+async fn axis_rows(server: &Server) -> Vec<(String, [String; 5])> {
+    let callers = [Who::Session(0), Who::Session(2), Who::Session(3), Who::Token(0), Who::Nobody];
+    let targets: [(&str, String); 4] = [
+        ("the served project", server.project.clone()),
+        ("a project this server does not serve (the owner is a member of it)", server.foreign.clone()),
+        ("an id that names nothing", "0".repeat(24)),
+        ("an id that is not an id", "not-an-id".to_string()),
+    ];
+    let mut rows = Vec::new();
+    for (title, id) in targets {
+        let mut cells: [String; 5] = Default::default();
+        for (i, who) in callers.iter().enumerate() {
+            let (status, body) = server.call(who, "GET", &format!("/api/v1/projects/{id}/status"), None).await;
+            cells[i] = match status {
+                200 => "allow".to_string(),
+                401 => "unauthenticated".to_string(),
+                404 if is_uniform_404(&body) => "not found".to_string(),
+                other => format!("unexpected {other}"),
+            };
+        }
+        // Nobody is told more than the others: a non-served id is the one 404 for everyone signed in.
+        if id != server.project {
+            for (i, c) in cells.iter().enumerate() {
+                let want = if i == 4 { "unauthenticated" } else { "not found" };
+                assert_eq!(c, want, "{title}, as {}", AXIS_CALLERS[i]);
+            }
+        }
+        rows.push((title.to_string(), cells));
+    }
+    rows
+}
+
+fn render(rest: &[(String, [bool; 6])], tools: &[(String, [bool; 6])], axis: &[(String, [String; 5])]) -> String {
     let mut s = String::from(
         "# Access matrix\n\n\
          <!-- Generated by `crates/pm-api/tests/matrix.rs`. Do not edit by hand: run \
@@ -251,7 +348,12 @@ fn render(rest: &[(String, [bool; 6])], tools: &[(String, [bool; 6])]) -> String
          authorization let the request through (the request itself may still be refused for bad input: 400, 404, 422); \
          `deny` means 401 or 403, or for a tool the `access denied` error. The sign-in routes are open to anonymous \
          clients on purpose; the account routes decide for themselves (server admins manage accounts; an owner of the \
-         project manages members). The test fails when this file and the server disagree.\n\n",
+         project manages members). The test fails when this file and the server disagree.\n\n\
+         **The project axis (ADR-0023).** Every project route is also driven under `/api/v1/projects/{project_id}/...` \
+         and every MCP tool at `/api/v1/projects/{project_id}/mcp`: the tables below are the answers on the *legacy* \
+         paths, and the test requires the prefixed paths to give every caller the same class of answer. A server route \
+         (accounts, the project list) has no prefixed form. The last table says what happens when the project id is \
+         the thing that is wrong.\n\n",
     );
     for (title, rows, first) in [("REST routes", rest, "Route"), ("MCP tools", tools, "Tool")] {
         s.push_str(&format!(
@@ -264,6 +366,18 @@ fn render(rest: &[(String, [bool; 6])], tools: &[(String, [bool; 6])]) -> String
         }
         s.push('\n');
     }
+    s.push_str(&format!(
+        "## The project axis\n\n`GET /api/v1/projects/{{project_id}}/status` with each kind of id, as each caller. \
+         `not found` is the one `404 project_not_found` (the same body and headers, whether the project does not exist, \
+         is not served here, or the caller is not a member), decided before anything is opened. The legacy path, for a \
+         member of nothing, answers `403 not_a_member` as before.\n\n| Project id | {} |\n| --- | {} |\n",
+        AXIS_CALLERS.join(" | "),
+        AXIS_CALLERS.iter().map(|_| "---").collect::<Vec<_>>().join(" | ")
+    ));
+    for (title, cells) in axis {
+        s.push_str(&format!("| {title} | {} |\n", cells.join(" | ")));
+    }
+    s.push('\n');
     s
 }
 
@@ -276,6 +390,7 @@ async fn the_access_matrix_matches_the_committed_table() {
     let server = Server::start().await;
     let rest = rest_rows(&server).await;
     let tools = mcp_rows(&server).await;
+    let axis = axis_rows(&server).await;
     assert!(rest.len() > 230, "only {} routes were driven", rest.len());
     assert!(tools.len() > 80, "only {} tools were driven", tools.len());
 
@@ -313,7 +428,7 @@ async fn the_access_matrix_matches_the_committed_table() {
     assert!(!find(&rest, "GET /auth/members")[1], "a tester does not");
     assert!(!find(&rest, "GET /events")[5] && find(&rest, "GET /events")[2], "viewers get the stream");
 
-    let want = render(&rest, &tools);
+    let want = render(&rest, &tools, &axis);
     let path = doc_path();
     if std::env::var_os("UPDATE_ACCESS_MATRIX").is_some() {
         std::fs::write(&path, &want).unwrap();

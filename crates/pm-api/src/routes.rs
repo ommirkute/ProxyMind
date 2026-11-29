@@ -47,6 +47,7 @@ use crate::passkey_api::{
     passkey_required_set, passkeys_add, passkeys_list, passkeys_options, setup_passkey, setup_passkey_options,
     user_enrolment_link,
 };
+use crate::project::{ProjectCtx, projects_list};
 use crate::server_mode::Me;
 use crate::tokens_api::{token_create, token_revoke, tokens_list};
 use pm_service::access::Role;
@@ -103,16 +104,24 @@ fn ok<T: serde::Serialize>(v: T) -> ApiResult {
 /// What `me` may read of `v`: a viewer, and any actor that is not a person (an agent, CI or plugin token), gets the
 /// redacted view agents get through MCP (secrets replaced by placeholders when the ROE or the role asks for it,
 /// evidence marked as target content); a person reads it as stored.
-fn shown<T: serde::Serialize>(st: &AppState, me: &Me, v: T) -> ApiResult {
+fn shown<T: serde::Serialize>(p: &ProjectCtx, me: &Me, v: T) -> ApiResult {
     let v = serde_json::to_value(v).unwrap_or(Value::Null);
     let person = me.actor.kind == pm_service::pm_policy::ActorKind::Human;
-    Ok(Json(if !person || st.service.is_viewer(&me.actor) { st.service.json_for(&me.actor, v) } else { v }))
+    Ok(Json(if !person || p.service.is_viewer(&me.actor) { p.service.json_for(&me.actor, v) } else { v }))
 }
 
 /// Request size limit for imported API descriptions.
 const SPEC_LIMIT: usize = 32 * 1024 * 1024;
 
+/// Every route of the API, as the legacy `/api/v1/<route>` paths: the project's routes and the server's.
 pub fn api() -> Router<AppState> {
+    project_api().merge(server_api())
+}
+
+/// The routes that belong to one project (ADR-0023). Every handler here takes `ProjectCtx`, never `st.service`: a
+/// source-scan test (`tests/project_scope.rs`) fails on one that does not. Served as `/api/v1/<route>` (the legacy
+/// form: the default project, or a token's project) and as `/api/v1/projects/{project_id}/<route>`.
+pub fn project_api() -> Router<AppState> {
     Router::new()
         .route("/status", get(status))
         .route("/roe", get(roe_get).put(roe_put))
@@ -309,7 +318,18 @@ pub fn api() -> Router<AppState> {
         )
         .route("/tokens/{id}", axum::routing::delete(token_revoke))
         .route("/mcp", post(mcp_endpoint).layer(axum::extract::DefaultBodyLimit::max(MCP_BODY_LIMIT)))
-        // Server mode (ADR-0022 step 4): accounts and sessions. Every handler answers 404 in single-user mode.
+        // The members of the project: owners of it manage them (they live under `/auth/` for history).
+        .route("/auth/members", get(auth_members))
+        .route("/auth/members/{user_id}", axum::routing::put(auth_member_set).delete(auth_member_remove))
+}
+
+/// The routes with no project in their path: the project list, and the accounts, sessions and sign-in of server mode
+/// (every handler answers 404 in single-user mode). The explicit server-scope list of ADR-0023; `project::is_server_path`
+/// says the same of a concrete path.
+pub fn server_api() -> Router<AppState> {
+    Router::new()
+        .route("/projects", get(projects_list))
+        // Server mode (ADR-0022 step 4): accounts and sessions.
         .route("/auth/state", get(auth_state))
         .route("/auth/setup", post(auth_setup).layer(axum::extract::DefaultBodyLimit::max(AUTH_BODY_LIMIT)))
         .route("/auth/login", post(auth_login).layer(axum::extract::DefaultBodyLimit::max(AUTH_BODY_LIMIT)))
@@ -339,8 +359,6 @@ pub fn api() -> Router<AppState> {
         )
         .route("/auth/totp/disable", post(auth_totp_disable))
         .route("/auth/recovery-codes", post(auth_recovery_codes))
-        .route("/auth/members", get(auth_members))
-        .route("/auth/members/{user_id}", axum::routing::put(auth_member_set).delete(auth_member_remove))
         .route("/auth/users", get(auth_users))
         .route("/auth/users/{id}/disable", post(auth_user_disable))
         .route("/auth/users/{id}/enable", post(auth_user_enable))
@@ -444,16 +462,16 @@ pub async fn auth(State(st): State<AppState>, Query(q): Query<AuthQuery>) -> Res
     ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response()
 }
 
-async fn status(State(st): State<AppState>, me: Me) -> ApiResult {
-    let roe = st.service.policy().roe();
+async fn status(State(st): State<AppState>, p: ProjectCtx, me: Me) -> ApiResult {
+    let roe = p.service.policy().roe();
     ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "project": *st.project,
         "you_are": me.actor.id(),
         "engagement": roe.engagement.name,
         "in_scope": roe.include.iter().map(|p| &p.text).collect::<Vec<_>>(),
-        "counters": st.service.counters()?,
-        "safe_mode": st.service.safe_mode(),
+        "counters": p.service.counters()?,
+        "safe_mode": p.service.safe_mode(),
     }))
 }
 
@@ -488,6 +506,7 @@ fn bad_topics(msg: String) -> Response {
 /// What each event shows is decided by `Service::event_for` for this process's actor.
 async fn events(
     State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Query(q): Query<EventsQuery>,
     headers: axum::http::HeaderMap,
@@ -501,9 +520,9 @@ async fn events(
             for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
                 match name {
                     "counters" => counters = true,
-                    "all" => topics.extend(Topic::ALL.into_iter().filter(|t| st.service.may_read_topic(&me.actor, *t))),
+                    "all" => topics.extend(Topic::ALL.into_iter().filter(|t| p.service.may_read_topic(&me.actor, *t))),
                     other => match Topic::parse(other) {
-                        Some(t) if st.service.may_read_topic(&me.actor, t) => topics.push(t),
+                        Some(t) if p.service.may_read_topic(&me.actor, t) => topics.push(t),
                         Some(t) => {
                             let msg = format!("{} may not read topic {}", me.actor.id(), t.as_str());
                             return Ok((StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response());
@@ -524,8 +543,8 @@ async fn events(
         }
     }
     // Subscribe before reading the counters, so nothing published in between is missed.
-    let sub = st.service.subscribe();
-    let tracker = if counters { Some(st.service.counter_tracker()?) } else { None };
+    let sub = p.service.subscribe();
+    let tracker = if counters { Some(p.service.counter_tracker()?) } else { None };
     let mut queue = std::collections::VecDeque::new();
     if typed
         && let Some(last) =
@@ -542,7 +561,9 @@ async fn events(
         (st.server.is_some() || me.token.is_some()).then(|| (me.clone(), tokio::time::Instant::now() + WATCH_EVERY));
     let state = EventStream {
         role: me.role(),
-        st,
+        p,
+        server: st.server.clone(),
+        tokens: st.tokens.clone(),
         watch,
         actor: me.actor.clone(),
         sub,
@@ -563,7 +584,10 @@ fn resync_event(missed: u64) -> Event {
 }
 
 struct EventStream {
-    st: AppState,
+    /// The project whose events these are: its `Bus` is the only one this stream reads.
+    p: ProjectCtx,
+    server: Option<std::sync::Arc<crate::ServerMode>>,
+    tokens: Option<std::sync::Arc<pm_accounts::TokenFile>>,
     /// Server mode: who opened the stream and when its sign-in or token is next checked.
     watch: Option<(Me, tokio::time::Instant)>,
     /// The role last seen for this stream's account (to tell the client when it changes).
@@ -608,13 +632,13 @@ impl EventStream {
             let now = Instant::now();
             if now >= self.reload_at {
                 self.reload_at = now + COUNTERS_RELOAD;
-                if tracker.reload(&self.st.service).is_ok() {
+                if tracker.reload(&self.p.service).is_ok() {
                     self.dirty = true;
                 }
             }
             if self.dirty && self.last_sent.is_none_or(|t| now >= t + COUNTERS_EVERY) {
                 self.dirty = false;
-                if let Ok(c) = tracker.snapshot(&self.st.service)
+                if let Ok(c) = tracker.snapshot(&self.p.service)
                     && self.sent != Some(c)
                 {
                     self.sent = Some(c);
@@ -637,7 +661,7 @@ impl EventStream {
                     Delivery::Resync { missed } => {
                         // Counters are state: a fresh snapshot is the resync. Typed clients are told.
                         if let Some(t) = self.tracker.as_mut() {
-                            let _ = t.reload(&self.st.service);
+                            let _ = t.reload(&self.p.service);
                         }
                         self.dirty = true;
                         if !self.topics.is_empty() {
@@ -666,9 +690,9 @@ impl EventStream {
             return true;
         }
         *at = tokio::time::Instant::now() + WATCH_EVERY;
-        let Some(sm) = self.st.server.clone() else {
+        let Some(sm) = self.server.clone() else {
             // Single-user mode: a token's stream lives as long as the token does (read from the file now).
-            let (Some(store), Some(t)) = (self.st.tokens.clone(), me.token.as_ref().map(|t| t.id.clone())) else {
+            let (Some(store), Some(t)) = (self.tokens.clone(), me.token.as_ref().map(|t| t.id.clone())) else {
                 return false;
             };
             return tokio::task::spawn_blocking(move || store.is_live(&t)).await.is_ok_and(|r| r.unwrap_or(false));
@@ -677,7 +701,7 @@ impl EventStream {
             Some(role) => {
                 let mut p = me.principal();
                 p.role = role;
-                self.st.service.register_principal(&p);
+                self.p.service.register_principal(&p);
                 if role != self.role {
                     // Tell the client its role changed; it reads who it is again.
                     self.role = role;
@@ -695,14 +719,14 @@ impl EventStream {
         if !self.topics.contains(&p.topic) {
             return;
         }
-        if let Some(v) = self.st.service.event_for(&self.actor, p) {
+        if let Some(v) = self.p.service.event_for(&self.actor, p) {
             self.queue.push_back(Event::default().event(p.topic.as_str()).id(p.seq.to_string()).data(v.to_string()));
         }
     }
 }
 
-async fn exchanges(State(st): State<AppState>, me: Me, Query(f): Query<HistoryFilter>) -> ApiResult {
-    ok(st.service.history_search(&me.actor, &f)?)
+async fn exchanges(p: ProjectCtx, me: Me, Query(f): Query<HistoryFilter>) -> ApiResult {
+    ok(p.service.history_search(&me.actor, &f)?)
 }
 
 /// Query of `GET /exchanges/{id}`.
@@ -731,10 +755,10 @@ fn capped(raw: &[u8], max: Option<usize>) -> (String, Option<usize>) {
     }
 }
 
-async fn exchange(State(st): State<AppState>, me: Me, Path(id): Path<i64>, Query(q): Query<BytesQuery>) -> ApiResult {
-    st.service.require_actor(&me.actor, pm_service::access::Perm::HistoryRead)?;
-    let ex = st.service.exchange_raw(id)?;
-    let view = st.service.exchange_get(&me.actor, id, View::Full, 6000)?;
+async fn exchange(p: ProjectCtx, me: Me, Path(id): Path<i64>, Query(q): Query<BytesQuery>) -> ApiResult {
+    p.service.require_actor(&me.actor, pm_service::access::Perm::HistoryRead)?;
+    let ex = p.service.exchange_raw(id)?;
+    let view = p.service.exchange_get(&me.actor, id, View::Full, 6000)?;
     let max = q.max.map(|m| m.max(1024));
     let (request, request_truncated) = capped(&ex.request, max);
     let response = ex.response.as_deref().map(|r| capped(r, max));
@@ -767,7 +791,7 @@ async fn exchange(State(st): State<AppState>, me: Me, Path(id): Path<i64>, Query
     // the server) and the response as delivered to the client (`response` is the server's), the list of changes
     // and a diff per changed message.
     v["changes"] = json!(ex.changes);
-    v["diffs"] = json!(st.service.change_diffs(&me.actor, &ex));
+    v["diffs"] = json!(p.service.change_diffs(&me.actor, &ex));
     for (key, original) in [("request_original", &ex.request_original), ("response_delivered", &ex.response_delivered)]
     {
         if let Some(raw) = original {
@@ -780,8 +804,8 @@ async fn exchange(State(st): State<AppState>, me: Me, Path(id): Path<i64>, Query
     }
     // A viewer sees what an agent sees: every string passes the redactor, and the exact bytes are not offered (they
     // would carry the secrets the text hides).
-    if st.service.is_viewer(&me.actor) {
-        return Ok(Json(st.service.json_for(&me.actor, v)));
+    if p.service.is_viewer(&me.actor) {
+        return Ok(Json(p.service.json_for(&me.actor, v)));
     }
     if q.bytes == Some(1) {
         let cut = |b: &[u8]| pm_core::base64(&b[..max.map_or(b.len(), |m| m.min(b.len()))]);
@@ -797,413 +821,403 @@ async fn exchange(State(st): State<AppState>, me: Me, Path(id): Path<i64>, Query
     Ok(Json(v))
 }
 
-async fn replay(State(st): State<AppState>, me: Me, Json(r): Json<ReplayRequest>) -> ApiResult {
-    ok(st.service.replay_send(&me.actor, r).await?)
+async fn replay(p: ProjectCtx, me: Me, Json(r): Json<ReplayRequest>) -> ApiResult {
+    ok(p.service.replay_send(&me.actor, r).await?)
 }
 
-async fn approvals(State(st): State<AppState>, me: Me, Query(q): Query<StatusQuery>) -> ApiResult {
+async fn approvals(p: ProjectCtx, me: Me, Query(q): Query<StatusQuery>) -> ApiResult {
     let status = q.status.filter(|s| s != "all");
-    ok(st.service.approvals_for(&me.actor, status.as_deref(), 200)?)
+    ok(p.service.approvals_for(&me.actor, status.as_deref(), 200)?)
 }
 
-async fn decide(State(st): State<AppState>, me: Me, Path((id, decision)): Path<(String, String)>) -> ApiResult {
+async fn decide(p: ProjectCtx, me: Me, Path((id, decision)): Path<(String, String)>) -> ApiResult {
     let approve = match decision.as_str() {
         "approve" => true,
         "deny" => false,
         _ => return Err(ServiceError::Invalid("use /approve or /deny".into()).into()),
     };
-    ok(st.service.decide_approval(&id, &me.actor, approve)?)
+    ok(p.service.decide_approval(&id, &me.actor, approve)?)
 }
 
-async fn identities(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.identity_list()?)
+async fn identities(p: ProjectCtx) -> ApiResult {
+    ok(p.service.identity_list()?)
 }
 
-async fn identity_capture(State(st): State<AppState>, me: Me, Json(b): Json<CaptureBody>) -> ApiResult {
-    ok(st.service.identity_capture(&me.actor, &b.name, b.role.as_deref().unwrap_or("user"), b.exchange_id)?)
+async fn identity_capture(p: ProjectCtx, me: Me, Json(b): Json<CaptureBody>) -> ApiResult {
+    ok(p.service.identity_capture(&me.actor, &b.name, b.role.as_deref().unwrap_or("user"), b.exchange_id)?)
 }
 
 async fn identity_hosts(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(name): Path<String>,
     Json(b): Json<IdentityHostsBody>,
 ) -> ApiResult {
-    ok(st.service.identity_hosts_set(&me.actor, &name, &b.hosts)?)
+    ok(p.service.identity_hosts_set(&me.actor, &name, &b.hosts)?)
 }
 
-async fn identity_check(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    ok(st.service.identity_check(&me.actor, &name).await?)
+async fn identity_check(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    ok(p.service.identity_check(&me.actor, &name).await?)
 }
 
-async fn identity_record_login(State(st): State<AppState>, me: Me, Json(b): Json<RecordLoginBody>) -> ApiResult {
-    ok(st.service.identity_record_login(&me.actor, &b.name, b.role.as_deref().unwrap_or("user"), b.from, b.to)?)
+async fn identity_record_login(p: ProjectCtx, me: Me, Json(b): Json<RecordLoginBody>) -> ApiResult {
+    ok(p.service.identity_record_login(&me.actor, &b.name, b.role.as_deref().unwrap_or("user"), b.from, b.to)?)
 }
 
-async fn identity_learn_logged_out(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    ok(st.service.identity_learn_logged_out(&me.actor, &name).await?)
+async fn identity_learn_logged_out(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    ok(p.service.identity_learn_logged_out(&me.actor, &name).await?)
 }
 
-async fn history_mark(State(st): State<AppState>) -> ApiResult {
-    ok(serde_json::json!({ "id": st.service.history_mark()? }))
+async fn history_mark(p: ProjectCtx) -> ApiResult {
+    ok(serde_json::json!({ "id": p.service.history_mark()? }))
 }
 
-async fn authz_matrix(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::AuthzMatrixRequest>) -> ApiResult {
-    ok(st.service.authz_matrix(&me.actor, r).await?)
+async fn authz_matrix(p: ProjectCtx, me: Me, Json(r): Json<pm_service::AuthzMatrixRequest>) -> ApiResult {
+    ok(p.service.authz_matrix(&me.actor, r).await?)
 }
 
-async fn model_snapshots(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.model_snapshot_list()?)
+async fn model_snapshots(p: ProjectCtx) -> ApiResult {
+    ok(p.service.model_snapshot_list()?)
 }
 
-async fn model_snapshot_save(State(st): State<AppState>, me: Me, Json(b): Json<SnapshotBody>) -> ApiResult {
-    ok(st.service.model_snapshot_save(&me.actor, &b.name)?)
+async fn model_snapshot_save(p: ProjectCtx, me: Me, Json(b): Json<SnapshotBody>) -> ApiResult {
+    ok(p.service.model_snapshot_save(&me.actor, &b.name)?)
 }
 
-async fn model_changes(State(st): State<AppState>, me: Me, Query(q): Query<ChangesQuery>) -> ApiResult {
-    shown(&st, &me, st.service.model_changes(q.snapshot)?)
+async fn model_changes(p: ProjectCtx, me: Me, Query(q): Query<ChangesQuery>) -> ApiResult {
+    shown(&p, &me, p.service.model_changes(q.snapshot)?)
 }
 
-async fn authz_check(State(st): State<AppState>, me: Me, Json(r): Json<AuthzCheckRequest>) -> ApiResult {
-    ok(st.service.authz_check(&me.actor, r).await?)
+async fn authz_check(p: ProjectCtx, me: Me, Json(r): Json<AuthzCheckRequest>) -> ApiResult {
+    ok(p.service.authz_check(&me.actor, r).await?)
 }
 
-async fn authz_results(State(st): State<AppState>, me: Me, Query(q): Query<ExchangeQuery>) -> ApiResult {
-    shown(&st, &me, st.service.authz_results(q.exchange_id)?)
+async fn authz_results(p: ProjectCtx, me: Me, Query(q): Query<ExchangeQuery>) -> ApiResult {
+    shown(&p, &me, p.service.authz_results(q.exchange_id)?)
 }
 
-async fn authz_candidates(State(st): State<AppState>, me: Me) -> ApiResult {
-    shown(&st, &me, st.service.authz_candidates()?)
+async fn authz_candidates(p: ProjectCtx, me: Me) -> ApiResult {
+    shown(&p, &me, p.service.authz_candidates()?)
 }
 
-async fn model(State(st): State<AppState>, me: Me, Query(f): Query<ModelFilter>) -> ApiResult {
-    shown(&st, &me, st.service.model_get(&f)?)
+async fn model(p: ProjectCtx, me: Me, Query(f): Query<ModelFilter>) -> ApiResult {
+    shown(&p, &me, p.service.model_get(&f)?)
 }
 
-async fn scan_task_start(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::ScanTaskRequest>) -> ApiResult {
-    ok(st.service.scan_task_start(&me.actor, r)?)
+async fn scan_task_start(p: ProjectCtx, me: Me, Json(r): Json<pm_service::ScanTaskRequest>) -> ApiResult {
+    ok(p.service.scan_task_start(&me.actor, r)?)
 }
 
-async fn scan_tasks_list(State(st): State<AppState>, me: Me) -> ApiResult {
-    ok(st.service.scan_task_list(&me.actor))
+async fn scan_tasks_list(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(p.service.scan_task_list(&me.actor))
 }
 
-async fn scan_task_status(State(st): State<AppState>, me: Me, Path(id): Path<String>) -> ApiResult {
-    ok(st.service.scan_task_status(&me.actor, &id)?)
+async fn scan_task_status(p: ProjectCtx, me: Me, Path(id): Path<String>) -> ApiResult {
+    ok(p.service.scan_task_status(&me.actor, &id)?)
 }
 
-async fn scan_task_cancel(State(st): State<AppState>, me: Me, Path(id): Path<String>) -> ApiResult {
-    ok(st.service.scan_task_cancel(&me.actor, &id)?)
+async fn scan_task_cancel(p: ProjectCtx, me: Me, Path(id): Path<String>) -> ApiResult {
+    ok(p.service.scan_task_cancel(&me.actor, &id)?)
 }
 
-async fn scan_task_pause(State(st): State<AppState>, me: Me, Path(id): Path<String>) -> ApiResult {
-    ok(st.service.scan_task_pause(&me.actor, &id)?)
+async fn scan_task_pause(p: ProjectCtx, me: Me, Path(id): Path<String>) -> ApiResult {
+    ok(p.service.scan_task_pause(&me.actor, &id)?)
 }
 
-async fn scan_task_resume(State(st): State<AppState>, me: Me, Path(id): Path<String>) -> ApiResult {
-    ok(st.service.scan_task_resume(&me.actor, &id)?)
+async fn scan_task_resume(p: ProjectCtx, me: Me, Path(id): Path<String>) -> ApiResult {
+    ok(p.service.scan_task_resume(&me.actor, &id)?)
 }
 
-async fn collaborator_probes(State(st): State<AppState>, Query(q): Query<ProbesQuery>) -> ApiResult {
-    ok(st.service.collaborator_probes(q.limit.unwrap_or(200))?)
+async fn collaborator_probes(p: ProjectCtx, Query(q): Query<ProbesQuery>) -> ApiResult {
+    ok(p.service.collaborator_probes(q.limit.unwrap_or(200))?)
 }
 
-async fn collaborator_status(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.collaborator_status()?)
+async fn collaborator_status(p: ProjectCtx) -> ApiResult {
+    ok(p.service.collaborator_status()?)
 }
 
-async fn collaborator_smtp(State(st): State<AppState>, me: Me, Json(b): Json<SmtpBody>) -> ApiResult {
+async fn collaborator_smtp(p: ProjectCtx, me: Me, Json(b): Json<SmtpBody>) -> ApiResult {
     let addr = b
         .listen
         .trim()
         .parse()
         .map_err(|_| pm_service::ServiceError::Invalid(format!("listen on host:port, not {:?}", b.listen)))?;
-    ok(st.service.collaborator_smtp(&me.actor, addr).await?)
+    ok(p.service.collaborator_smtp(&me.actor, addr).await?)
 }
 
-async fn collaborator_listen(State(st): State<AppState>, me: Me, Json(b): Json<ListenBody>) -> ApiResult {
+async fn collaborator_listen(p: ProjectCtx, me: Me, Json(b): Json<ListenBody>) -> ApiResult {
     let addr = b
         .listen
         .trim()
         .parse()
         .map_err(|_| pm_service::ServiceError::Invalid(format!("listen on host:port, not {:?}", b.listen)))?;
-    ok(st.service.collaborator_listen(&me.actor, addr, b.public_url).await?)
+    ok(p.service.collaborator_listen(&me.actor, addr, b.public_url).await?)
 }
 
-async fn collaborator_payload(State(st): State<AppState>, me: Me, Json(b): Json<PayloadBody>) -> ApiResult {
-    ok(st.service.collaborator_payload(&me.actor, &b.note)?)
+async fn collaborator_payload(p: ProjectCtx, me: Me, Json(b): Json<PayloadBody>) -> ApiResult {
+    ok(p.service.collaborator_payload(&me.actor, &b.note)?)
 }
 
-async fn organizer_list(State(st): State<AppState>, me: Me, Query(q): Query<OrganizerQuery>) -> ApiResult {
-    ok(st.service.organizer_list(&me.actor, q.status.as_deref().filter(|s| !s.is_empty()))?)
+async fn organizer_list(p: ProjectCtx, me: Me, Query(q): Query<OrganizerQuery>) -> ApiResult {
+    ok(p.service.organizer_list(&me.actor, q.status.as_deref().filter(|s| !s.is_empty()))?)
 }
 
-async fn organizer_add(State(st): State<AppState>, me: Me, Json(b): Json<OrganizerAdd>) -> ApiResult {
-    ok(st.service.organizer_add(&me.actor, b.exchange_id, &b.note)?)
+async fn organizer_add(p: ProjectCtx, me: Me, Json(b): Json<OrganizerAdd>) -> ApiResult {
+    ok(p.service.organizer_add(&me.actor, b.exchange_id, &b.note)?)
 }
 
 async fn organizer_update(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(id): Path<i64>,
     Json(u): Json<pm_service::OrganizerUpdate>,
 ) -> ApiResult {
-    ok(st.service.organizer_update(&me.actor, id, &u)?)
+    ok(p.service.organizer_update(&me.actor, id, &u)?)
 }
 
-async fn organizer_delete(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    st.service.organizer_delete(&me.actor, id)?;
+async fn organizer_delete(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    p.service.organizer_delete(&me.actor, id)?;
     ok(json!({ "deleted": id }))
 }
 
-async fn collaborator_payloads(State(st): State<AppState>, Query(q): Query<CollabQuery>) -> ApiResult {
-    ok(st.service.collaborator_payloads(q.limit.unwrap_or(100))?)
+async fn collaborator_payloads(p: ProjectCtx, Query(q): Query<CollabQuery>) -> ApiResult {
+    ok(p.service.collaborator_payloads(q.limit.unwrap_or(100))?)
 }
 
-async fn collaborator_interactions(State(st): State<AppState>, Query(q): Query<CollabQuery>) -> ApiResult {
-    ok(st.service.collaborator_interactions(q.token.as_deref().filter(|t| !t.is_empty()), q.limit.unwrap_or(200))?)
+async fn collaborator_interactions(p: ProjectCtx, Query(q): Query<CollabQuery>) -> ApiResult {
+    ok(p.service.collaborator_interactions(q.token.as_deref().filter(|t| !t.is_empty()), q.limit.unwrap_or(200))?)
 }
 
-async fn engage_comments(State(st): State<AppState>, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
-    ok(st.service.engage_comments(&me.actor, &f)?)
+async fn engage_comments(p: ProjectCtx, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
+    ok(p.service.engage_comments(&me.actor, &f)?)
 }
 
-async fn engage_scripts(State(st): State<AppState>, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
-    ok(st.service.engage_scripts(&me.actor, &f)?)
+async fn engage_scripts(p: ProjectCtx, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
+    ok(p.service.engage_scripts(&me.actor, &f)?)
 }
 
-async fn skills_list(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.skills_list()?)
+async fn skills_list(p: ProjectCtx) -> ApiResult {
+    ok(p.service.skills_list()?)
 }
 
 async fn skill_get(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     Path(name): Path<String>,
     Json(args): Json<std::collections::BTreeMap<String, String>>,
 ) -> ApiResult {
-    let (skill, text) = st.service.skill_get(&name, &args)?;
+    let (skill, text) = p.service.skill_get(&name, &args)?;
     ok(json!({ "skill": skill, "text": text }))
 }
 
-async fn update_get(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.update_get()?)
+async fn update_get(p: ProjectCtx) -> ApiResult {
+    ok(p.service.update_get()?)
 }
 
-async fn update_set(State(st): State<AppState>, me: Me, Json(b): Json<UpdateSet>) -> ApiResult {
-    ok(st.service.update_set(&me.actor, b.enabled)?)
+async fn update_set(p: ProjectCtx, me: Me, Json(b): Json<UpdateSet>) -> ApiResult {
+    ok(p.service.update_set(&me.actor, b.enabled)?)
 }
 
-async fn recon_dns(State(st): State<AppState>, me: Me, Json(b): Json<ReconDns>) -> ApiResult {
-    ok(st.service.recon_dns(&me.actor, &b.host, b.resolver).await?)
+async fn recon_dns(p: ProjectCtx, me: Me, Json(b): Json<ReconDns>) -> ApiResult {
+    ok(p.service.recon_dns(&me.actor, &b.host, b.resolver).await?)
 }
 
-async fn recon_wayback(State(st): State<AppState>, me: Me, Json(b): Json<ReconWayback>) -> ApiResult {
-    ok(st.service.recon_wayback(&me.actor, &b.host, b.limit.unwrap_or(500), None).await?)
+async fn recon_wayback(p: ProjectCtx, me: Me, Json(b): Json<ReconWayback>) -> ApiResult {
+    ok(p.service.recon_wayback(&me.actor, &b.host, b.limit.unwrap_or(500), None).await?)
 }
 
-async fn update_check(State(st): State<AppState>, me: Me, Json(b): Json<UpdateCheck>) -> ApiResult {
-    ok(st.service.update_check(&me.actor, b.force).await?)
+async fn update_check(p: ProjectCtx, me: Me, Json(b): Json<UpdateCheck>) -> ApiResult {
+    ok(p.service.update_check(&me.actor, b.force).await?)
 }
 
-async fn engage_js_endpoints(State(st): State<AppState>, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
-    ok(st.service.engage_js_endpoints(&me.actor, &f)?)
+async fn engage_js_endpoints(p: ProjectCtx, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
+    ok(p.service.engage_js_endpoints(&me.actor, &f)?)
 }
 
-async fn traffic_triage(State(st): State<AppState>, me: Me, Json(b): Json<TriageBody>) -> ApiResult {
+async fn traffic_triage(p: ProjectCtx, me: Me, Json(b): Json<TriageBody>) -> ApiResult {
     let f = pm_service::EngageFilter { host: b.host, in_scope: b.in_scope, ..Default::default() };
-    ok(st.service.traffic_triage(&me.actor, &f, b.limit.unwrap_or(100))?)
+    ok(p.service.traffic_triage(&me.actor, &f, b.limit.unwrap_or(100))?)
 }
 
-async fn memory_list(State(st): State<AppState>, me: Me, Query(q): Query<HostQuery>) -> ApiResult {
-    shown(&st, &me, st.service.memory_list(q.host.as_deref())?)
+async fn memory_list(p: ProjectCtx, me: Me, Query(q): Query<HostQuery>) -> ApiResult {
+    shown(&p, &me, p.service.memory_list(q.host.as_deref())?)
 }
 
-async fn memory_delete(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    st.service.memory_delete(&me.actor, id)?;
+async fn memory_delete(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    p.service.memory_delete(&me.actor, id)?;
     ok(serde_json::json!({ "deleted": id }))
 }
 
-async fn engage_logic(State(st): State<AppState>, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
-    ok(st.service.engage_logic(&me.actor, &f)?)
+async fn engage_logic(p: ProjectCtx, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
+    ok(p.service.engage_logic(&me.actor, &f)?)
 }
 
-async fn engage_analyze(State(st): State<AppState>, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
-    ok(st.service.engage_analyze(&me.actor, &f)?)
+async fn engage_analyze(p: ProjectCtx, me: Me, Json(f): Json<pm_service::EngageFilter>) -> ApiResult {
+    ok(p.service.engage_analyze(&me.actor, &f)?)
 }
 
-async fn engage_references(State(st): State<AppState>, me: Me, Json(b): Json<EngageExchange>) -> ApiResult {
-    ok(st.service.engage_references(&me.actor, b.exchange_id, &Default::default())?)
+async fn engage_references(p: ProjectCtx, me: Me, Json(b): Json<EngageExchange>) -> ApiResult {
+    ok(p.service.engage_references(&me.actor, b.exchange_id, &Default::default())?)
 }
 
-async fn engage_csrf(State(st): State<AppState>, me: Me, Json(b): Json<EngageExchange>) -> ApiResult {
-    ok(json!({ "html": st.service.engage_csrf_poc(&me.actor, b.exchange_id, b.technique, b.auto_submit)? }))
+async fn engage_csrf(p: ProjectCtx, me: Me, Json(b): Json<EngageExchange>) -> ApiResult {
+    ok(json!({ "html": p.service.engage_csrf_poc(&me.actor, b.exchange_id, b.technique, b.auto_submit)? }))
 }
 
-async fn engage_clickjacking(State(st): State<AppState>, Json(b): Json<EngageExchange>) -> ApiResult {
-    ok(st.service.engage_clickjacking(b.exchange_id)?)
+async fn engage_clickjacking(p: ProjectCtx, Json(b): Json<EngageExchange>) -> ApiResult {
+    ok(p.service.engage_clickjacking(b.exchange_id)?)
 }
 
-async fn plugins(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.plugin_list())
+async fn plugins(p: ProjectCtx) -> ApiResult {
+    ok(p.service.plugin_list())
 }
 
-async fn plugin_set(
-    State(st): State<AppState>,
-    me: Me,
-    Path(name): Path<String>,
-    Json(b): Json<PluginSet>,
-) -> ApiResult {
-    ok(st.service.plugin_set_enabled(&me.actor, &name, b.enabled)?)
+async fn plugin_set(p: ProjectCtx, me: Me, Path(name): Path<String>, Json(b): Json<PluginSet>) -> ApiResult {
+    ok(p.service.plugin_set_enabled(&me.actor, &name, b.enabled)?)
 }
 
-async fn plugin_accept(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    ok(st.service.plugin_accept_permissions(&me.actor, &name)?)
+async fn plugin_accept(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    ok(p.service.plugin_accept_permissions(&me.actor, &name)?)
 }
 
 async fn plugin_hook_set(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path((name, kind)): Path<(String, String)>,
     Json(b): Json<pm_service::api_types::PluginHookSet>,
 ) -> ApiResult {
     let kind = pm_service::pm_plugin::v2::HookKind::parse(&kind)
         .ok_or_else(|| ServiceError::Invalid("a hook kind is `request` or `response`".into()))?;
-    ok(st.service.plugin_hook_set(&me.actor, &name, kind, b.action)?)
+    ok(p.service.plugin_hook_set(&me.actor, &name, kind, b.action)?)
 }
 
 async fn plugin_panel(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path((name, panel)): Path<(String, String)>,
     Query(q): Query<PanelQuery>,
 ) -> ApiResult {
-    ok(st.service.plugin_panel(&me.actor, &name, &panel, q.limit)?)
+    ok(p.service.plugin_panel(&me.actor, &name, &panel, q.limit)?)
 }
 
-async fn plugin_check(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::PluginCheckRequest>) -> ApiResult {
-    ok(st.service.plugin_check(&me.actor, r).await?)
+async fn plugin_check(p: ProjectCtx, me: Me, Json(r): Json<pm_service::PluginCheckRequest>) -> ApiResult {
+    ok(p.service.plugin_check(&me.actor, r).await?)
 }
 
-async fn scan_profiles(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.scan_profiles()?)
+async fn scan_profiles(p: ProjectCtx) -> ApiResult {
+    ok(p.service.scan_profiles()?)
 }
 
-async fn scan_profile_save(State(st): State<AppState>, me: Me, Json(p): Json<pm_service::ScanProfile>) -> ApiResult {
-    ok(st.service.scan_profile_save(&me.actor, p)?)
+async fn scan_profile_save(p: ProjectCtx, me: Me, Json(profile): Json<pm_service::ScanProfile>) -> ApiResult {
+    ok(p.service.scan_profile_save(&me.actor, profile)?)
 }
 
-async fn dom_test(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::DomTestRequest>) -> ApiResult {
-    ok(st.service.dom_test(&me.actor, r).await?)
+async fn dom_test(p: ProjectCtx, me: Me, Json(r): Json<pm_service::DomTestRequest>) -> ApiResult {
+    ok(p.service.dom_test(&me.actor, r).await?)
 }
 
-async fn custom_checks(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.custom_checks()?)
+async fn custom_checks(p: ProjectCtx) -> ApiResult {
+    ok(p.service.custom_checks()?)
 }
 
-async fn custom_check_save(State(st): State<AppState>, me: Me, Json(b): Json<CheckYaml>) -> ApiResult {
-    ok(st.service.custom_check_save(&me.actor, &b.yaml)?)
+async fn custom_check_save(p: ProjectCtx, me: Me, Json(b): Json<CheckYaml>) -> ApiResult {
+    ok(p.service.custom_check_save(&me.actor, &b.yaml)?)
 }
 
-async fn custom_check_delete(State(st): State<AppState>, me: Me, Path(id): Path<String>) -> ApiResult {
-    ok(serde_json::json!({ "deleted": st.service.custom_check_delete(&me.actor, &id)? }))
+async fn custom_check_delete(p: ProjectCtx, me: Me, Path(id): Path<String>) -> ApiResult {
+    ok(serde_json::json!({ "deleted": p.service.custom_check_delete(&me.actor, &id)? }))
 }
 
-async fn custom_scan(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::CustomScanRequest>) -> ApiResult {
-    ok(st.service.custom_scan(&me.actor, r).await?)
+async fn custom_scan(p: ProjectCtx, me: Me, Json(r): Json<pm_service::CustomScanRequest>) -> ApiResult {
+    ok(p.service.custom_scan(&me.actor, r).await?)
 }
 
-async fn scan_profile_delete(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    ok(serde_json::json!({ "deleted": st.service.scan_profile_delete(&me.actor, &name)? }))
+async fn scan_profile_delete(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    ok(serde_json::json!({ "deleted": p.service.scan_profile_delete(&me.actor, &name)? }))
 }
 
-async fn scan_schedules(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.schedule_list()?)
+async fn scan_schedules(p: ProjectCtx) -> ApiResult {
+    ok(p.service.schedule_list()?)
 }
 
-async fn scan_schedule_save(State(st): State<AppState>, me: Me, Json(s): Json<pm_service::ScanSchedule>) -> ApiResult {
-    ok(st.service.schedule_save(&me.actor, s)?)
+async fn scan_schedule_save(p: ProjectCtx, me: Me, Json(s): Json<pm_service::ScanSchedule>) -> ApiResult {
+    ok(p.service.schedule_save(&me.actor, s)?)
 }
 
-async fn scan_schedule_delete(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    ok(serde_json::json!({ "deleted": st.service.schedule_delete(&me.actor, id)? }))
+async fn scan_schedule_delete(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    ok(serde_json::json!({ "deleted": p.service.schedule_delete(&me.actor, id)? }))
 }
 
-async fn scan_schedule_run(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    ok(st.service.schedule_run_now(&me.actor, id)?)
+async fn scan_schedule_run(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    ok(p.service.schedule_run_now(&me.actor, id)?)
 }
 
-async fn scan_active(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::ActiveScanRequest>) -> ApiResult {
-    ok(st.service.scan_active(&me.actor, r).await?)
+async fn scan_active(p: ProjectCtx, me: Me, Json(r): Json<pm_service::ActiveScanRequest>) -> ApiResult {
+    ok(p.service.scan_active(&me.actor, r).await?)
 }
 
-async fn scan_issues(State(st): State<AppState>, me: Me, Query(f): Query<pm_service::ScanFilter>) -> ApiResult {
+async fn scan_issues(p: ProjectCtx, me: Me, Query(f): Query<pm_service::ScanFilter>) -> ApiResult {
     // Plugins run as processes; keep them off the async workers.
-    let (service, actor) = (st.service.clone(), me.actor.clone());
+    let (service, actor) = (p.service.clone(), me.actor.clone());
     let issues = tokio::task::spawn_blocking(move || service.scan_passive(&actor, &f))
         .await
         .map_err(|e| pm_service::ServiceError::Invalid(format!("scan failed: {e}")))??;
     ok(issues)
 }
 
-async fn coverage(State(st): State<AppState>, me: Me, Query(q): Query<CoverageQuery>) -> ApiResult {
-    shown(&st, &me, st.service.coverage(!q.all.unwrap_or(false))?)
+async fn coverage(p: ProjectCtx, me: Me, Query(q): Query<CoverageQuery>) -> ApiResult {
+    shown(&p, &me, p.service.coverage(!q.all.unwrap_or(false))?)
 }
 
-async fn hypotheses(State(st): State<AppState>, me: Me, Query(q): Query<StatusQuery>) -> ApiResult {
-    shown(&st, &me, st.service.hypothesis_list(q.status.as_deref())?)
+async fn hypotheses(p: ProjectCtx, me: Me, Query(q): Query<StatusQuery>) -> ApiResult {
+    shown(&p, &me, p.service.hypothesis_list(q.status.as_deref())?)
 }
 
-async fn findings(State(st): State<AppState>, me: Me, Query(q): Query<StatusQuery>) -> ApiResult {
-    shown(&st, &me, st.service.finding_list(q.status.as_deref())?)
+async fn findings(p: ProjectCtx, me: Me, Query(q): Query<StatusQuery>) -> ApiResult {
+    shown(&p, &me, p.service.finding_list(q.status.as_deref())?)
 }
 
-async fn finding(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    shown(&st, &me, st.service.finding_get(id)?)
+async fn finding(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    shown(&p, &me, p.service.finding_get(id)?)
 }
 
-async fn finding_create(State(st): State<AppState>, me: Me, Json(f): Json<NewFinding>) -> ApiResult {
-    ok(st.service.finding_create(&me.actor, f)?)
+async fn finding_create(p: ProjectCtx, me: Me, Json(f): Json<NewFinding>) -> ApiResult {
+    ok(p.service.finding_create(&me.actor, f)?)
 }
 
-async fn finding_update(
-    State(st): State<AppState>,
-    me: Me,
-    Path(id): Path<i64>,
-    Json(mut u): Json<FindingUpdate>,
-) -> ApiResult {
+async fn finding_update(p: ProjectCtx, me: Me, Path(id): Path<i64>, Json(mut u): Json<FindingUpdate>) -> ApiResult {
     u.id = id;
-    ok(st.service.finding_update(&me.actor, u)?)
+    ok(p.service.finding_update(&me.actor, u)?)
 }
 
-async fn proof_run(State(st): State<AppState>, me: Me, Json(r): Json<ProofRequest>) -> ApiResult {
-    ok(st.service.proof_run(&me.actor, r).await?)
+async fn proof_run(p: ProjectCtx, me: Me, Json(r): Json<ProofRequest>) -> ApiResult {
+    ok(p.service.proof_run(&me.actor, r).await?)
 }
 
-async fn proof(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    shown(&st, &me, st.service.proof_get(id)?)
+async fn proof(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    shown(&p, &me, p.service.proof_get(id)?)
 }
 
-async fn proof_rerun(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    ok(st.service.proof_rerun(&me.actor, id).await?)
+async fn proof_rerun(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    ok(p.service.proof_rerun(&me.actor, id).await?)
 }
 
-async fn audit(State(st): State<AppState>, Query(q): Query<LimitQuery>) -> ApiResult {
-    ok(st.service.audit_list(q.limit.unwrap_or(200).min(5000))?)
+async fn audit(p: ProjectCtx, Query(q): Query<LimitQuery>) -> ApiResult {
+    ok(p.service.audit_list(q.limit.unwrap_or(200).min(5000))?)
 }
 
-async fn audit_verify(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.audit_verify_report(Vec::new(), None))
+async fn audit_verify(p: ProjectCtx) -> ApiResult {
+    ok(p.service.audit_verify_report(Vec::new(), None))
 }
 
-async fn audit_checkpoint(State(st): State<AppState>, me: Me) -> ApiResult {
-    ok(st.service.audit_checkpoint(&me.actor)?)
+async fn audit_checkpoint(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(p.service.audit_checkpoint(&me.actor)?)
 }
 
-async fn audit_checkpoints(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.audit_checkpoints()?)
+async fn audit_checkpoints(p: ProjectCtx) -> ApiResult {
+    ok(p.service.audit_checkpoints()?)
 }
 
-async fn report(State(st): State<AppState>, me: Me, Query(q): Query<ReportQuery>) -> Result<Response, ApiError> {
+async fn report(p: ProjectCtx, me: Me, Query(q): Query<ReportQuery>) -> Result<Response, ApiError> {
     let opts = pm_service::ReportOptions {
         min_severity: q.min_severity.clone(),
         statuses: q
@@ -1214,7 +1228,7 @@ async fn report(State(st): State<AppState>, me: Me, Query(q): Query<ReportQuery>
         evidence: q.evidence,
     };
     let format = q.format.as_deref().unwrap_or("md");
-    let r = st.service.report_render_for(&me.actor, q.template.as_deref(), format, &opts).await?;
+    let r = p.service.report_render_for(&me.actor, q.template.as_deref(), format, &opts).await?;
     // Always a download: reports hold target content (escaped, with their own
     // CSP). The UI previews HTML in a sandboxed srcdoc frame instead.
     let disposition = format!("attachment; filename=\"proxymind-report.{}\"", r.extension);
@@ -1226,8 +1240,8 @@ async fn report(State(st): State<AppState>, me: Me, Query(q): Query<ReportQuery>
 const EVIDENCE_LIMIT: usize = 512 * 1024 * 1024;
 
 /// A signed evidence pack (ZIP) to hand to the client.
-async fn evidence_pack(State(st): State<AppState>, me: Me, Query(q): Query<PackQuery>) -> Result<Response, ApiError> {
-    let (bytes, fingerprint) = st.service.evidence_pack(&me.actor, q.all)?;
+async fn evidence_pack(p: ProjectCtx, me: Me, Query(q): Query<PackQuery>) -> Result<Response, ApiError> {
+    let (bytes, fingerprint) = p.service.evidence_pack(&me.actor, q.all)?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip".to_string()),
@@ -1239,22 +1253,22 @@ async fn evidence_pack(State(st): State<AppState>, me: Me, Query(q): Query<PackQ
         .into_response())
 }
 
-async fn evidence_fingerprint(State(st): State<AppState>) -> ApiResult {
-    ok(serde_json::json!({ "fingerprint": st.service.evidence_fingerprint()? }))
+async fn evidence_fingerprint(p: ProjectCtx) -> ApiResult {
+    ok(serde_json::json!({ "fingerprint": p.service.evidence_fingerprint()? }))
 }
 
 /// Checks an uploaded evidence pack (the body is the ZIP).
-async fn evidence_verify(body: axum::body::Bytes) -> ApiResult {
+async fn evidence_verify(_p: ProjectCtx, body: axum::body::Bytes) -> ApiResult {
     ok(pm_service::verify_evidence(&body))
 }
 
-async fn regress_list(State(st): State<AppState>, me: Me) -> ApiResult {
-    shown(&st, &me, st.service.regression_tests()?)
+async fn regress_list(p: ProjectCtx, me: Me) -> ApiResult {
+    shown(&p, &me, p.service.regression_tests()?)
 }
 
 /// The regression tests as a ZIP (tests, README, example CI workflow).
-async fn regress_export(State(st): State<AppState>, me: Me) -> Result<Response, ApiError> {
-    let (bytes, _) = st.service.regression_zip(&me.actor)?;
+async fn regress_export(p: ProjectCtx, me: Me) -> Result<Response, ApiError> {
+    let (bytes, _) = p.service.regression_zip(&me.actor)?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip".to_string()),
@@ -1265,105 +1279,96 @@ async fn regress_export(State(st): State<AppState>, me: Me) -> Result<Response, 
         .into_response())
 }
 
-async fn coverage_proof(State(st): State<AppState>, me: Me) -> ApiResult {
-    shown(&st, &me, st.service.coverage_proof()?)
+async fn coverage_proof(p: ProjectCtx, me: Me) -> ApiResult {
+    shown(&p, &me, p.service.coverage_proof()?)
 }
 
-async fn finding_prove(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    ok(st.service.finding_prove(&me.actor, id).await?)
+async fn finding_prove(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    ok(p.service.finding_prove(&me.actor, id).await?)
 }
 
-async fn findings_prove_all(State(st): State<AppState>, me: Me) -> ApiResult {
-    ok(st.service.auto_prove(&me.actor).await?)
+async fn findings_prove_all(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(p.service.auto_prove(&me.actor).await?)
 }
 
-async fn finding_retest(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    ok(st.service.finding_retest(&me.actor, id).await?)
+async fn finding_retest(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    ok(p.service.finding_retest(&me.actor, id).await?)
 }
 
-async fn library() -> ApiResult {
+async fn library(_p: ProjectCtx) -> ApiResult {
     ok(pm_service::pm_scan::library::LIBRARY)
 }
 
-async fn report_templates(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.report_templates()?)
+async fn report_templates(p: ProjectCtx) -> ApiResult {
+    ok(p.service.report_templates()?)
 }
 
-async fn report_template_save(
-    State(st): State<AppState>,
-    me: Me,
-    Json(t): Json<pm_service::ReportTemplate>,
-) -> ApiResult {
-    ok(st.service.report_template_save(&me.actor, t)?)
+async fn report_template_save(p: ProjectCtx, me: Me, Json(t): Json<pm_service::ReportTemplate>) -> ApiResult {
+    ok(p.service.report_template_save(&me.actor, t)?)
 }
 
-async fn report_template_delete(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    ok(serde_json::json!({ "deleted": st.service.report_template_delete(&me.actor, &name)? }))
+async fn report_template_delete(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    ok(serde_json::json!({ "deleted": p.service.report_template_delete(&me.actor, &name)? }))
 }
 
-async fn intercept_state(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.intercept_state())
+async fn intercept_state(p: ProjectCtx) -> ApiResult {
+    ok(p.service.intercept_state())
 }
 
 async fn intercept_settings(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Json(s): Json<pm_service::pm_proxy::InterceptSettings>,
 ) -> ApiResult {
-    ok(st.service.intercept_settings(&me.actor, s)?)
+    ok(p.service.intercept_settings(&me.actor, s)?)
 }
 
-async fn intercept_forward(
-    State(st): State<AppState>,
-    me: Me,
-    Path(id): Path<u64>,
-    Json(b): Json<ForwardBody>,
-) -> ApiResult {
-    st.service.intercept_forward(&me.actor, id, b.raw, b.fix_content_length.unwrap_or(true))?;
+async fn intercept_forward(p: ProjectCtx, me: Me, Path(id): Path<u64>, Json(b): Json<ForwardBody>) -> ApiResult {
+    p.service.intercept_forward(&me.actor, id, b.raw, b.fix_content_length.unwrap_or(true))?;
     ok(json!({ "forwarded": id }))
 }
 
-async fn intercept_drop(State(st): State<AppState>, me: Me, Path(id): Path<u64>) -> ApiResult {
-    st.service.intercept_drop(&me.actor, id)?;
+async fn intercept_drop(p: ProjectCtx, me: Me, Path(id): Path<u64>) -> ApiResult {
+    p.service.intercept_drop(&me.actor, id)?;
     ok(json!({ "dropped": id }))
 }
 
-async fn search(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::SearchRequest>) -> ApiResult {
-    ok(st.service.history_search_text(&me.actor, &r)?)
+async fn search(p: ProjectCtx, me: Me, Json(r): Json<pm_service::SearchRequest>) -> ApiResult {
+    ok(p.service.history_search_text(&me.actor, &r)?)
 }
 
-async fn search_ws(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::WsSearchRequest>) -> ApiResult {
-    ok(st.service.ws_search_text(&me.actor, &r)?)
+async fn search_ws(p: ProjectCtx, me: Me, Json(r): Json<pm_service::WsSearchRequest>) -> ApiResult {
+    ok(p.service.ws_search_text(&me.actor, &r)?)
 }
 
-async fn sitemap(State(st): State<AppState>, me: Me, Query(q): Query<SiteQuery>) -> ApiResult {
-    ok(st.service.site_map(&me.actor, q.host.as_deref().filter(|h| !h.is_empty()))?)
+async fn sitemap(p: ProjectCtx, me: Me, Query(q): Query<SiteQuery>) -> ApiResult {
+    ok(p.service.site_map(&me.actor, q.host.as_deref().filter(|h| !h.is_empty()))?)
 }
 
-async fn discover(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::DiscoverRequest>) -> ApiResult {
-    ok(st.service.discover(&me.actor, r).await?)
+async fn discover(p: ProjectCtx, me: Me, Json(r): Json<pm_service::DiscoverRequest>) -> ApiResult {
+    ok(p.service.discover(&me.actor, r).await?)
 }
 
-async fn setup(State(st): State<AppState>) -> ApiResult {
+async fn setup(State(st): State<AppState>, p: ProjectCtx) -> ApiResult {
     ok(json!({
         "proxy": st.setup.proxy,
         "ca_available": st.setup.ca_pem.is_some(),
         "ca_sha256": st.setup.ca_fingerprint(),
-        "browser_available": st.service.browser_available(),
+        "browser_available": p.service.browser_available(),
     }))
 }
 
 /// How a phone reaches ProxyMind's setup page: addresses, a QR code (SVG) and the CA fingerprint.
-async fn setup_mobile(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.mobile_setup()?)
+async fn setup_mobile(p: ProjectCtx) -> ApiResult {
+    ok(p.service.mobile_setup()?)
 }
 
-async fn browser_open(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::BrowserOpenRequest>) -> ApiResult {
-    ok(st.service.browser_open(&me.actor, r).await?)
+async fn browser_open(p: ProjectCtx, me: Me, Json(r): Json<pm_service::BrowserOpenRequest>) -> ApiResult {
+    ok(p.service.browser_open(&me.actor, r).await?)
 }
 
 /// The CA certificate, as a download (it is public, but stays behind the API token like everything here).
-async fn ca_pem(State(st): State<AppState>) -> Result<Response, ApiError> {
+async fn ca_pem(_p: ProjectCtx, State(st): State<AppState>) -> Result<Response, ApiError> {
     let pem =
         st.setup.ca_pem.clone().ok_or_else(|| {
             pm_service::ServiceError::NotFound("no CA here: this process doesn't run the proxy".into())
@@ -1378,64 +1383,55 @@ async fn ca_pem(State(st): State<AppState>) -> Result<Response, ApiError> {
         .into_response())
 }
 
-async fn roe_get(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.roe_get()?)
+async fn roe_get(p: ProjectCtx) -> ApiResult {
+    ok(p.service.roe_get()?)
 }
 
-async fn roe_put(State(st): State<AppState>, me: Me, Json(b): Json<RoeBody>) -> ApiResult {
-    ok(st.service.roe_set(&me.actor, &b.text)?)
+async fn roe_put(p: ProjectCtx, me: Me, Json(b): Json<RoeBody>) -> ApiResult {
+    ok(p.service.roe_set(&me.actor, &b.text)?)
 }
 
-async fn roe_check(State(st): State<AppState>, Json(b): Json<RoeBody>) -> ApiResult {
-    ok(st.service.roe_check(&b.text)?)
+async fn roe_check(p: ProjectCtx, Json(b): Json<RoeBody>) -> ApiResult {
+    ok(p.service.roe_check(&b.text)?)
 }
 
-async fn annotate(State(st): State<AppState>, me: Me, Path(id): Path<i64>, Json(b): Json<AnnotationBody>) -> ApiResult {
-    ok(st.service.exchange_annotate(&me.actor, id, b.highlight.as_deref(), b.comment.as_deref())?)
+async fn annotate(p: ProjectCtx, me: Me, Path(id): Path<i64>, Json(b): Json<AnnotationBody>) -> ApiResult {
+    ok(p.service.exchange_annotate(&me.actor, id, b.highlight.as_deref(), b.comment.as_deref())?)
 }
 
-async fn ws_history(State(st): State<AppState>, me: Me, Query(q): Query<WsHistoryQuery>) -> ApiResult {
+async fn ws_history(p: ProjectCtx, me: Me, Query(q): Query<WsHistoryQuery>) -> ApiResult {
     let host = q.host.as_deref().filter(|h| !h.is_empty());
-    ok(st.service.ws_history(&me.actor, host, q.before_id, q.limit.unwrap_or(500), 2000)?)
+    ok(p.service.ws_history(&me.actor, host, q.before_id, q.limit.unwrap_or(500), 2000)?)
 }
 
-async fn ui_get(State(st): State<AppState>, Path(key): Path<String>) -> ApiResult {
-    ok(st.service.ui_state_get(&key)?)
+async fn ui_get(p: ProjectCtx, Path(key): Path<String>) -> ApiResult {
+    ok(p.service.ui_state_get(&key)?)
 }
 
-async fn ui_put(State(st): State<AppState>, me: Me, Path(key): Path<String>, Json(v): Json<Value>) -> ApiResult {
-    st.service.ui_state_put(&me.actor, &key, &v)?;
+async fn ui_put(p: ProjectCtx, me: Me, Path(key): Path<String>, Json(v): Json<Value>) -> ApiResult {
+    p.service.ui_state_put(&me.actor, &key, &v)?;
     ok(json!({ "saved": key }))
 }
 
-async fn exchange_curl(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    ok(json!({ "command": st.service.exchange_curl(&me.actor, id)? }))
+async fn exchange_curl(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    ok(json!({ "command": p.service.exchange_curl(&me.actor, id)? }))
 }
 
-async fn exchange_code(
-    State(st): State<AppState>,
-    me: Me,
-    Path(id): Path<i64>,
-    Query(q): Query<CodeQuery>,
-) -> ApiResult {
-    ok(json!({ "code": st.service.exchange_code(&me.actor, id, q.lang)? }))
+async fn exchange_code(p: ProjectCtx, me: Me, Path(id): Path<i64>, Query(q): Query<CodeQuery>) -> ApiResult {
+    ok(json!({ "code": p.service.exchange_code(&me.actor, id, q.lang)? }))
 }
 
-async fn tools_code(State(st): State<AppState>, Json(b): Json<CodeBody>) -> ApiResult {
-    ok(json!({ "code": st.service.request_code(&b.url, &b.raw, b.lang)? }))
+async fn tools_code(p: ProjectCtx, Json(b): Json<CodeBody>) -> ApiResult {
+    ok(json!({ "code": p.service.request_code(&b.url, &b.raw, b.lang)? }))
 }
 
-async fn import_har(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::ImportRequest>) -> ApiResult {
-    ok(st.service.traffic_import_har(&me.actor, &r)?)
+async fn import_har(p: ProjectCtx, me: Me, Json(r): Json<pm_service::ImportRequest>) -> ApiResult {
+    ok(p.service.traffic_import_har(&me.actor, &r)?)
 }
 
 /// A HAR download: it holds target content, so it is never rendered here.
-async fn export_har(
-    State(st): State<AppState>,
-    me: Me,
-    Json(r): Json<pm_service::ExportRequest>,
-) -> Result<Response, ApiError> {
-    let har = st.service.traffic_export_har(&me.actor, &r)?;
+async fn export_har(p: ProjectCtx, me: Me, Json(r): Json<pm_service::ExportRequest>) -> Result<Response, ApiError> {
+    let har = p.service.traffic_export_har(&me.actor, &r)?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/json"),
@@ -1446,143 +1442,122 @@ async fn export_har(
         .into_response())
 }
 
-async fn tools_curl(State(st): State<AppState>, Json(r): Json<CurlBody>) -> ApiResult {
-    ok(st.service.curl_parse(&r.command)?)
+async fn tools_curl(p: ProjectCtx, Json(r): Json<CurlBody>) -> ApiResult {
+    ok(p.service.curl_parse(&r.command)?)
 }
 
-async fn graphql_get(State(st): State<AppState>, me: Me) -> ApiResult {
-    shown(&st, &me, st.service.graphql_get()?)
+async fn graphql_get(p: ProjectCtx, me: Me) -> ApiResult {
+    shown(&p, &me, p.service.graphql_get()?)
 }
 
-async fn graphql_import(
-    State(st): State<AppState>,
-    me: Me,
-    Json(r): Json<pm_service::GraphQlImportRequest>,
-) -> ApiResult {
-    ok(st.service.graphql_import(&me.actor, r).await?)
+async fn graphql_import(p: ProjectCtx, me: Me, Json(r): Json<pm_service::GraphQlImportRequest>) -> ApiResult {
+    ok(p.service.graphql_import(&me.actor, r).await?)
 }
 
-async fn openapi_get(State(st): State<AppState>, me: Me) -> ApiResult {
-    shown(&st, &me, st.service.openapi_get()?)
+async fn openapi_get(p: ProjectCtx, me: Me) -> ApiResult {
+    shown(&p, &me, p.service.openapi_get()?)
 }
 
-async fn openapi_import(
-    State(st): State<AppState>,
-    me: Me,
-    Json(r): Json<pm_service::OpenApiImportRequest>,
-) -> ApiResult {
-    ok(st.service.openapi_import(&me.actor, r).await?)
+async fn openapi_import(p: ProjectCtx, me: Me, Json(r): Json<pm_service::OpenApiImportRequest>) -> ApiResult {
+    ok(p.service.openapi_import(&me.actor, r).await?)
 }
 
-async fn tools_decode(State(st): State<AppState>, Json(r): Json<pm_service::DecodeRequest>) -> ApiResult {
-    ok(st.service.decode(&r)?)
+async fn tools_decode(p: ProjectCtx, Json(r): Json<pm_service::DecodeRequest>) -> ApiResult {
+    ok(p.service.decode(&r)?)
 }
 
 async fn tools_protobuf_decode(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Json(r): Json<pm_service::api_types::ProtobufDecodeRequest>,
 ) -> ApiResult {
-    ok(st.service.protobuf_decode(&me.actor, &r)?)
+    ok(p.service.protobuf_decode(&me.actor, &r)?)
 }
 
 async fn tools_protobuf_encode(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     Json(r): Json<pm_service::api_types::ProtobufEncodeRequest>,
 ) -> ApiResult {
-    ok(st.service.protobuf_encode(&r)?)
+    ok(p.service.protobuf_encode(&r)?)
 }
 
-async fn tools_request_transform(State(st): State<AppState>, Json(t): Json<pm_service::RequestTransform>) -> ApiResult {
-    ok(st.service.request_transform(&t)?)
+async fn tools_request_transform(p: ProjectCtx, Json(t): Json<pm_service::RequestTransform>) -> ApiResult {
+    ok(p.service.request_transform(&t)?)
 }
 
-async fn tools_compare(State(st): State<AppState>, me: Me, Json(r): Json<CompareBody>) -> ApiResult {
-    ok(st.service.compare_exchanges(&me.actor, r.a, r.b)?)
+async fn tools_compare(p: ProjectCtx, me: Me, Json(r): Json<CompareBody>) -> ApiResult {
+    ok(p.service.compare_exchanges(&me.actor, r.a, r.b)?)
 }
 
-async fn tools_token_analyzer(
-    State(st): State<AppState>,
-    me: Me,
-    Json(r): Json<pm_service::TokenAnalyzerRequest>,
-) -> ApiResult {
-    ok(st.service.token_analyzer_run(&me.actor, r).await?)
+async fn tools_token_analyzer(p: ProjectCtx, me: Me, Json(r): Json<pm_service::TokenAnalyzerRequest>) -> ApiResult {
+    ok(p.service.token_analyzer_run(&me.actor, r).await?)
 }
 
-async fn tools_token_analyzer_analyze(State(st): State<AppState>, Json(r): Json<TokensBody>) -> ApiResult {
-    ok(st.service.token_analyzer_analyze(&r.tokens)?)
+async fn tools_token_analyzer_analyze(p: ProjectCtx, Json(r): Json<TokensBody>) -> ApiResult {
+    ok(p.service.token_analyzer_analyze(&r.tokens)?)
 }
 
-async fn crawl(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::CrawlRequest>) -> ApiResult {
-    ok(st.service.crawl(&me.actor, r).await?)
+async fn crawl(p: ProjectCtx, me: Me, Json(r): Json<pm_service::CrawlRequest>) -> ApiResult {
+    ok(p.service.crawl(&me.actor, r).await?)
 }
 
-async fn fuzzer(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::FuzzerRequest>) -> ApiResult {
-    ok(st.service.fuzzer_run(&me.actor, r).await?)
+async fn fuzzer(p: ProjectCtx, me: Me, Json(r): Json<pm_service::FuzzerRequest>) -> ApiResult {
+    ok(p.service.fuzzer_run(&me.actor, r).await?)
 }
 
-async fn attack_start(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::FuzzerRequest>) -> ApiResult {
-    ok(st.service.fuzzer_start(&me.actor, r)?)
+async fn attack_start(p: ProjectCtx, me: Me, Json(r): Json<pm_service::FuzzerRequest>) -> ApiResult {
+    ok(p.service.fuzzer_start(&me.actor, r)?)
 }
 
-async fn attacks_list(State(st): State<AppState>, me: Me) -> ApiResult {
-    ok(st.service.fuzzer_list(&me.actor))
+async fn attacks_list(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(p.service.fuzzer_list(&me.actor))
 }
 
-async fn attack_status(
-    State(st): State<AppState>,
-    me: Me,
-    Path(id): Path<String>,
-    Query(q): Query<FromQuery>,
-) -> ApiResult {
-    ok(st.service.fuzzer_status(&me.actor, &id, q.from.unwrap_or(0))?)
+async fn attack_status(p: ProjectCtx, me: Me, Path(id): Path<String>, Query(q): Query<FromQuery>) -> ApiResult {
+    ok(p.service.fuzzer_status(&me.actor, &id, q.from.unwrap_or(0))?)
 }
 
-async fn attack_control(State(st): State<AppState>, me: Me, Path((id, action)): Path<(String, String)>) -> ApiResult {
-    ok(json!({ "status": st.service.fuzzer_control(&me.actor, &id, &action)? }))
+async fn attack_control(p: ProjectCtx, me: Me, Path((id, action)): Path<(String, String)>) -> ApiResult {
+    ok(json!({ "status": p.service.fuzzer_control(&me.actor, &id, &action)? }))
 }
 
-async fn replay_group(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::GroupRequest>) -> ApiResult {
-    ok(st.service.replay_group(&me.actor, r).await?)
+async fn replay_group(p: ProjectCtx, me: Me, Json(r): Json<pm_service::GroupRequest>) -> ApiResult {
+    ok(p.service.replay_group(&me.actor, r).await?)
 }
 
-async fn race(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::RaceRequest>) -> ApiResult {
-    ok(st.service.race_send(&me.actor, r).await?)
+async fn race(p: ProjectCtx, me: Me, Json(r): Json<pm_service::RaceRequest>) -> ApiResult {
+    ok(p.service.race_send(&me.actor, r).await?)
 }
 
-async fn ws_replay(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::WsReplayRequest>) -> ApiResult {
-    ok(st.service.ws_replay(&me.actor, r).await?)
+async fn ws_replay(p: ProjectCtx, me: Me, Json(r): Json<pm_service::WsReplayRequest>) -> ApiResult {
+    ok(p.service.ws_replay(&me.actor, r).await?)
 }
 
-async fn streams_list(
-    State(st): State<AppState>,
-    me: Me,
-    Query(q): Query<pm_service::pm_store::StreamFilter>,
-) -> ApiResult {
-    ok(st.service.streams_list(&me.actor, &q)?)
+async fn streams_list(p: ProjectCtx, me: Me, Query(q): Query<pm_service::pm_store::StreamFilter>) -> ApiResult {
+    ok(p.service.streams_list(&me.actor, &q)?)
 }
 
 async fn stream_get(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(id): Path<i64>,
     Query(q): Query<pm_service::api_types::StreamChunksQuery>,
 ) -> ApiResult {
-    ok(st.service.stream_get(&me.actor, id, q.after, q.limit.unwrap_or(100), 4000)?)
+    ok(p.service.stream_get(&me.actor, id, q.after, q.limit.unwrap_or(100), 4000)?)
 }
 
 async fn stream_chunks(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(id): Path<i64>,
     Query(q): Query<pm_service::api_types::StreamChunksQuery>,
 ) -> ApiResult {
-    ok(st.service.stream_chunks(&me.actor, id, q.after, q.limit.unwrap_or(100), 4000)?)
+    ok(p.service.stream_chunks(&me.actor, id, q.after, q.limit.unwrap_or(100), 4000)?)
 }
 
 /// The stream id comes from the path; a `stream_id` in the body must agree with it (or be left out).
 async fn stream_replay(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(id): Path<i64>,
     Json(mut r): Json<pm_service::StreamReplayRequest>,
@@ -1595,316 +1570,288 @@ async fn stream_replay(
         .into());
     }
     r.stream_id = id;
-    ok(st.service.stream_replay(&me.actor, r).await?)
+    ok(p.service.stream_replay(&me.actor, r).await?)
 }
 
-async fn ws_messages(State(st): State<AppState>, me: Me, Path(id): Path<i64>, Query(q): Query<WsQuery>) -> ApiResult {
-    ok(st.service.ws_messages(&me.actor, id, q.after_id, q.limit.unwrap_or(200), 1 << 20)?)
+async fn ws_messages(p: ProjectCtx, me: Me, Path(id): Path<i64>, Query(q): Query<WsQuery>) -> ApiResult {
+    ok(p.service.ws_messages(&me.actor, id, q.after_id, q.limit.unwrap_or(200), 1 << 20)?)
 }
 
-async fn model_key_set(State(st): State<AppState>, me: Me, Json(b): Json<KeyBody>) -> ApiResult {
-    ok(st.service.model_key_set(&me.actor, &b.name, &b.key)?)
+async fn model_key_set(p: ProjectCtx, me: Me, Json(b): Json<KeyBody>) -> ApiResult {
+    ok(p.service.model_key_set(&me.actor, &b.name, &b.key)?)
 }
 
-async fn model_key_remove(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    ok(st.service.model_key_remove(&me.actor, &name)?)
+async fn model_key_remove(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    ok(p.service.model_key_remove(&me.actor, &name)?)
 }
 
-async fn assistant_state(State(st): State<AppState>) -> ApiResult {
-    let config = st.service.assistant_config()?;
-    let ready = st.assistant.check(&config).map(|_| ()).map_err(|e| e.to_string()).err();
+async fn assistant_state(p: ProjectCtx) -> ApiResult {
+    let config = p.service.assistant_config()?;
+    let ready = p.assistant.check(&config).map(|_| ()).map_err(|e| e.to_string()).err();
     ok(json!({
         "config": config,
         "local": pm_assistant::is_local_url(&config.base_url),
-        "cloud_models_allowed": st.service.cloud_models_allowed(),
+        "cloud_models_allowed": p.service.cloud_models_allowed(),
         "problem": ready,
-        "acts_as": st.assistant.actor().id(),
-        "key": st.service.model_key_status(&config.api_key_env),
-        "chats": st.service.chat_list(50)?,
+        "acts_as": p.assistant.actor().id(),
+        "key": p.service.model_key_status(&config.api_key_env),
+        "chats": p.service.chat_list(50)?,
     }))
 }
 
-async fn assistant_config(
-    State(st): State<AppState>,
-    me: Me,
-    Json(cfg): Json<pm_service::AssistantConfig>,
-) -> ApiResult {
-    ok(st.service.assistant_config_set(&me.actor, cfg)?)
+async fn assistant_config(p: ProjectCtx, me: Me, Json(cfg): Json<pm_service::AssistantConfig>) -> ApiResult {
+    ok(p.service.assistant_config_set(&me.actor, cfg)?)
 }
 
 /// Models the server in `cfg` offers (the form's values, before saving).
-async fn assistant_models(State(st): State<AppState>, Json(cfg): Json<pm_service::AssistantConfig>) -> ApiResult {
-    ok(serde_json::json!({ "models": st.assistant.list_models(&cfg).await? }))
+async fn assistant_models(p: ProjectCtx, Json(cfg): Json<pm_service::AssistantConfig>) -> ApiResult {
+    ok(serde_json::json!({ "models": p.assistant.list_models(&cfg).await? }))
 }
 
-async fn finding_explain(
-    State(st): State<AppState>,
-    me: Me,
-    Path(id): Path<i64>,
-    Json(b): Json<ExplainBody>,
-) -> ApiResult {
-    let md = st.assistant.explain_finding(&me.actor, id, b.framework.as_deref()).await?;
+async fn finding_explain(p: ProjectCtx, me: Me, Path(id): Path<i64>, Json(b): Json<ExplainBody>) -> ApiResult {
+    let md = p.assistant.explain_finding(&me.actor, id, b.framework.as_deref()).await?;
     ok(serde_json::json!({ "explanation": md }))
 }
 
-async fn assistant_chat(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    ok(st.service.chat_get(id)?)
+async fn assistant_chat(p: ProjectCtx, Path(id): Path<i64>) -> ApiResult {
+    ok(p.service.chat_get(id)?)
 }
 
-async fn assistant_send(State(st): State<AppState>, Json(b): Json<SendBody>) -> ApiResult {
+async fn assistant_send(p: ProjectCtx, Json(b): Json<SendBody>) -> ApiResult {
     if b.text.trim().is_empty() {
         return Err(ServiceError::Invalid("write a message".into()).into());
     }
-    ok(st.assistant.send(b.chat_id, &b.text).await?)
+    ok(p.assistant.send(b.chat_id, &b.text).await?)
 }
 
-async fn ai_scan_start(State(st): State<AppState>, me: Me, Json(req): Json<pm_service::AiScanRequest>) -> ApiResult {
-    ok(st.assistant.start_ai_scan(&me.actor, req)?)
+async fn ai_scan_start(p: ProjectCtx, me: Me, Json(req): Json<pm_service::AiScanRequest>) -> ApiResult {
+    ok(p.assistant.start_ai_scan(&me.actor, req)?)
 }
 
-async fn ai_scan_list(State(st): State<AppState>, me: Me) -> ApiResult {
-    shown(&st, &me, st.service.ai_scan_list(50)?)
+async fn ai_scan_list(p: ProjectCtx, me: Me) -> ApiResult {
+    shown(&p, &me, p.service.ai_scan_list(50)?)
 }
 
-async fn ai_scan_get(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    shown(&st, &me, st.service.ai_scan_get(id)?)
+async fn ai_scan_get(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    shown(&p, &me, p.service.ai_scan_get(id)?)
 }
 
-async fn ai_scan_stop(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    ok(st.service.ai_scan_stop(&me.actor, id)?)
+async fn ai_scan_stop(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    ok(p.service.ai_scan_stop(&me.actor, id)?)
 }
 
-async fn ai_scan_message(
-    State(st): State<AppState>,
-    me: Me,
-    Path(id): Path<i64>,
-    Json(b): Json<AiScanMessage>,
-) -> ApiResult {
-    ok(st.service.ai_scan_message(&me.actor, id, &b.text)?)
+async fn ai_scan_message(p: ProjectCtx, me: Me, Path(id): Path<i64>, Json(b): Json<AiScanMessage>) -> ApiResult {
+    ok(p.service.ai_scan_message(&me.actor, id, &b.text)?)
 }
 
-async fn attack_paths(State(st): State<AppState>, me: Me, Query(q): Query<ScanQuery>) -> ApiResult {
-    shown(&st, &me, st.service.attack_path_list(q.scan)?)
+async fn attack_paths(p: ProjectCtx, me: Me, Query(q): Query<ScanQuery>) -> ApiResult {
+    shown(&p, &me, p.service.attack_path_list(q.scan)?)
 }
 
-async fn attack_path_create(State(st): State<AppState>, me: Me, Json(p): Json<pm_service::NewAttackPath>) -> ApiResult {
-    ok(st.service.attack_path_create(&me.actor, p)?)
+async fn attack_path_create(p: ProjectCtx, me: Me, Json(path): Json<pm_service::NewAttackPath>) -> ApiResult {
+    ok(p.service.attack_path_create(&me.actor, path)?)
 }
 
-async fn attack_path_delete(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    st.service.attack_path_delete(&me.actor, id)?;
+async fn attack_path_delete(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    p.service.attack_path_delete(&me.actor, id)?;
     ok(serde_json::json!({ "deleted": id }))
 }
 
-async fn attack_graph(State(st): State<AppState>, me: Me, Query(q): Query<ScanQuery>) -> ApiResult {
-    shown(&st, &me, st.service.attack_graph(q.scan)?)
+async fn attack_graph(p: ProjectCtx, me: Me, Query(q): Query<ScanQuery>) -> ApiResult {
+    shown(&p, &me, p.service.attack_graph(q.scan)?)
 }
 
 /// The system prompt a scan would get (with the default target).
-async fn ai_scan_prompt(State(st): State<AppState>) -> ApiResult {
-    let target = st.service.policy().roe().include.first().map(|p| p.text.clone()).unwrap_or_default();
-    ok(json!({ "target": target, "prompt": st.service.ai_scan_prompt(&target, "")? }))
+async fn ai_scan_prompt(p: ProjectCtx) -> ApiResult {
+    let target = p.service.policy().roe().include.first().map(|p| p.text.clone()).unwrap_or_default();
+    ok(json!({ "target": target, "prompt": p.service.ai_scan_prompt(&target, "")? }))
 }
 
-async fn network_get(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.network_get()?)
+async fn network_get(p: ProjectCtx) -> ApiResult {
+    ok(p.service.network_get()?)
 }
 
-async fn network_resolve(State(st): State<AppState>, Json(b): Json<UpstreamResolveRequest>) -> ApiResult {
-    ok(st.service.network_resolve(&b)?)
+async fn network_resolve(p: ProjectCtx, Json(b): Json<UpstreamResolveRequest>) -> ApiResult {
+    ok(p.service.network_resolve(&b)?)
 }
 
-async fn network_put(
-    State(st): State<AppState>,
-    me: Me,
-    Json(cfg): Json<pm_service::pm_replay::NetConfig>,
-) -> ApiResult {
-    ok(st.service.network_set(&me.actor, cfg)?)
+async fn network_put(p: ProjectCtx, me: Me, Json(cfg): Json<pm_service::pm_replay::NetConfig>) -> ApiResult {
+    ok(p.service.network_set(&me.actor, cfg)?)
 }
 
-async fn recording_get(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.recording_get()?)
+async fn recording_get(p: ProjectCtx) -> ApiResult {
+    ok(p.service.recording_get()?)
 }
 
-async fn recording_put(State(st): State<AppState>, me: Me, Json(r): Json<pm_service::RecordingSettings>) -> ApiResult {
-    ok(st.service.recording_set(&me.actor, r)?)
+async fn recording_put(p: ProjectCtx, me: Me, Json(r): Json<pm_service::RecordingSettings>) -> ApiResult {
+    ok(p.service.recording_set(&me.actor, r)?)
 }
 
-async fn devices_get(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.devices_list()?)
+async fn devices_get(p: ProjectCtx) -> ApiResult {
+    ok(p.service.devices_list()?)
 }
 
 async fn device_put(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(addr): Path<String>,
     Json(b): Json<pm_service::api_types::DeviceNameBody>,
 ) -> ApiResult {
-    ok(st.service.device_set_name(&me.actor, &addr, &b.name)?)
+    ok(p.service.device_set_name(&me.actor, &addr, &b.name)?)
 }
 
-async fn device_delete(State(st): State<AppState>, me: Me, Path(addr): Path<String>) -> ApiResult {
-    st.service.device_remove_name(&me.actor, &addr)?;
+async fn device_delete(p: ProjectCtx, me: Me, Path(addr): Path<String>) -> ApiResult {
+    p.service.device_remove_name(&me.actor, &addr)?;
     ok(json!({ "deleted": addr }))
 }
 
-async fn session_get(State(st): State<AppState>, me: Me) -> ApiResult {
-    ok(st.service.session_get(&me.actor)?)
+async fn session_get(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(p.service.session_get(&me.actor)?)
 }
 
-async fn session_put(State(st): State<AppState>, me: Me, Json(cfg): Json<pm_service::SessionConfig>) -> ApiResult {
-    ok(st.service.session_set(&me.actor, cfg)?)
+async fn session_put(p: ProjectCtx, me: Me, Json(cfg): Json<pm_service::SessionConfig>) -> ApiResult {
+    ok(p.service.session_set(&me.actor, cfg)?)
 }
 
-async fn session_jar(State(st): State<AppState>, me: Me) -> ApiResult {
-    ok(json!({ "cookies": st.service.session_jar(&me.actor)? }))
+async fn session_jar(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(json!({ "cookies": p.service.session_jar(&me.actor)? }))
 }
 
-async fn session_jar_clear(State(st): State<AppState>, me: Me) -> ApiResult {
-    st.service.session_jar_clear(&me.actor)?;
+async fn session_jar_clear(p: ProjectCtx, me: Me) -> ApiResult {
+    p.service.session_jar_clear(&me.actor)?;
     ok(json!({ "cleared": true }))
 }
 
-async fn workflows_list(State(st): State<AppState>, me: Me) -> ApiResult {
-    ok(st.service.workflow_list(&me.actor)?)
+async fn workflows_list(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(p.service.workflow_list(&me.actor)?)
 }
 
-async fn workflow_create(State(st): State<AppState>, me: Me, Json(w): Json<pm_service::WorkflowInput>) -> ApiResult {
-    ok(st.service.workflow_create(&me.actor, w)?)
+async fn workflow_create(p: ProjectCtx, me: Me, Json(w): Json<pm_service::WorkflowInput>) -> ApiResult {
+    ok(p.service.workflow_create(&me.actor, w)?)
 }
 
-async fn workflow_get(State(st): State<AppState>, me: Me, Path(id): Path<String>) -> ApiResult {
-    ok(st.service.workflow_get(&me.actor, &id)?)
+async fn workflow_get(p: ProjectCtx, me: Me, Path(id): Path<String>) -> ApiResult {
+    ok(p.service.workflow_get(&me.actor, &id)?)
 }
 
 async fn workflow_update(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(id): Path<String>,
     Json(w): Json<pm_service::WorkflowInput>,
 ) -> ApiResult {
-    ok(st.service.workflow_update(&me.actor, &id, w)?)
+    ok(p.service.workflow_update(&me.actor, &id, w)?)
 }
 
-async fn workflow_delete(State(st): State<AppState>, me: Me, Path(id): Path<String>) -> ApiResult {
-    st.service.workflow_delete(&me.actor, &id)?;
+async fn workflow_delete(p: ProjectCtx, me: Me, Path(id): Path<String>) -> ApiResult {
+    p.service.workflow_delete(&me.actor, &id)?;
     ok(json!({ "deleted": id }))
 }
 
 async fn workflow_trigger(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(id): Path<String>,
     Json(b): Json<WorkflowTriggerBody>,
 ) -> ApiResult {
-    ok(st.service.workflow_trigger_set(&me.actor, &id, b.enabled, b.max_per_minute)?)
+    ok(p.service.workflow_trigger_set(&me.actor, &id, b.enabled, b.max_per_minute)?)
 }
 
-async fn workflow_run(
-    State(st): State<AppState>,
-    me: Me,
-    Path(id): Path<String>,
-    Json(b): Json<WorkflowRunBody>,
-) -> ApiResult {
+async fn workflow_run(p: ProjectCtx, me: Me, Path(id): Path<String>, Json(b): Json<WorkflowRunBody>) -> ApiResult {
     let req = pm_service::WorkflowRunRequest { workflow: id, exchange_id: b.exchange_id, approval_id: b.approval_id };
-    ok(st.service.workflow_run(&me.actor, req).await?)
+    ok(p.service.workflow_run(&me.actor, req).await?)
 }
 
-async fn workflow_runs(State(st): State<AppState>, me: Me, Query(q): Query<WorkflowRunsQuery>) -> ApiResult {
-    ok(st.service.workflow_runs(&me.actor, q.workflow.as_deref(), q.limit.unwrap_or(50))?)
+async fn workflow_runs(p: ProjectCtx, me: Me, Query(q): Query<WorkflowRunsQuery>) -> ApiResult {
+    ok(p.service.workflow_runs(&me.actor, q.workflow.as_deref(), q.limit.unwrap_or(50))?)
 }
 
-async fn workflow_run_get(State(st): State<AppState>, me: Me, Path(id): Path<i64>) -> ApiResult {
-    ok(st.service.workflow_run_get(&me.actor, id)?)
+async fn workflow_run_get(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    ok(p.service.workflow_run_get(&me.actor, id)?)
 }
 
-async fn session_macro_run(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    ok(st.service.session_macro_run(&me.actor, &name).await?)
+async fn session_macro_run(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    ok(p.service.session_macro_run(&me.actor, &name).await?)
 }
 
-async fn listeners_get(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.listeners_get()?)
+async fn listeners_get(p: ProjectCtx) -> ApiResult {
+    ok(p.service.listeners_get()?)
 }
 
-async fn listeners_put(State(st): State<AppState>, me: Me, Json(b): Json<ListenersBody>) -> ApiResult {
-    ok(st.service.listeners_set(&me.actor, b.listeners)?)
+async fn listeners_put(p: ProjectCtx, me: Me, Json(b): Json<ListenersBody>) -> ApiResult {
+    ok(p.service.listeners_set(&me.actor, b.listeners)?)
 }
 
-async fn rules_presets(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.match_replace_presets())
+async fn rules_presets(p: ProjectCtx) -> ApiResult {
+    ok(p.service.match_replace_presets())
 }
 
-async fn rules_get(State(st): State<AppState>) -> ApiResult {
-    ok(json!({ "rules": st.service.match_replace_rules()? }))
+async fn rules_get(p: ProjectCtx) -> ApiResult {
+    ok(json!({ "rules": p.service.match_replace_rules()? }))
 }
 
-async fn rules_put(State(st): State<AppState>, me: Me, Json(b): Json<RulesBody>) -> ApiResult {
-    ok(json!({ "rules": st.service.set_match_replace_rules(&me.actor, b.rules)? }))
+async fn rules_put(p: ProjectCtx, me: Me, Json(b): Json<RulesBody>) -> ApiResult {
+    ok(json!({ "rules": p.service.set_match_replace_rules(&me.actor, b.rules)? }))
 }
 
-async fn intercept_forward_all(State(st): State<AppState>, me: Me) -> ApiResult {
-    ok(json!({ "forwarded": st.service.intercept_forward_all(&me.actor)? }))
+async fn intercept_forward_all(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(json!({ "forwarded": p.service.intercept_forward_all(&me.actor)? }))
 }
 
 /// Whether this installation trusts the project, and what is held back if not. Anyone who can call the API may read it.
-async fn project_trust(State(st): State<AppState>) -> ApiResult {
-    ok(st.service.trust_status()?)
+async fn project_trust(p: ProjectCtx) -> ApiResult {
+    ok(p.service.trust_status()?)
 }
 
 /// A person confirms the project's current settings. The API acts as the human who started it.
-async fn project_trust_confirm(State(st): State<AppState>, me: Me, Json(b): Json<TrustConfirmRequest>) -> ApiResult {
-    ok(st.service.trust_confirm(&me.actor, &b)?)
+async fn project_trust_confirm(p: ProjectCtx, me: Me, Json(b): Json<TrustConfirmRequest>) -> ApiResult {
+    ok(p.service.trust_confirm(&me.actor, &b)?)
 }
 
-async fn integrations_list(State(st): State<AppState>, me: Me) -> ApiResult {
-    ok(st.service.integration_list(&me.actor)?)
+async fn integrations_list(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(p.service.integration_list(&me.actor)?)
 }
 
-async fn integration_get(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    ok(st.service.integration_get(&me.actor, &name)?)
+async fn integration_get(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    ok(p.service.integration_get(&me.actor, &name)?)
 }
 
 async fn integration_put(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(name): Path<String>,
     Json(b): Json<IntegrationInput>,
 ) -> ApiResult {
-    ok(st.service.integration_set(&me.actor, &name, b)?)
+    ok(p.service.integration_set(&me.actor, &name, b)?)
 }
 
-async fn integration_delete(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    st.service.integration_delete(&me.actor, &name)?;
+async fn integration_delete(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    p.service.integration_delete(&me.actor, &name)?;
     ok(json!({ "deleted": name }))
 }
 
 async fn integration_enabled(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(name): Path<String>,
     Json(b): Json<IntegrationEnabledBody>,
 ) -> ApiResult {
-    ok(st.service.integration_enable(&me.actor, &name, b.enabled)?)
+    ok(p.service.integration_enable(&me.actor, &name, b.enabled)?)
 }
 
-async fn integration_test(State(st): State<AppState>, me: Me, Path(name): Path<String>) -> ApiResult {
-    ok(st.service.integration_test(&me.actor, &name).await?)
+async fn integration_test(p: ProjectCtx, me: Me, Path(name): Path<String>) -> ApiResult {
+    ok(p.service.integration_test(&me.actor, &name).await?)
 }
 
 async fn integration_deliveries(
-    State(st): State<AppState>,
+    p: ProjectCtx,
     me: Me,
     Path(name): Path<String>,
     Query(q): Query<DeliveriesQuery>,
 ) -> ApiResult {
-    ok(st.service.integration_deliveries(&me.actor, &name, q.limit.unwrap_or(50))?)
+    ok(p.service.integration_deliveries(&me.actor, &name, q.limit.unwrap_or(50))?)
 }
 
-async fn finding_issue(
-    State(st): State<AppState>,
-    me: Me,
-    Path(id): Path<i64>,
-    Json(b): Json<SendFindingBody>,
-) -> ApiResult {
-    ok(st.service.integration_send_finding(&me.actor, id, b).await?)
+async fn finding_issue(p: ProjectCtx, me: Me, Path(id): Path<i64>, Json(b): Json<SendFindingBody>) -> ApiResult {
+    ok(p.service.integration_send_finding(&me.actor, id, b).await?)
 }

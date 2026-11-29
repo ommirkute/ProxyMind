@@ -410,6 +410,35 @@ says `/`.
 In single-user mode these endpoints answer 404, except `GET /state`, which answers `{"server_mode": false, …}` so the UI
 knows which mode it is in.
 
+## Projects in the URL
+
+The project is part of the address (ADR-0023). A project's id is the `project_id` setting inside the project file (24 hex
+digits; `GET /api/v1/projects` lists the projects you belong to with their ids, role and name, and never opens one), and every
+project route has a canonical form `/api/v1/projects/{project_id}/<route>`:
+
+```bash
+curl -H "Authorization: Bearer $PROXYMIND_TOKEN" https://pm.example.com/api/v1/projects                   # [{"id": "…", "role": "tester", …}]
+curl -H "Authorization: Bearer $PROXYMIND_TOKEN" https://pm.example.com/api/v1/projects/ID/exchanges
+```
+
+- **The same operations.** `/api/v1/projects/{project_id}/exchanges` and `/api/v1/exchanges` are one route table (`docs/api/openapi.json`
+  lists each project operation under the canonical path, and the unprefixed path marked `deprecated`). The server serves one
+  project today, so the id is that project's.
+- **The legacy paths keep working** and answer exactly as before: a session means the server's project, a token means its own,
+  and a signed-in person who is not a member still gets `403 not_a_member`. Every answer to a legacy project path now carries
+  `Deprecation: true` and `Link: </api/v1/projects/ID/<route>>; rel="successor-version"`; they are removed only by a later
+  major version. The web UI still uses them (it moves in a later step). Account and sign-in routes (`/api/v1/auth/...`) and the
+  project list have no prefixed form. In single-user mode (`proxymind ui`, the desktop app) the prefixed paths work too, with the
+  project's own id and no deprecation headers.
+- **One answer for a project you cannot address.** A malformed id, an id that names nothing, a project this server does not
+  serve, and a project you are not a member of all answer the same `404 {"code": "project_not_found"}`: same body, same headers,
+  decided before anything is opened, so the answer does not say which it was. An unauthenticated request is `401` first.
+- **A token belongs to one project.** At another project's path it gets that same 404; a token made for a project this server
+  does not serve is simply not valid here (`401`, as for a token that never existed).
+- **Members, tokens, MCP and events** are project routes: `/api/v1/projects/{project_id}/auth/members` (the member routes keep their
+  `/auth/` name), `/tokens`, `/mcp` and `/events` (an event stream carries only its project's events and re-checks your
+  membership of *that* project every two seconds).
+
 ## Tokens, login and the MCP bridge
 
 Agents, CI jobs and plugins use **`pm3_` tokens**, one credential per actor, owned by a person. A token is
@@ -442,12 +471,14 @@ proxymind token list   --server-home ~/.proxymind/server --user alice     # --al
 proxymind token revoke --server-home ~/.proxymind/server t_0123456789abcdef
 ```
 
-(The security log records `local_console` as the actor of those.) Away from the host, use the UI or the API.
+(The security log records `local_console` as the actor of those.) Away from the host, use the UI or the API. A token belongs
+to exactly one project (the one it was made in).
 
 **Using a token.** `Authorization: Bearer pm3_…`, and nowhere else (not a query string, not a cookie):
 
 ```bash
 curl -H "Authorization: Bearer $PROXYMIND_TOKEN" https://pm.example.com/api/v1/status      # {"you_are": "agent:claude", …}
+curl -H "Authorization: Bearer $PROXYMIND_TOKEN" https://pm.example.com/api/v1/projects/ID/status    # the same, addressed
 ```
 
 `proxymind login` checks a server and saves what is needed to use it:
@@ -464,7 +495,18 @@ ProxyMind (a private CA needs `--pin`); with it the server's public key must has
 A wrong pin fails with both pins named, is never retried with weaker checks and saves nothing. Run again without `--pin` it
 keeps using the saved pin; `proxymind logout URL` forgets a server. `http://` works for loopback addresses only.
 
-**MCP for agents.** `POST /api/v1/mcp` takes one JSON-RPC message (or a batch) and runs the same tools as `proxymind mcp`
+`servers.json` is keyed by (server, project): `proxymind login URL --project ID` saves the token for that project (the server
+is asked which projects the token reaches and the login fails, saving nothing, when `ID` is not one of them); without
+`--project` the token's own project is looked up and saved with it. Several projects on one server are several entries, each
+with its own token. A lookup by address alone (`proxymind mcp --server URL`, `proxymind logout URL`) with several entries asks
+for `--project ID` rather than guessing (`logout` without it forgets them all). Entries saved before projects were addressable
+(no id) keep working: the token carries the project. `--project` is ProxyMind's global option, which for local commands names the
+project *file*; with `login`, `logout` and `mcp --server` it is the project's id on the server (24 hex digits), and a file path
+given there (as in `proxymind -p file.pmproj mcp --server URL`, which always worked) is ignored, since these commands read no
+project file; anything else that is not an id is an error.
+
+**MCP for agents.** `POST /api/v1/projects/{project_id}/mcp` (`POST /api/v1/mcp` is the legacy address of the same endpoint:
+the token's own project) takes one JSON-RPC message (or a batch) and runs the same tools as `proxymind mcp`
 under the token's actor, through the same service and gate: scope, tiers, approvals, redaction and untrusted-content tagging
 are unchanged, and an agent's pending approvals are decided by people in the UI or `proxymind approvals`. The bridge makes it a
 stdio server for any MCP client:
@@ -472,8 +514,15 @@ stdio server for any MCP client:
 ```bash
 proxymind mcp --server https://pm.example.com                      # uses the pin and token `proxymind login` saved
 proxymind mcp --server https://pm.example.com --token-env PROXYMIND_TOKEN
-claude mcp add proxymind -- proxymind mcp --server https://pm.example.com
+proxymind mcp --server https://pm.example.com --project ID         # which project, when several are saved
+claude mcp add proxymind -- proxymind mcp --server https://pm.example.com --project ID
 ```
+
+There is one endpoint per project and no project argument on a tool: an agent is bound to one project by its credential, and
+the tools cannot name another one (a model, including one steered by text from a target, never chooses the project).
+`--project` must be the token's own project; the bridge exits with a message naming the project the token does belong to when
+it is not, and posts to `/api/v1/projects/ID/mcp`. Against a server older than project addressing the bridge uses the legacy
+address, and `--project` is an error there.
 
 It checks the server and the token first and exits with the reason on a bad certificate, a wrong pin or a refused token; later
 a revoked token turns each call into a JSON-RPC error, and a certificate or pin failure ends the bridge. The actor is the

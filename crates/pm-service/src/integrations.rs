@@ -571,19 +571,7 @@ impl Service {
     /// A random id for this project, kept in the project file; secrets and trust are filed under it. The project
     /// server (ADR-0022) files memberships under it too: it survives renaming or moving the file.
     pub fn project_id(&self) -> Result<String> {
-        self.store
-            .write(|db| -> anyhow::Result<String> {
-                if let Some(id) = db.get_setting("project_id")?.filter(|s| !s.is_empty()) {
-                    return Ok(id);
-                }
-                let mut b = [0u8; 12];
-                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b)
-                    .map_err(|_| anyhow::anyhow!("no randomness"))?;
-                let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
-                db.set_setting("project_id", &id)?;
-                Ok(id)
-            })
-            .map_err(Into::into)
+        Ok(self.project_id.clone())
     }
 
     fn home_file(&self, name: &str) -> Option<PathBuf> {

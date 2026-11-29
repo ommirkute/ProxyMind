@@ -74,11 +74,31 @@ pub struct Principal {
     /// lower for a token (its ceiling) and for every non-person (capped at tester); this is what says whose work an
     /// action was, for the approval rules. `None` in single-user mode.
     pub account_role: Option<Role>,
+    /// The project this principal was authorized for (its id), when it was authorized for one: the API's guard sets it
+    /// from the project the request addressed, after the membership on that project was checked. [`Service::require`]
+    /// refuses a principal whose project is not the service's (ADR-0023), so a handler that was given the wrong
+    /// `Service` fails closed. `None`: not bound to a project (single-user mode, the CLI, background work).
+    pub project: Option<String>,
 }
 
 impl Principal {
     pub fn new(actor: Actor, role: Role) -> Self {
-        Self { actor, role, user_id: None, token_id: None, session_id: None, client_addr: None, account_role: None }
+        Self {
+            actor,
+            role,
+            user_id: None,
+            token_id: None,
+            session_id: None,
+            client_addr: None,
+            account_role: None,
+            project: None,
+        }
+    }
+
+    /// The same principal, authorized for project `id`.
+    pub fn with_project(mut self, id: impl Into<String>) -> Self {
+        self.project = Some(id.into());
+        self
     }
 
     /// The same principal, seen from this address.
@@ -101,7 +121,7 @@ impl Principal {
             principal_kind: Some(kind.into()),
             user_id: self.user_id.clone(),
             token_id: self.token_id.clone(),
-            project_id: None,
+            project_id: self.project.clone(),
             session_id: self.session_id.clone(),
             client_addr: self.client_addr.clone(),
         }
@@ -696,6 +716,14 @@ impl Service {
     }
 
     pub fn require_with(&self, principal: &Principal, perm: Perm, denial: Denial) -> Result<()> {
+        // The second line of ADR-0023: a principal authorized for another project is refused here, whatever its role.
+        if let Some(project) = &principal.project
+            && *project != self.project_id
+        {
+            return Err(ServiceError::Forbidden(
+                "access denied: this principal was authorized for a different project".to_string(),
+            ));
+        }
         if principal.allows(perm) {
             return Ok(());
         }

@@ -29,12 +29,13 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use pm_accounts::{AccountError, Accounts, Clock, Membership, SessionInfo, TokenAuth, User};
-use pm_service::Service;
 use pm_service::access::{Principal, Role};
 use pm_service::pm_policy::{Actor, Tier};
 use serde_json::json;
 
+use crate::AppState;
 use crate::listen::{ListenPlan, TlsKind, normalise_origin};
+use crate::project::{self, Addressing, ProjectCtx};
 
 /// A sign-in younger than this counts as "fresh" for sensitive actions (ADR-0022).
 pub const FRESH_LOGIN: Duration = Duration::from_secs(600);
@@ -44,6 +45,12 @@ pub const FRESH_LOGIN: Duration = Duration::from_secs(600);
 const TOUCH_EVERY: i64 = 30;
 
 pub(crate) const API_PREFIX: &str = "/api/v1/auth";
+
+/// Is `path` one of the account endpoints (`/api/v1/auth` or below it)? Not `/api/v1/authz/...`, whose name only starts
+/// the same way (a prefix test without the boundary let a member of nothing past the membership check there).
+pub(crate) fn is_account_path(path: &str) -> bool {
+    path.strip_prefix(API_PREFIX).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
 
 /// Everything server mode needs besides the service.
 pub struct ServerMode {
@@ -224,6 +231,9 @@ pub struct Me {
     /// The `pm3_` token the request came with, when it came with one. The actor above is then the token's
     /// (`agent:<name>`), never anything the client said.
     pub token: Option<Arc<TokenContext>>,
+    /// The project this request was authorized for (its id), set by the guard once the project the URL names was
+    /// resolved and the membership on it checked. The principal carries it to `Service::require` (ADR-0023).
+    pub project: Option<String>,
 }
 
 /// What a request authenticated by a `pm3_` token knows about it. No secret.
@@ -266,12 +276,12 @@ pub(crate) fn access_role(r: pm_accounts::Role) -> Role {
 
 impl Me {
     pub(crate) fn single_user(actor: Actor) -> Self {
-        Self { actor, auth: None, addr: None, token: None }
+        Self { actor, auth: None, addr: None, token: None, project: None }
     }
 
     /// A request made with a token: the actor is the token's, and the policy gate enforces its tier cap.
     pub(crate) fn with_token(actor: Actor, token: TokenContext, addr: Option<String>) -> Self {
-        Self { actor, auth: None, addr, token: Some(Arc::new(token)) }
+        Self { actor, auth: None, addr, token: Some(Arc::new(token)), project: None }
     }
 
     /// The role this request acts with: a token's effective role, a signed-in member's role on the project, and in
@@ -302,6 +312,7 @@ impl Me {
             p.account_role = t.owner_role;
         }
         p.client_addr = self.addr.clone();
+        p.project = self.project.clone();
         p
     }
 }
@@ -546,17 +557,32 @@ fn deny(status: StatusCode, code: &'static str, msg: &str) -> Response {
     (status, Json(json!({ "error": msg, "code": code }))).into_response()
 }
 
-pub(crate) async fn server_guard(sm: Arc<ServerMode>, service: Arc<Service>, req: Request, next: Next) -> Response {
+pub(crate) async fn server_guard(sm: Arc<ServerMode>, st: AppState, req: Request, next: Next) -> Response {
     let conn = sm.conn_info(&req);
     let https = conn.https;
-    let mut resp = gate(&sm, &service, conn, req, next).await;
+    // A request for a project route in the legacy form is answered as before and marked deprecated (ADR-0023).
+    let legacy = req.uri().path().starts_with("/api/v1/")
+        && matches!(project::addressing(req.uri().path()), Addressing::Legacy)
+        && !project::is_server_path(req.uri().path());
+    let successor = legacy.then(|| {
+        let tail = req.uri().path().strip_prefix("/api/v1").unwrap_or_default();
+        let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+        format!("</api/v1/projects/{}{tail}{query}>; rel=\"successor-version\"", sm.project_id)
+    });
+    let mut resp = gate(&sm, &st, conn, req, next).await;
+    if let Some(link) = successor {
+        resp.headers_mut().insert("deprecation", HeaderValue::from_static("true"));
+        if let Ok(v) = HeaderValue::from_str(&link) {
+            resp.headers_mut().insert(header::LINK, v);
+        }
+    }
     if sm.plan.hsts && https {
         resp.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     }
     resp
 }
 
-async fn gate(sm: &Arc<ServerMode>, service: &Service, conn: ConnInfo, mut req: Request, next: Next) -> Response {
+async fn gate(sm: &Arc<ServerMode>, st: &AppState, conn: ConnInfo, mut req: Request, next: Next) -> Response {
     if !unify_host(&mut req) || !host_allowed(req.headers(), &sm.plan.allowed_hosts) {
         return deny(
             StatusCode::FORBIDDEN,
@@ -564,14 +590,24 @@ async fn gate(sm: &Arc<ServerMode>, service: &Service, conn: ConnInfo, mut req: 
             "ProxyMind only answers requests addressed to this server's configured host names",
         );
     }
-    let path = req.uri().path().to_string();
+    let original = req.uri().path().to_string();
+    // `/api/v1/projects/{id}/<route>`: `path` is the route as the unprefixed path every check below reads, and `seg`
+    // the id as written. The request is rewritten to the unprefixed route once the caller is known (`project_scope`).
+    let (seg, path) = match project::addressing(&original) {
+        Addressing::Legacy => (None, original.clone()),
+        Addressing::Prefixed { seg, rest } => (Some(seg.to_string()), rest),
+    };
     // The single-user launch link carries the install token; server mode has no such door.
     if path == "/auth" {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if !path.starts_with("/api/") {
+    if !original.starts_with("/api/") {
         req.extensions_mut().insert(conn);
         return run_next(req, next, false).await;
+    }
+    // A server-scoped route has no project in its path: under a project prefix it is simply not a route.
+    if seg.is_some() && project::is_server_path(&path) {
+        return run_next_response(project::no_such_route());
     }
     // A request with a `pm3_` bearer token and no session cookie has no ambient credential, so there is nothing for a
     // cross-site page to ride on and the browser-only layers (Origin, `X-ProxyMind`) do not apply: a plain
@@ -609,6 +645,7 @@ async fn gate(sm: &Arc<ServerMode>, service: &Service, conn: ConnInfo, mut req: 
     }
     let public = is_public(req.method(), &path);
     let headers = req.headers().clone();
+    let prefixed = seg.as_deref();
     req.extensions_mut().insert(conn.clone());
     if public {
         return run_next(req, next, true).await;
@@ -621,11 +658,15 @@ async fn gate(sm: &Arc<ServerMode>, service: &Service, conn: ConnInfo, mut req: 
                 r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
                 return r;
             };
+            // The project first: a token that addresses another project is told the one 404, whatever it asks for.
+            let Some(ctx) = project_scope(sm, st, &mut req, prefixed, &path, true) else {
+                return run_next_response(project::not_found());
+            };
             if let Err(r) = token_restrictions(&me, req.method(), &path) {
                 return *r;
             }
-            service.policy().set_tier_cap(&me.actor, me.token.as_ref().and_then(|t| t.tier_cap));
-            return run_as(service, me, req, next).await;
+            st.service.policy().set_tier_cap(&me.actor, me.token.as_ref().and_then(|t| t.tier_cap));
+            return run_as(ctx, me, req, next).await;
         }
         return deny(StatusCode::UNAUTHORIZED, "unauthenticated", "not signed in");
     };
@@ -663,7 +704,14 @@ async fn gate(sm: &Arc<ServerMode>, service: &Service, conn: ConnInfo, mut req: 
             "this server requires a passkey: add one on the Account page before using anything else",
         );
     }
-    if role.is_none() && !path.starts_with(API_PREFIX) {
+    // A project route is for members. Prefixed, a caller who is not one (or who names another project, or none that
+    // exists) gets the one 404 of `project::not_found`, decided here for all three at the same point, without opening or
+    // touching anything; legacy keeps the 403. The account endpoints and the project list answer for themselves.
+    if prefixed.is_some() {
+        if role.is_none() || project_scope(sm, st, &mut req, prefixed, &path, role.is_some()).is_none() {
+            return run_next_response(project::not_found());
+        }
+    } else if role.is_none() && !is_account_path(&path) && path != project::PROJECTS {
         return deny(StatusCode::FORBIDDEN, "not_a_member", "you are not a member of this project");
     }
     let me = Me {
@@ -671,18 +719,48 @@ async fn gate(sm: &Arc<ServerMode>, service: &Service, conn: ConnInfo, mut req: 
         addr: conn.client_ip.map(|i| i.to_string()),
         auth: Some(Arc::new(AuthContext { user, session, session_id, role, passkeys, passkey_required })),
         token: None,
+        project: None,
     };
-    run_as(service, me, req, next).await
+    let ctx = ProjectCtx::of(&sm.project_id, st);
+    run_as(ctx, me, req, next).await
+}
+
+/// A response that went through the same tail as every API answer (`Cache-Control: no-store`).
+fn run_next_response(mut resp: Response) -> Response {
+    resp.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Resolves the project a prefixed request names against the one served project and rewrites the request to the
+/// unprefixed route. `None`: the id is malformed or is not this server's project, or `member` is false: the caller
+/// answers the uniform 404. Legacy requests (no id) resolve to the served project.
+fn project_scope(
+    sm: &Arc<ServerMode>,
+    st: &AppState,
+    req: &mut Request,
+    prefixed: Option<&str>,
+    rest: &str,
+    member: bool,
+) -> Option<ProjectCtx> {
+    if let Some(seg) = prefixed
+        && (!member || !project::valid_id(seg) || seg != sm.project_id || !project::rewrite(req, rest))
+    {
+        return None;
+    }
+    Some(ProjectCtx::of(&sm.project_id, st))
 }
 
 /// Runs the rest of the stack for an authenticated request: the principal is registered with the service (so the role
 /// read from `server.db` just now is the one every `require` of this and later work sees: a demotion takes effect on
 /// the next request) and put in scope for the audit writer (so every audit record of this request names the account,
 /// session or token and address of exactly this request).
-pub(crate) async fn run_as(service: &Service, me: Me, mut req: Request, next: Next) -> Response {
+pub(crate) async fn run_as(ctx: ProjectCtx, mut me: Me, mut req: Request, next: Next) -> Response {
+    me.project = Some(ctx.id.to_string());
     let principal = me.principal();
-    service.register_principal(&principal);
+    ctx.service.register_principal(&principal);
     req.extensions_mut().insert(me);
+    let service = ctx.service.clone();
+    req.extensions_mut().insert(ctx);
     service.in_request(principal, run_next(req, next, true)).await
 }
 
@@ -690,7 +768,8 @@ pub(crate) async fn run_as(service: &Service, me: Me, mut req: Request, next: Ne
 /// `None` when the session ended or expired, the token was revoked or expired, the account was disabled or the member
 /// was removed. Read from `server.db` each time, so a revocation or a demotion reaches a stream that is already open.
 pub(crate) async fn still_valid(sm: &Arc<ServerMode>, me: &Me) -> Option<Role> {
-    let project = sm.project_id.clone();
+    // The project the stream was opened on, never another one.
+    let project = me.project.clone().unwrap_or_else(|| sm.project_id.clone());
     let now = sm.clock.now();
     if let Some(c) = &me.auth {
         let sid = c.session_id().to_string();
@@ -730,7 +809,7 @@ pub(crate) async fn still_valid(sm: &Arc<ServerMode>, me: &Me) -> Option<Role> {
 /// What a token may not do whatever its ceiling: use the account endpoints (sessions, passwords, invites, users are for
 /// a person who signed in), and, with the effective role `viewer`, anything but reads.
 pub(crate) fn token_restrictions(me: &Me, method: &Method, path: &str) -> Result<(), Box<Response>> {
-    if path.starts_with(API_PREFIX) && path != STATE {
+    if is_account_path(path) && path != STATE {
         return Err(Box::new(deny(
             StatusCode::FORBIDDEN,
             "token_not_allowed",
@@ -804,6 +883,17 @@ mod tests {
         let long = format!("/{}", "a".repeat(3000));
         assert_eq!(safe_next(Some(&long)), "/");
         assert_eq!(safe_next(Some("  /padded  ")), "/padded");
+    }
+
+    #[test]
+    fn account_paths_have_a_boundary() {
+        for p in ["/api/v1/auth", "/api/v1/auth/state", "/api/v1/auth/members"] {
+            assert!(is_account_path(p), "{p}");
+        }
+        for p in ["/api/v1/authz/check", "/api/v1/authz/results", "/api/v1/authx", "/api/v1/status", "/api/v1/projects"]
+        {
+            assert!(!is_account_path(p), "{p}");
+        }
     }
 
     #[test]

@@ -3306,6 +3306,20 @@ class ProbesQuery(TypedDict, total=False):
     limit: _t.Optional[int]
 
 
+class ProjectView(TypedDict):
+    """What `GET /projects` says about a project."""
+    # The project the legacy `/api/v1/<route>` form answers for.
+    default: bool
+    # The id to use in `/api/v1/projects/{project_id}/...`.
+    id: str
+    # The engagement's name, or the file's name.
+    name: str
+    # The caller's role on it: `owner`, `tester` or `viewer`.
+    role: str
+    # `active` (the only state this server has until projects have a lifecycle).
+    state: str
+
+
 class _ProofRequestRequired(TypedDict):
     # differential_authz, timing, oast, reflection, sql_error,
     # boolean_injection, path_traversal, expression or marker

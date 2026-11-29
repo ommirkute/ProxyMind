@@ -29,6 +29,7 @@ struct Server {
     port: u16,
     session: String,
     svc: Arc<Service>,
+    project: String,
 }
 
 impl Server {
@@ -63,7 +64,7 @@ impl Server {
             extra_hosts: &[],
         })
         .unwrap();
-        let sm = ServerMode::new(accounts, clock as Arc<dyn Clock>, project, plan);
+        let sm = ServerMode::new(accounts, clock as Arc<dyn Clock>, project.clone(), plan);
         let state = AppState::new(
             svc.clone(),
             Actor::parse("human:unused").unwrap(),
@@ -73,7 +74,7 @@ impl Server {
         .unwrap()
         .with_server_mode(sm);
         tokio::spawn(async move { serve_app(listener, pm_api::router(state), None).await.unwrap() });
-        Self { port, session, svc }
+        Self { port, session, svc, project }
     }
 
     /// One request with exactly these extra headers; returns the status and the body.
@@ -92,7 +93,7 @@ impl Server {
         req.push_str(body);
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
         s.write_all(req.as_bytes()).await.unwrap();
-        let events = path.starts_with("/api/v1/events");
+        let events = path.ends_with("/events") || path.contains("/events?");
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let read = async {
@@ -134,6 +135,17 @@ fn concrete(path: &str, id_is_string: bool) -> String {
         .join("/")
 }
 
+/// The paths a route is served at: the legacy one, and for a project route the canonical one (ADR-0023). The layers
+/// run in the guard, before the project is resolved, so both forms must refuse alike.
+fn forms(project: &str, op: &pm_api::contracts::Operation) -> Vec<String> {
+    let legacy = concrete(&op.path, op.id_is_string);
+    let mut out = vec![legacy.clone()];
+    if op.scope == pm_api::Scope::Project {
+        out.push(format!("/api/v1/projects/{project}{}", legacy.strip_prefix("/api/v1").unwrap()));
+    }
+    out
+}
+
 fn is_csrf(status: u16, body: &str) -> bool {
     status == 403 && body.contains("\"code\":\"csrf\"")
 }
@@ -149,58 +161,62 @@ async fn every_state_changing_route_refuses_a_request_without_the_csrf_layers() 
         if method == "GET" {
             continue;
         }
-        let path = concrete(&op.path, op.id_is_string);
-        for with_cookie in [true, false] {
-            let mut base: Vec<(&str, String)> = Vec::new();
-            if with_cookie {
-                base.push(("Cookie", cookie.clone()));
-            }
-            let x = ("X-ProxyMind", "1".to_string());
-            let good_origin = ("Origin", origin.clone());
-            let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
-                ("no X-ProxyMind", vec![good_origin.clone()]),
-                ("X-ProxyMind: 0", vec![("X-ProxyMind", "0".into()), good_origin.clone()]),
-                ("no Origin and no Sec-Fetch-Site", vec![x.clone()]),
-                ("another site's Origin", vec![x.clone(), ("Origin", "http://evil.example".into())]),
-                (
-                    "the right host on another scheme",
-                    vec![x.clone(), ("Origin", format!("https://127.0.0.1:{}", server.port))],
-                ),
-                ("the right host on another port", vec![x.clone(), ("Origin", "http://127.0.0.1:1".into())]),
-                ("Origin null", vec![x.clone(), ("Origin", "null".into())]),
-                (
-                    "Sec-Fetch-Site: cross-site",
-                    vec![x.clone(), good_origin.clone(), ("Sec-Fetch-Site", "cross-site".into())],
-                ),
-                (
-                    "Sec-Fetch-Site: same-site",
-                    vec![x.clone(), good_origin.clone(), ("Sec-Fetch-Site", "same-site".into())],
-                ),
-                ("Sec-Fetch-Site: none", vec![x.clone(), good_origin.clone(), ("Sec-Fetch-Site", "none".into())]),
-                ("Sec-Fetch-Site: cross-site without Origin", vec![x.clone(), ("Sec-Fetch-Site", "cross-site".into())]),
-            ];
-            for (what, extra) in cases {
+        for path in forms(&server.project, &op) {
+            for with_cookie in [true, false] {
+                let mut base: Vec<(&str, String)> = Vec::new();
+                if with_cookie {
+                    base.push(("Cookie", cookie.clone()));
+                }
+                let x = ("X-ProxyMind", "1".to_string());
+                let good_origin = ("Origin", origin.clone());
+                let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+                    ("no X-ProxyMind", vec![good_origin.clone()]),
+                    ("X-ProxyMind: 0", vec![("X-ProxyMind", "0".into()), good_origin.clone()]),
+                    ("no Origin and no Sec-Fetch-Site", vec![x.clone()]),
+                    ("another site's Origin", vec![x.clone(), ("Origin", "http://evil.example".into())]),
+                    (
+                        "the right host on another scheme",
+                        vec![x.clone(), ("Origin", format!("https://127.0.0.1:{}", server.port))],
+                    ),
+                    ("the right host on another port", vec![x.clone(), ("Origin", "http://127.0.0.1:1".into())]),
+                    ("Origin null", vec![x.clone(), ("Origin", "null".into())]),
+                    (
+                        "Sec-Fetch-Site: cross-site",
+                        vec![x.clone(), good_origin.clone(), ("Sec-Fetch-Site", "cross-site".into())],
+                    ),
+                    (
+                        "Sec-Fetch-Site: same-site",
+                        vec![x.clone(), good_origin.clone(), ("Sec-Fetch-Site", "same-site".into())],
+                    ),
+                    ("Sec-Fetch-Site: none", vec![x.clone(), good_origin.clone(), ("Sec-Fetch-Site", "none".into())]),
+                    (
+                        "Sec-Fetch-Site: cross-site without Origin",
+                        vec![x.clone(), ("Sec-Fetch-Site", "cross-site".into())],
+                    ),
+                ];
+                for (what, extra) in cases {
+                    let mut headers = base.clone();
+                    headers.extend(extra);
+                    let (status, body) = server.call(&method, &path, &headers, "").await;
+                    assert!(
+                        is_csrf(status, &body),
+                        "{method} {path} ({}): {what} must be refused as csrf, got {status}: {body}",
+                        if with_cookie { "with the session cookie" } else { "no cookie" }
+                    );
+                }
+                // The control: every layer right. Whatever else happens (400, 401, 404...), it is not the CSRF refusal.
                 let mut headers = base.clone();
-                headers.extend(extra);
+                headers.push(x);
+                headers.push(good_origin);
                 let (status, body) = server.call(&method, &path, &headers, "").await;
-                assert!(
-                    is_csrf(status, &body),
-                    "{method} {path} ({}): {what} must be refused as csrf, got {status}: {body}",
-                    if with_cookie { "with the session cookie" } else { "no cookie" }
-                );
+                assert!(!is_csrf(status, &body), "{method} {path}: a correct request was refused as csrf: {body}");
+                // Same Origin rule through Sec-Fetch-Site alone (no Origin header), as some clients send.
+                let mut headers = base;
+                headers.push(("X-ProxyMind", "1".into()));
+                headers.push(("Sec-Fetch-Site", "same-origin".into()));
+                let (status, body) = server.call(&method, &path, &headers, "").await;
+                assert!(!is_csrf(status, &body), "{method} {path}: same-origin without Origin was refused: {body}");
             }
-            // The control: every layer right. Whatever else happens (400, 401, 404...), it is not the CSRF refusal.
-            let mut headers = base.clone();
-            headers.push(x);
-            headers.push(good_origin);
-            let (status, body) = server.call(&method, &path, &headers, "").await;
-            assert!(!is_csrf(status, &body), "{method} {path}: a correct request was refused as csrf: {body}");
-            // Same Origin rule through Sec-Fetch-Site alone (no Origin header), as some clients send.
-            let mut headers = base;
-            headers.push(("X-ProxyMind", "1".into()));
-            headers.push(("Sec-Fetch-Site", "same-origin".into()));
-            let (status, body) = server.call(&method, &path, &headers, "").await;
-            assert!(!is_csrf(status, &body), "{method} {path}: same-origin without Origin was refused: {body}");
         }
         walked += 1;
     }
@@ -226,22 +242,23 @@ async fn no_get_route_writes_to_the_project() {
         if !op.method.eq_ignore_ascii_case("get") {
             continue;
         }
-        let path = concrete(&op.path, op.id_is_string);
-        let count = || server.svc.store_handle().read(|s| (s.total_changes(), s.last_audit_seq().unwrap_or(0)));
-        let (before, audit_before) = count();
-        let (status, _) = server.call("GET", &path, &headers, "").await;
-        assert_ne!(status, 0, "GET {path}: no answer");
-        let (after, audit_after) = count();
-        // An audit record of a read (an export of evidence is audited) is a log entry, not a change of project data.
-        let audited = audit_after - audit_before;
-        if after - before > audited {
-            writers.push(format!(
-                "GET {} wrote {} rows besides {audited} audit records",
-                op.path,
-                after - before - audited
-            ));
+        for path in forms(&server.project, &op) {
+            let count = || server.svc.store_handle().read(|s| (s.total_changes(), s.last_audit_seq().unwrap_or(0)));
+            let (before, audit_before) = count();
+            let (status, _) = server.call("GET", &path, &headers, "").await;
+            assert_ne!(status, 0, "GET {path}: no answer");
+            let (after, audit_after) = count();
+            // An audit record of a read (an export of evidence is audited) is a log entry, not a change of project data.
+            let audited = audit_after - audit_before;
+            if after - before > audited {
+                writers.push(format!(
+                    "GET {} wrote {} rows besides {audited} audit records",
+                    op.path,
+                    after - before - audited
+                ));
+            }
+            walked += 1;
         }
-        walked += 1;
     }
     assert!(walked > 80, "only {walked} GET routes were walked");
     assert!(writers.is_empty(), "GET routes must not change state: {writers:?}");

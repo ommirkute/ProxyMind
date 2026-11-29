@@ -398,6 +398,49 @@ fn login_and_the_bridge_against_a_self_signed_server_need_the_right_pin() {
         "{text}"
     );
     drop(stdin);
+    // The login saved the token's project (the server said which one it reaches), and `--project` names it.
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&servers).unwrap()).unwrap();
+    let project = saved["servers"][0]["project"].as_str().expect("the project was saved with the token").to_string();
+    assert_eq!(project.len(), 24, "{project}");
+    let mut bridge = spawn(pm(&dir, &["mcp", "--server", &url, "--project", &project]).stdin(Stdio::piped()));
+    let mut stdin = bridge.child.stdin.take().unwrap();
+    let roe = ask(
+        &mut stdin,
+        &bridge.lines,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"roe_get","arguments":{}}}"#,
+    );
+    assert!(roe["result"]["content"][0]["text"].as_str().unwrap().contains("agent:claude"), "{roe}");
+    drop(stdin);
+    // Another project: the bridge exits with a message naming the token's own, and a login for it saves nothing new.
+    let other = "0".repeat(24);
+    let r = run(&mut pm(&dir, &["mcp", "--server", &url, "--project", &other]));
+    assert!(
+        !r.ok && r.stderr.contains("no token saved for project"),
+        "an entry for another project does not answer: {}",
+        r.stderr
+    );
+    let r = run(pm(
+        &dir,
+        &["mcp", "--server", &url, "--project", &other, "--pin", &pin, "--token-env", "PM_TEST_TOKEN_TLS"],
+    )
+    .env("PM_TEST_TOKEN_TLS", &secret));
+    assert!(!r.ok && r.stderr.contains("cannot address project") && r.stderr.contains(&project), "{}", r.stderr);
+    assert!(r.stdout.is_empty());
+    let before = std::fs::read_to_string(&servers).unwrap();
+    let r = run(pm(&dir, &["login", &url, "--project", &other, "--token-env", "PM_TEST_TOKEN_TLS"])
+        .env("PM_TEST_TOKEN_TLS", &secret));
+    assert!(!r.ok && r.stderr.contains("cannot address project"), "{}", r.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&servers).unwrap(),
+        before,
+        "nothing is saved for a project the token is not in"
+    );
+    // The right project again: replaces the entry for it (still one entry for this server).
+    let r = run(pm(&dir, &["login", &url, "--project", &project, "--token-env", "PM_TEST_TOKEN_TLS"])
+        .env("PM_TEST_TOKEN_TLS", &secret));
+    assert!(r.ok && r.stdout.contains(&format!("--project {project}")), "{}{}", r.stdout, r.stderr);
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&servers).unwrap()).unwrap();
+    assert_eq!(saved["servers"].as_array().map(Vec::len), Some(1));
     // A wrong pin on the bridge: it ends at once with the reason, and answers nothing.
     let r = run(&mut pm(&dir, &["mcp", "--server", &url, "--pin", wrong]));
     assert!(!r.ok && r.stderr.contains("does not match the pin"), "{}", r.stderr);

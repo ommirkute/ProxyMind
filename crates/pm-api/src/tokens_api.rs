@@ -24,6 +24,7 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::auth_api::{AuthError, AuthResult, fresh, reply, signed_in};
+use crate::project::ProjectCtx;
 use crate::server_mode::Me;
 
 /// What a token acts as.
@@ -222,13 +223,18 @@ fn spec_of(b: &TokenCreateBody) -> Result<NewTokenSpec, AuthError> {
     Ok(spec)
 }
 
-fn audit(st: &AppState, me: &Me, action: &str, detail: serde_json::Value) {
-    if let Err(e) = st.service.audit_principal(&me.principal(), action, detail, "allow") {
+fn audit(p: &ProjectCtx, me: &Me, action: &str, detail: serde_json::Value) {
+    if let Err(e) = p.service.audit_principal(&me.principal(), action, detail, "allow") {
         tracing::warn!("the audit record of {action} was not written: {e}");
     }
 }
 
-pub(crate) async fn tokens_list(State(st): State<AppState>, me: Me, Query(q): Query<TokensQuery>) -> AuthResult {
+pub(crate) async fn tokens_list(
+    State(st): State<AppState>,
+    p: ProjectCtx,
+    me: Me,
+    Query(q): Query<TokensQuery>,
+) -> AuthResult {
     require_person(&me)?;
     let Some(sm) = st.server.clone() else {
         // One user: every token is yours, so `all` changes nothing.
@@ -247,7 +253,7 @@ pub(crate) async fn tokens_list(State(st): State<AppState>, me: Me, Query(q): Qu
     if everyone {
         others_allowed(&me)?;
     }
-    let (project, uid) = (sm.project_id.clone(), c.user.id.clone());
+    let (project, uid) = (p.id.to_string(), c.user.id.clone());
     let (list, users) = sm
         .run(move |a| -> Result<_, AccountError> {
             Ok((a.list_tokens(&project, (!everyone).then_some(uid.as_str()))?, a.list_users()?))
@@ -259,7 +265,12 @@ pub(crate) async fn tokens_list(State(st): State<AppState>, me: Me, Query(q): Qu
     Ok(reply(StatusCode::OK, &views, &[]))
 }
 
-pub(crate) async fn token_create(State(st): State<AppState>, me: Me, Json(b): Json<TokenCreateBody>) -> AuthResult {
+pub(crate) async fn token_create(
+    State(st): State<AppState>,
+    p: ProjectCtx,
+    me: Me,
+    Json(b): Json<TokenCreateBody>,
+) -> AuthResult {
     require_person(&me)?;
     let spec = spec_of(&b)?;
     let Some(sm) = st.server.clone() else {
@@ -276,7 +287,7 @@ pub(crate) async fn token_create(State(st): State<AppState>, me: Me, Json(b): Js
             .await
             .map_err(|_| AuthError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error"))?
             .map_err(store_error)?;
-        audit(&st, &me, "token_create", audit_detail(&made.info, None));
+        audit(&p, &me, "token_create", audit_detail(&made.info, None));
         let body = TokenCreated { info: view(&made.info, store_now, None), token: made.token.expose().to_string() };
         return Ok(reply(StatusCode::OK, &body, &[]));
     };
@@ -295,10 +306,10 @@ pub(crate) async fn token_create(State(st): State<AppState>, me: Me, Json(b): Js
         }
         _ => (c.user.id.clone(), c.user.username.clone()),
     };
-    let project = sm.project_id.clone();
+    let project = p.id.to_string();
     let owner_id = owner.clone();
     let made = sm.run(move |a| a.create_token(&acting, &owner_id, &project, &spec)).await??;
-    audit(&st, &me, "token_create", audit_detail(&made.info, Some(&owner_name)));
+    audit(&p, &me, "token_create", audit_detail(&made.info, Some(&owner_name)));
     let body = TokenCreated {
         info: view(&made.info, sm.clock.now(), Some(owner_name)),
         token: made.token.expose().to_string(),
@@ -319,7 +330,12 @@ fn audit_detail(t: &TokenInfo, owner_name: Option<&str>) -> serde_json::Value {
     })
 }
 
-pub(crate) async fn token_revoke(State(st): State<AppState>, me: Me, Path(id): Path<String>) -> AuthResult {
+pub(crate) async fn token_revoke(
+    State(st): State<AppState>,
+    p: ProjectCtx,
+    me: Me,
+    Path(id): Path<String>,
+) -> AuthResult {
     require_person(&me)?;
     let Some(sm) = st.server.clone() else {
         let store = single_user_store(&st)?;
@@ -328,11 +344,11 @@ pub(crate) async fn token_revoke(State(st): State<AppState>, me: Me, Path(id): P
             .await
             .map_err(|_| AuthError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error"))?
             .map_err(store_error)?;
-        audit(&st, &me, "token_revoke", json!({ "token_id": id }));
+        audit(&p, &me, "token_revoke", json!({ "token_id": id }));
         return Ok(ok());
     };
     let c = signed_in(&me)?;
-    let (acting, project, tid) = (c.user.id.clone(), sm.project_id.clone(), id.clone());
+    let (acting, project, tid) = (c.user.id.clone(), p.id.to_string(), id.clone());
     let token = sm
         .run(move |a| a.get_token(&tid))
         .await??
@@ -344,7 +360,7 @@ pub(crate) async fn token_revoke(State(st): State<AppState>, me: Me, Path(id): P
     }
     let tid = id.clone();
     sm.run(move |a| a.revoke_token(&acting, &tid)).await??;
-    audit(&st, &me, "token_revoke", json!({ "token_id": id, "actor": token.actor_id(), "owner": token.user_id }));
+    audit(&p, &me, "token_revoke", json!({ "token_id": id, "actor": token.actor_id(), "owner": token.user_id }));
     Ok(ok())
 }
 

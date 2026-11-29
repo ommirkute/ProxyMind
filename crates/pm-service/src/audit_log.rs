@@ -311,6 +311,9 @@ impl Service {
             let mut ctx = ctx.cloned().unwrap_or_else(|| AuditContext::local(None));
             if ctx.project_id.is_none() {
                 ctx.project_id = store.get_setting("project_id")?.filter(|s| !s.is_empty());
+            } else if ctx.project_id.as_deref() != Some(self.project_id.as_str()) {
+                // A record made for another project's principal never enters this chain (ADR-0023).
+                anyhow::bail!("audit record names a different project than the one it is written to");
             }
             let entry = Entry { actor, action, detail: &detail, decision };
             let rec = audit::next_record_v2(prev.as_ref(), now_ms(), &entry, &ctx, sec.key.as_deref());
