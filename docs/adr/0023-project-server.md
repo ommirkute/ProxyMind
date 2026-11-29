@@ -759,6 +759,90 @@ Each step ships alone with tests and keeps single-user mode and every existing c
    rebuilt inert, never affects another project or the server, and is in safe mode; the imported audit segment verifies;
    a table-coverage test fails when a migration adds an uncovered table; a fuzz target `project_import` joins the
    Nightly matrix.
+
+   *Done 2026-11-29.* What was built, and where it differs from the text above:
+   - **Where the code is.** `pm-store/src/import.rs` is the rebuild (quarantine open, schema equality, typed reader, copy; it knows nothing of
+     accounts or of the audit record format), `pm-service/src/import.rs` is the policy it is given (`setting_rule`, the audit chain check,
+     `verify_imported_segments`), `pm-api/src/import_api.rs` is the API route and `import_managed`, which the console shares, `pm-accounts`
+     (`lifecycle.rs`) has the `importing` state machine.
+   - **The pipeline** (`pm_store::rebuild_project`; every step before the next, any failure removes the new file and leaves nothing):
+     1. *Header*, before SQLite sees the file: the magic, a page size that is a power of two, UTF-8 text, no reserved page region, and **the page
+        count in the header equal to the file's length in pages** (a lie is refused), the file within `max_import_bytes`.
+     2. *Quarantine open*: `immutable=1` and read-only (no locks, no journal or WAL is read or made, nothing is written beside the file),
+        `SQLITE_DBCONFIG_DEFENSIVE` on, triggers, views and untrusted schemas off, `trusted_schema=OFF`, `query_only`, tight limits (SQL length, columns,
+        expression depth, compound selects, attached databases 0, variables, trigger depth, function arguments). The bundled SQLite loads no extension.
+     3. *Schema equality, before any table is read*: `user_version` must be 1 to this build's, and `sqlite_master` must equal what the migrations
+        produce at that version (computed by migrating an in-memory database), table, trigger, view, index and virtual table by name, table and
+        text. Anything extra, missing or changed rejects the file; a newer version rejects it; an older one is brought forward by the copy (a column
+        it lacks takes the current schema's default). The text of the full-text index's shadow tables is compared by name only (SQLite's wording of
+        its own tables may differ between releases).
+     4. *`PRAGMA quick_check`*, only now that nothing in the schema can act.
+     5. *Rebuild* into a file this server made (`Store::open`, the current migrations). **Row by row through typed readers**, not `ATTACH` with
+        column lists as the text says: `INSERT .. SELECT` cannot check a value, a typed reader checks every column's storage class (a blob in an
+        integer column is refused), length, UTF-8 and NUL, JSON (with serde's depth limit), 32-byte hashes, short tokens, 0/1 flags. A bad value
+        rejects the file; an unknown column or table cannot appear after step 3. The new file's foreign keys are checked at the end.
+     6. *Blobs* are copied only when something refers to them, decompressed with the size bound as they are read (`take(declared + 1)`, a window
+        limit, a per-blob and a total ceiling), checked against their declared length and their blake3 hash, and **stored again** by this build
+        (the bytes read back are the bytes that were recorded: ADR-0002, tested with invalid UTF-8 and NUL). An unreferenced blob is left out
+        and counted; a reference to a missing blob rejects the file.
+   - **Table coverage.** `COPIED` (typed column lists, in copy order), `SPECIAL` (blobs, settings, the audit tables) and `SKIPPED` (with the reason).
+     `every_table_is_covered` fails when a migration adds a table in none of them **or a column the copy does not know**. Skipped on purpose:
+     `scan_tasks` and `workflow_runs` (live job state that would resume), `oast_payloads` and `oast_probes` (callback tokens are live credentials on
+     this server), the full-text index and its state (derived; the indexer rebuilds it), `sqlite_sequence`.
+   - **What is reset or dropped.** Settings go through `setting_rule`: only the keys this release knows are copied (`ui:*` and the known project
+     settings); `proxy_listeners`, `oast_smtp`, `oast_public_url`, `oast_dns_domain`, `update_check` are dropped; the assistant's `base_url` and
+     **`api_key_env`** are reset (a file could otherwise name an environment variable of the server as the key and an address to send it to);
+     workflow triggers and integrations are copied off; the rules of engagement are kept when they parse. Rows: identities and scan schedules get
+     `created_by` of the importing person, identities `status = unknown`, schedules `enabled = 0` (also inside their JSON); **approvals that were
+     pending or approved become denied** (an approved one would let an action through) and lose their requester fields; AI scans that were running are
+     marked failed. The report lists what was dropped (`dropped_settings`), copied inert (`inert`) and skipped, in the answer and in the first chain record.
+   - **Identity of the imported project.** A fresh id from `random_id()` always; the original is recorded in the setting `imported_from` and in the
+     audit segment, only when it is a plausible id (a path-like value is not recorded). The file's own signed checkpoint is checked against the
+     original id: **a file whose `project_id` was edited to another project's is refused** when its checkpoint says otherwise (tested). No trust record
+     is written, so the project opens in safe mode until an owner confirms its digest (F-2); `run_as` already ignores the stored `created_by`.
+   - **The audit segment** is not appended to the new chain (the file's records are keyed under another server's key, if at all). Migration 29 adds
+     `imported_audit_segments`, `imported_audit` and `imported_audit_checkpoints` (append-only triggers, `segment` numbered from 1; a file that
+     carried segments from earlier imports carries them along, numbers kept). Before anything is written the caller checks the source's chain
+     (`audit::verify`, plain: no key, so a rebuilt chain is not authenticated, only consistent) and each checkpoint (signature, head, original
+     project id); a chain that does not hold rejects the file. The new project's **own chain starts with a keyed `project_imported` record**
+     (written by `import_managed` with the project's own key; who, the file's SHA-256, the original id, the segment's head and count, what was
+     reset) that vouches for each segment. `verify_audit_report` (and so `GET /audit/verify`) gains `imported_segments`: each is checked on its own
+     terms (chain, checkpoints, count, head) and must be named by a `project_imported` record of the keyed chain, or the report is not intact.
+   - **Routes, permissions, state.** `POST /projects/import?name=&owner=&max_bytes=` (server scope, `Open` in `route_perms`; the handler: a server
+     administrator, a person, a fresh sign-in; `Perm::ProjectsImport` in the access table for the text). It is spelled under the project prefix, so
+     `project::addressing` treats exactly that path as a server route. The body is the file, **streamed to `incoming/` (0600) and counted**, refused at
+     once by `Content-Length` and by the running count above `max_import_bytes` (a limit in the host limits, 2 GiB by default, console
+     `limits --max-import-bytes`); a sealed file takes its passphrase in the `X-ProxyMind-Passphrase` header (`Passphrase`, one hashing slot, in no log or
+     record) and is opened into `incoming/`, never over a project. Checks before reading: `max_projects`, the disk watermark and room for the copies
+     (`507 disk_low`), one import at a time (`409 operation_in_progress`), the owner exists and is active. The catalogue row is `importing` from before
+     the first byte of the project file is written (nobody is a member, every route is the uniform 404); `finish_import_project` makes it `active`, adds
+     the owner and removes any trust row in one transaction; a failure removes the row and the directory; **a stop in between is cleaned up by
+     `Lifecycle::settle_imports` at the next start** (rows still `importing`, their directories, `incoming/`). Answers: `201` with the project and
+     the import report, `422 import_rejected` (the reason is safe to show), `400 passphrase_required | wrong_passphrase | not_sealed`, `413
+     import_too_large`. Security log: `project_import_started`, `project_imported`, `project_import_failed`.
+   - **Console and UI.** `proxymind server project import FILE --name N --owner U [--max-bytes N] [--json]` (a sealed file asks for its passphrase
+     through `PROXYMIND_PASSPHRASE` or a prompt) calls the same `import_managed`. The Projects page has an **Import a project file** form for
+     administrators (file, name, owner, passphrase for a sealed file; the browser streams the file) and shows what was dropped and switched off. No
+     new runtime dependency.
+   - **Fuzz.** `fuzz/fuzz_targets/project_import.rs` (raw bytes, and a valid file with up to 64 single-byte patches; asserts no panic, the source
+     unchanged, no file left when refused, and an integrity-checked, reference-intact file when accepted) is in `fuzz/Cargo.toml` and the Nightly
+     matrix. `cargo check` of it passes on stable; cargo-fuzz and a nightly toolchain are not installed in the build sandbox, so it has not been
+     run under libFuzzer. `bytes_changed_anywhere_in_a_good_file_are_refused_or_rebuilt_whole` runs the same invariants on a fixed walk in every test run.
+   - **Not done here, and where the ADR places it:** the project switcher and the rest of the Projects page (step 8); `project_creation` modes beyond
+     `admins` (so import is administrators' only, as answer 5 says); a bound on the time a quarantine `quick_check` takes (SQLite's progress handler
+     is not enabled in the bundled build; the size limit bounds it); authenticating the imported chain (it carries no key we know: only a checkpoint
+     signed by a key an owner pins, `proxymind audit verify --checkpoint-key`, does that); importing a file into an existing project (never: a new project
+     only).
+   - **Tests.** `pm-store/src/import.rs` (table coverage, the typed reader), `pm-store/tests/import.rs` (12: a good file with its traffic byte for byte
+     and its live rows inert; extra trigger, view, index, table and virtual table; changed definition, older, newer and zero version; page count lie,
+     bad headers, UTF-16, reserved space, a sealed file; a damaged page; a blob that decompresses huge, lies about its length, does not match its
+     hash, or is referenced and missing; wrong types, lengths, NUL, JSON, tokens, hashes; a path-like original id; the audit check and segment and
+     their append-only triggers and carrying; the size limit; the mutation walk), `pm-api/tests/import.rs` (7: an export imported end to end:
+     new id, owner, no trust, safe mode, traffic, inert settings, the audit segment verifying and tamper detection, isolation from another
+     project and the listing; the forged id with and without a checkpoint and the corpus through the API leaving no row, directory or file;
+     administrator-only, token and stale sign-in; the limit and one at a time; sealed with wrong, missing and right passphrase and the passphrase in
+     no log; a stop mid-import settled at start; the settings rules), `pm-cli/tests/server_projects.rs` (console import), the access table and matrix,
+     the isolation matrix, `project_scope.rs`, and `ui/tests/e2e-server.mjs` (import, refusal, sealed import).
 7. **Capture upload (F-27).** Token kind `capture`, `TrafficCapture`, the frame format, the endpoint, the origin table,
    in-scope filtering, quota and rate limits, `proxymind capture push|status|set`, the background sync, the Setup page.
    Test: a corpus (invalid UTF-8, folded and duplicate headers, HTTP/2 text form, chunked bodies, a 40 MB body, WebSocket

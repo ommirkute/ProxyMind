@@ -38,6 +38,7 @@ use crate::auth_api::{
 };
 use crate::egress_api::{egress_get, egress_set};
 use crate::export_api::{project_export, project_seal, project_unseal};
+use crate::import_api::projects_import;
 use crate::lifecycle_api::{
     admin_project_quota, admin_project_suspend, admin_project_unsuspend, admin_projects, project_archive,
     project_delete, project_rename, project_unarchive, projects_create,
@@ -350,6 +351,8 @@ pub fn project_api() -> Router<AppState> {
 pub fn server_api() -> Router<AppState> {
     Router::new()
         .route("/projects", get(projects_list).post(projects_create))
+        // Import of a project file by rebuild (ADR-0023 step 6): a server administrator, the body is the file (streamed).
+        .route("/projects/import", post(projects_import))
         // A server administrator's view of the projects and what only they may do (ADR-0023): metadata, never content.
         .route("/admin/projects", get(admin_projects))
         .route("/admin/projects/{id}/suspend", post(admin_project_suspend))

@@ -123,7 +123,7 @@ pub(crate) fn not_found() -> AuthError {
     AuthError::new(StatusCode::NOT_FOUND, "project_not_found", "project not found")
 }
 
-fn admin(me: &Me) -> Result<&AuthContext, AuthError> {
+pub(crate) fn admin(me: &Me) -> Result<&AuthContext, AuthError> {
     let c = signed_in(me)?;
     if c.user.server_admin {
         Ok(c)
@@ -255,7 +255,7 @@ fn checked_id(id: &str) -> Result<(), AuthError> {
     if crate::project::valid_id(id) { Ok(()) } else { Err(not_found()) }
 }
 
-async fn admin_view_of(sm: &std::sync::Arc<ServerMode>, id: String) -> Result<AdminProjectView, AuthError> {
+pub(crate) async fn admin_view_of(sm: &std::sync::Arc<ServerMode>, id: String) -> Result<AdminProjectView, AuthError> {
     let default = sm.run(|a| a.default_project()).await?.ok().flatten();
     sm.run(move |a| a.admin_projects())
         .await??

@@ -121,7 +121,30 @@ async function download(path: string, body: unknown, retried = false): Promise<D
   };
 }
 
+/**
+ * A POST whose body is a file (importing a project): the browser streams it from disk, so nothing is held in memory.
+ * Asks for a sign-in once, like `call`. A passphrase (for a sealed file) goes in a header, because the body is the file.
+ */
+async function upload<T>(path: string, file: Blob, passphrase?: string, retried = false): Promise<T> {
+  const headers: Record<string, string> = { "X-ProxyMind": "1", "Content-Type": "application/octet-stream" };
+  if (passphrase) headers["X-ProxyMind-Passphrase"] = passphrase;
+  const res = await fetch(`/api/v1${path}`, { method: "POST", headers, credentials: "same-origin", body: file });
+  const text = await res.text();
+  if (!res.ok) {
+    const err = parseError(res, text);
+    if (authHooks.serverMode && !retried && needsSignIn(err) && authHooks.reauthenticate) {
+      if (await authHooks.reauthenticate()) return upload<T>(path, file, passphrase, true);
+      throw err;
+    }
+    noteAuthFailure(err);
+    throw err;
+  }
+  return (text ? JSON.parse(text) : null) as T;
+}
+
 export const api = {
+  /** A POST whose body is a file (importing a project). */
+  upload,
   get: <T>(path: string) => call<T>("GET", path),
   post: <T>(path: string, body?: unknown) => call<T>("POST", path, body ?? {}),
   patch: <T>(path: string, body: unknown) => call<T>("PATCH", path, body),

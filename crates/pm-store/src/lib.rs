@@ -4,6 +4,7 @@
 //! zstd-compressed blobs keyed by their blake3 hash, so identical bodies
 //! (static files, repeated replays) are stored once.
 
+mod import;
 mod integrations;
 mod storage;
 mod streams;
@@ -12,6 +13,7 @@ mod workflow_runs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+pub use import::*;
 pub use integrations::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -510,6 +512,62 @@ ALTER TABLE approvals ADD COLUMN requested_role TEXT;
 -- fills them in once when the project opens (from the capture exchange in the audit log, the health check and the
 -- login recipe) and an identity with no known host then applies nowhere until a person adds one.
 ALTER TABLE identities ADD COLUMN hosts TEXT;
+"#,
+    r#"
+-- Imported audit segments (ADR-0023 step 6, F-24). A project file that came from elsewhere is rebuilt, never adopted
+-- (`pm_store::import`). Its audit chain cannot join this file's own chain (the records are keyed, if at all, with
+-- another server's key), so it is kept whole beside it as a read-only segment, in the form it was received: the
+-- records, the signed checkpoints it carried, and one row per segment saying where it came from and its head. The
+-- file's own chain starts with a keyed `project_imported` record that names each segment's head and count, so the
+-- segment is vouched for by a record only this server could write. Append-only like the log itself. A segment is
+-- numbered from 1 in the order the imports happened (a file imported twice carries its earlier segments along).
+CREATE TABLE IF NOT EXISTS imported_audit_segments (
+    segment             INTEGER PRIMARY KEY,
+    original_project_id TEXT,
+    imported_ms         INTEGER NOT NULL,
+    source_sha256       TEXT NOT NULL,
+    records             INTEGER NOT NULL,
+    head                TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS imported_audit (
+    segment        INTEGER NOT NULL,
+    seq            INTEGER NOT NULL,
+    ts_ms          INTEGER NOT NULL,
+    actor          TEXT NOT NULL,
+    action         TEXT NOT NULL,
+    detail         TEXT NOT NULL,
+    decision       TEXT NOT NULL,
+    prev_hash      BLOB NOT NULL,
+    hash           BLOB NOT NULL,
+    version        INTEGER NOT NULL,
+    principal_kind TEXT,
+    user_id        TEXT,
+    token_id       TEXT,
+    project_id     TEXT,
+    session_id     TEXT,
+    client_addr    TEXT,
+    mac            BLOB,
+    PRIMARY KEY (segment, seq)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS imported_audit_checkpoints (
+    segment INTEGER NOT NULL,
+    seq     INTEGER NOT NULL,
+    ts_ms   INTEGER NOT NULL,
+    body    TEXT NOT NULL,
+    PRIMARY KEY (segment, seq)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS imported_audit_segments_no_update BEFORE UPDATE ON imported_audit_segments
+BEGIN SELECT RAISE(ABORT, 'imported audit segments are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS imported_audit_segments_no_delete BEFORE DELETE ON imported_audit_segments
+BEGIN SELECT RAISE(ABORT, 'imported audit segments are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS imported_audit_no_update BEFORE UPDATE ON imported_audit
+BEGIN SELECT RAISE(ABORT, 'imported audit segments are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS imported_audit_no_delete BEFORE DELETE ON imported_audit
+BEGIN SELECT RAISE(ABORT, 'imported audit segments are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS imported_audit_checkpoints_no_update BEFORE UPDATE ON imported_audit_checkpoints
+BEGIN SELECT RAISE(ABORT, 'imported audit segments are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS imported_audit_checkpoints_no_delete BEFORE DELETE ON imported_audit_checkpoints
+BEGIN SELECT RAISE(ABORT, 'imported audit segments are append-only'); END;
 "#,
 ];
 
@@ -3087,7 +3145,7 @@ mod tests {
                  ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 8) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 9) as i64).unwrap();
             let has: i64 = conn
                 .query_row("SELECT count(*) FROM pragma_table_info('exchanges') WHERE name = 'client_addr'", [], |r| {
                     r.get(0)
@@ -3130,7 +3188,7 @@ mod tests {
                  DROP TABLE integration_deliveries; ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 7) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 8) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         let old = s.get_exchange(old_id).unwrap().unwrap();
@@ -3167,7 +3225,7 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch("ALTER TABLE identities DROP COLUMN hosts;").unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 1) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 2) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         let old = s.get_identity("alice").unwrap().unwrap();

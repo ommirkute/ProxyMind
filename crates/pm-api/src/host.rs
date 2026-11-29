@@ -1096,7 +1096,9 @@ impl ProjectHost {
         let lc = self.lifecycle.clone();
         let settled = tokio::task::spawn_blocking(move || {
             lc.sweep_exports();
-            lc.settle_sealed()
+            let mut done = lc.settle_imports();
+            done.extend(lc.settle_sealed());
+            done
         })
         .await
         .unwrap_or_default();
@@ -1308,7 +1310,7 @@ impl ProjectHost {
     }
 }
 
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -1327,7 +1329,7 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn random_id() -> Result<String, String> {
+pub(crate) fn random_id() -> Result<String, String> {
     let mut b = [0u8; 12];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).map_err(|_| "no randomness")?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())

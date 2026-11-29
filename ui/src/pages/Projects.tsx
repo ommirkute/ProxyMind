@@ -2,11 +2,11 @@
 // owner of a project renames, archives, unarchives and deletes it (each with a confirmation, and a fresh sign-in that
 // the API client asks for), exports its file (without credentials, with them after a second sign-in, or sealed under a
 // passphrase; ADR-0023 step 5) and seals it at rest; a server administrator also creates projects (naming the first
-// owner) and sees every project's name, state, size and owners — metadata, never content. The full project switcher is
-// a later step.
+// owner), imports a project file (rebuilt, never opened as it is: ADR-0023 step 6) and sees every project's name,
+// state, size and owners — metadata, never content. The full project switcher is a later step.
 import { useState, type FormEvent } from "react";
 import { api, fmtDateTime, toast } from "../api";
-import type { AdminProjectView, ProjectView } from "../api-types.gen";
+import type { AdminProjectView, ProjectImportedView, ProjectView } from "../api-types.gen";
 import { Field, useAuth } from "../authparts";
 import { Empty, ErrorBox, Panel, useAction, useLoad } from "../components";
 
@@ -24,7 +24,7 @@ function size(n: number): string {
   return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
 }
 
-const STATE: Record<string, string> = { active: "ok", archived: "", sealed: "info", suspended: "warn", deleting: "warn", deleted: "bad" };
+const STATE: Record<string, string> = { active: "ok", archived: "", sealed: "info", suspended: "warn", deleting: "warn", deleted: "bad", importing: "warn" };
 
 const ROE_TEMPLATE = `version: 1
 engagement:
@@ -264,6 +264,11 @@ function Administration({ reloadMine }: { reloadMine: () => void }) {
   const [owner, setOwner] = useState("");
   const [roe, setRoe] = useState(ROE_TEMPLATE);
   const [quotaOf, setQuotaOf] = useState<{ id: string; gb: string } | null>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [importName, setImportName] = useState("");
+  const [importOwner, setImportOwner] = useState("");
+  const [importPass, setImportPass] = useState("");
+  const [imported, setImported] = useState<ProjectImportedView | null>(null);
   const reloadAll = () => {
     list.reload();
     reloadMine();
@@ -277,6 +282,23 @@ function Administration({ reloadMine }: { reloadMine: () => void }) {
       toast(`${made.name} created`);
       setName("");
       setOwner("");
+      reloadAll();
+    });
+  };
+  const importIt = (e: FormEvent) => {
+    e.preventDefault();
+    if (!file) return;
+    void run(async () => {
+      setImported(null);
+      const q = new URLSearchParams({ name: importName.trim() });
+      if (importOwner.trim()) q.set("owner", importOwner.trim());
+      const made = await api.upload<ProjectImportedView>(`/projects/import?${q.toString()}`, file, importPass || undefined);
+      toast(`${made.project.name} imported`);
+      setImported(made);
+      setFile(null);
+      setImportName("");
+      setImportOwner("");
+      setImportPass("");
       reloadAll();
     });
   };
@@ -326,6 +348,64 @@ function Administration({ reloadMine }: { reloadMine: () => void }) {
         </div>
         <button className="btn primary" type="submit" disabled={busy || !name.trim()} data-testid="project-create">Create project</button>
       </form>
+      <form onSubmit={importIt} data-testid="project-import-form" style={{ marginBottom: 12 }}>
+        <h3>Import a project file</h3>
+        <p className="small muted">
+          The file is never opened as a project. It is checked, and a new project is built from what it holds, with a new
+          id: listeners, plugins, schedules, workflow triggers and integrations come in switched off, the assistant's
+          address is reset, and its audit log is kept as a read-only segment. The project opens in safe mode until an
+          owner trusts it. A sealed file (.pmlock) needs its passphrase.
+        </p>
+        <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap" }}>
+          <div className="field">
+            <label>
+              <span>Project file</span>
+              <input
+                type="file"
+                data-testid="project-import-file"
+                onChange={(e) => {
+                  const f = e.target.files?.[0] ?? null;
+                  setFile(f);
+                  if (f && !importName.trim()) setImportName(f.name.replace(/\.(pmproj|pmlock)$/i, ""));
+                }}
+              />
+            </label>
+          </div>
+          <Field label="Project name" value={importName} onChange={setImportName} testid="project-import-name" />
+          <Field label="First owner (username)" value={importOwner} onChange={setImportOwner} testid="project-import-owner" hint="empty: you" />
+          <Field label="Passphrase (sealed file)" value={importPass} onChange={setImportPass} type="password" testid="project-import-pass" />
+        </div>
+        <button className="btn primary" type="submit" disabled={busy || !file || !importName.trim()} data-testid="project-import">Import project</button>
+      </form>
+      {imported && (
+        <div className="notice" data-testid="project-import-result" style={{ marginBottom: 12 }}>
+          <p>
+            <b>{imported.project.name}</b> was imported ({imported.import.exchanges} exchanges, {size(imported.import.bytes)}). It is in safe mode
+            until an owner trusts it.
+          </p>
+          {imported.import.dropped_settings.length > 0 && (
+            <>
+              <p className="small">Not copied:</p>
+              <ul className="small">
+                {imported.import.dropped_settings.map((d) => (
+                  <li key={d}>{d}</li>
+                ))}
+              </ul>
+            </>
+          )}
+          {imported.import.inert.length > 0 && (
+            <>
+              <p className="small">Copied, switched off or reset:</p>
+              <ul className="small">
+                {imported.import.inert.map((d) => (
+                  <li key={d}>{d}</li>
+                ))}
+              </ul>
+            </>
+          )}
+          <button className="btn sm" type="button" onClick={() => setImported(null)}>Dismiss</button>
+        </div>
+      )}
       {rows.length === 0 ? (
         <Empty>No projects yet.</Empty>
       ) : (

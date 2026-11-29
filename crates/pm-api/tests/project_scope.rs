@@ -89,6 +89,7 @@ fn files() -> Vec<(&'static str, String)> {
         "egress_api.rs",
         "lifecycle_api.rs",
         "export_api.rs",
+        "import_api.rs",
     ]
     .into_iter()
     .map(|f| (f, src(f)))
@@ -146,6 +147,7 @@ fn server_scoped_handlers_have_no_project() {
         assert!(
             path.starts_with("/auth/") && !path.starts_with("/auth/members")
                 || path == "/projects"
+                || path == "/projects/import"
                 || path.starts_with("/admin/projects"),
             "{path} is on the server-scope list"
         );

@@ -261,6 +261,45 @@ impl Multi {
         Raw { status, headers, body: buf[split..].to_vec() }
     }
 
+    /// One request with raw bytes as its body (an upload), the answer read whole. `lie` sends a `Content-Length` that
+    /// is not the body's length (a client that says one thing and sends another).
+    pub async fn upload(&self, who: &Who, path: &str, body: &[u8], extra: &[(&str, &str)], lie: Option<usize>) -> Raw {
+        let mut req = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n", self.port);
+        match who {
+            Who::Session(s) => {
+                req.push_str(&format!("Cookie: pm_session={s}\r\nX-ProxyMind: 1\r\n"));
+                req.push_str(&format!("Origin: http://127.0.0.1:{}\r\n", self.port));
+            }
+            Who::Token(t) => req.push_str(&format!("Authorization: Bearer {t}\r\n")),
+            Who::Nobody => {
+                req.push_str(&format!("X-ProxyMind: 1\r\nOrigin: http://127.0.0.1:{}\r\n", self.port));
+            }
+        }
+        for (k, v) in extra {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str(&format!(
+            "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            lie.unwrap_or(body.len())
+        ));
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        // The server may answer (and close) before it has read everything: that is not an error here.
+        let _ = s.write_all(body).await;
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(120), s.read_to_end(&mut buf)).await;
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").map_or(buf.len(), |i| i + 4);
+        let head = String::from_utf8_lossy(&buf[..split]).to_string();
+        let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        Raw { status, headers, body: buf[split..].to_vec() }
+    }
+
     /// The `Service` of an open project (opens it, and lets go of it again).
     pub async fn service(&self, id: &str) -> Arc<pm_service::Service> {
         self.host.get(id).await.unwrap().service().clone()

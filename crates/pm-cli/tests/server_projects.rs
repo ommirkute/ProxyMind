@@ -166,4 +166,54 @@ fn an_orphaned_project_gets_an_owner_at_the_console() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Import at the console (ADR-0023 step 6): a backup is a project file, so it is a good file to import. The new project
+/// has its own id and opens in safe mode; a file that is not a project file, or an owner who does not exist, makes nothing.
+#[test]
+fn the_console_imports_a_project_file_by_rebuild() {
+    let d = dir("import");
+    let sh = d.join("server");
+    std::fs::create_dir_all(&sh).unwrap();
+    {
+        let acc = accounts(&sh);
+        let t = acc.create_setup_token().unwrap();
+        acc.bootstrap_owner(t.token.expose(), "owner", "Owner", "correct horse battery staple", &Default::default())
+            .unwrap();
+    }
+    let roe = d.join("roe.yaml");
+    std::fs::write(&roe, "version: 1\nscope:\n  include: [\"https://client.example/\"]\n").unwrap();
+    let said = ok(&["create", "--name", "Acme", "--owner", "owner", "--roe", roe.to_str().unwrap()], &d);
+    let id = said.split_whitespace().nth(2).unwrap().to_string();
+    ok(&["backup", &id], &d);
+    let backup = std::fs::read_dir(sh.join("backups").join(&id)).unwrap().next().unwrap().unwrap().path();
+
+    let said = ok(&["import", backup.to_str().unwrap(), "--name", "Copy", "--owner", "owner"], &d);
+    assert!(said.contains("Imported") && said.contains("safe mode"), "{said}");
+    let rows = listed(&d);
+    assert_eq!(rows.len(), 2);
+    let copy = rows.iter().find(|p| p["name"] == "Copy").unwrap();
+    assert_ne!(copy["id"], id.as_str());
+    assert_eq!(copy["state"], "active");
+    assert_eq!(copy["owners"], serde_json::json!(["owner"]));
+    // The rules came along; the file is the server's own now, with a new project id.
+    let file = sh.join("projects").join(copy["id"].as_str().unwrap()).join("project.pmproj");
+    let store = pm_store::Store::open(&file).unwrap();
+    assert_eq!(store.get_setting("project_id").unwrap().as_deref(), copy["id"].as_str());
+    assert_eq!(store.get_setting("imported_from").unwrap().as_deref(), Some(id.as_str()));
+    assert!(store.get_setting("roe").unwrap().unwrap().contains("client.example"));
+    drop(store);
+
+    let junk = d.join("junk.pmproj");
+    std::fs::write(&junk, b"this is not a project file at all").unwrap();
+    let why = refused(&["import", junk.to_str().unwrap(), "--name", "Junk", "--owner", "owner"], &d);
+    assert!(why.contains("not accepted"), "{why}");
+    let why = refused(&["import", backup.to_str().unwrap(), "--name", "X", "--owner", "nobody"], &d);
+    assert!(why.contains("nobody"), "{why}");
+    assert_eq!(listed(&d).len(), 2, "a refused import makes nothing");
+    assert_eq!(std::fs::read_dir(sh.join("projects")).unwrap().count(), 2);
+    ok(&["limits", "--max-import-bytes", "1000"], &d);
+    let why = refused(&["import", backup.to_str().unwrap(), "--name", "Big", "--owner", "owner"], &d);
+    assert!(why.contains("not accepted"), "{why}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 use std::time::Duration;

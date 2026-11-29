@@ -147,6 +147,7 @@ fn roles_narrow_and_never_widen() {
             "UpdateSettings",
             "MembersManage",
             "ProjectsCreate",
+            "ProjectsImport",
             "ProjectArchive",
             "ProjectDelete",
             "ProjectExport",

@@ -233,6 +233,7 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `POST /mcp` | allow | allow | allow | allow | allow | deny |
 | `GET /projects` | allow | allow | allow | allow | allow | deny |
 | `POST /projects` | allow | deny | deny | deny | deny | deny |
+| `POST /projects/import` | allow | deny | deny | deny | deny | deny |
 | `GET /admin/projects` | allow | deny | deny | deny | deny | deny |
 | `POST /admin/projects/{id}/suspend` | allow | deny | deny | deny | deny | deny |
 | `POST /admin/projects/{id}/unsuspend` | allow | deny | deny | deny | deny | deny |

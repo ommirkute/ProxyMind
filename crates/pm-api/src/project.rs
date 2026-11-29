@@ -156,6 +156,8 @@ pub(crate) const CLOSED_STATES: [&str; 3] = ["active", "archived", "sealed"];
 
 /// Where the project API starts.
 pub(crate) const PROJECTS: &str = "/api/v1/projects";
+/// The import route (ADR-0023 step 6): server scope, although it is spelled under the project prefix.
+pub(crate) const PROJECT_IMPORT: &str = "/api/v1/projects/import";
 const API: &str = "/api/v1";
 
 /// How a request addresses a project.
@@ -170,6 +172,10 @@ pub(crate) enum Addressing<'a> {
 /// Reads how `path` addresses a project. `/api/v1/projects` itself (the list) and everything outside the project
 /// prefix is [`Addressing::Legacy`].
 pub(crate) fn addressing(path: &str) -> Addressing<'_> {
+    // The one server-scope route that lives under the prefix: it names no project (it makes one).
+    if path == PROJECT_IMPORT {
+        return Addressing::Legacy;
+    }
     let Some(after) = path.strip_prefix(PROJECTS).and_then(|r| r.strip_prefix('/')) else { return Addressing::Legacy };
     let (seg, tail) = after.split_once('/').map_or((after, ""), |(s, t)| (s, t));
     Addressing::Prefixed { seg, rest: if tail.is_empty() { API.to_string() } else { format!("{API}/{tail}") } }
@@ -184,7 +190,7 @@ pub(crate) fn valid_id(seg: &str) -> bool {
 /// endpoints (`/api/v1/auth/...`, except the member list and role changes, which belong to a project) and the project
 /// list. Must agree with `routes::server_api()` (a test compares them).
 pub(crate) fn is_server_path(path: &str) -> bool {
-    if path == PROJECTS || path == "/api/v1/projects/" {
+    if path == PROJECTS || path == "/api/v1/projects/" || path == PROJECT_IMPORT {
         return true;
     }
     // The server administrator's view and acts on projects (ADR-0023 `/admin/projects`).

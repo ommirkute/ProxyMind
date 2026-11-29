@@ -665,6 +665,40 @@ An export, seal or unseal takes one at a time per project (`409`), needs room on
 makes its temporary file under `exports/` in the server home (0700), removed when the download ends and swept at start. A server administrator
 cannot export a project (they are not a member); the owner can.
 
+## Importing a project file
+
+ADR-0023 step 6. A **server administrator** (a person, with a sign-in within the last ten minutes) can bring a project file from elsewhere onto the
+server: the Projects page has **Import a project file**, the route is `POST /projects/import?name=NAME&owner=USERNAME`, and at the console it is
+`proxymind server project import FILE --name NAME --owner USERNAME`. The body is the file (a `.pmproj`, or a sealed `.pmlock` with its passphrase in
+the `X-ProxyMind-Passphrase` header; the console asks for it). It is streamed to disk, never held in memory, and may be as large as
+`max_import_bytes` (2 GiB; `proxymind server project limits --max-import-bytes N`). The first owner is the account you name (you, when you name nobody).
+An administrator is not a member of what they import unless they name themselves.
+
+**The file is never opened as a project.** It is a hostile input until it has been rebuilt: the server reads it read-only in quarantine, refuses it
+unless its schema is exactly the one this release makes (an extra table, trigger, view, index or virtual table, a changed definition, a newer
+version, a page count that lies, a damaged page, a value of the wrong type or length, a blob that does not match its hash or decompresses beyond the
+limits), and writes a **new project file** from what it holds. Recorded traffic comes through byte for byte. Then:
+
+| What the file had | What the new project has |
+| --- | --- |
+| its `project_id` | a new id; the original is only recorded (`imported_from`) |
+| proxy listeners, collaborator addresses, update-check settings, settings this release does not know | not copied (the answer lists them) |
+| scan schedules | copied, switched off |
+| workflow triggers, integrations | copied, switched off |
+| the assistant's address and the name of the environment variable that holds its key | reset: an owner sets them for this server |
+| identities and schedules' `created_by`, an identity's status | the importer, `unknown` |
+| approvals that were pending or approved | denied, without their requester |
+| running AI scans | marked failed |
+| scan tasks, workflow runs, collaborator payloads and probes, the full-text index | left out (live state; the index is rebuilt) |
+| its audit log and the checkpoints it carried | kept whole as a read-only **imported segment**; the project's own chain starts with a keyed `project_imported` record that names the segment's head and count |
+
+The project has **no trust record**, so it opens in **safe mode** (threat model F-2): its rules of engagement, network and rewrite rules, schedules and
+triggers are held back until an owner reads them and confirms. `GET /audit/verify` checks each imported segment (chain, checkpoints, count, head) and that
+the project's keyed chain names it. The segment was written under another server's key, so it is **consistent, not authenticated**: pin the signer of its
+checkpoint (`proxymind audit verify --checkpoint-key`) if you need to know who wrote it. A file that does not pass is refused with `422 import_rejected` and the reason;
+nothing is left behind (no row, no directory, nothing in `incoming/`). One import runs at a time. A stop in the middle (a crash, a power cut) is cleaned up
+at the next start: the project is `importing` from before its file is written, nobody can reach it, and the next start removes it.
+
 ## Tokens, login and the MCP bridge
 
 Agents, CI jobs and plugins use **`pm3_` tokens**, one credential per actor, owned by a person. A token is
@@ -766,6 +800,7 @@ token's: `--actor` means nothing here.
 - Listeners beyond loopback need a client allow-list (F-4). `serve` itself is covered by TLS and sign-in and its `--proxy` stays loopback only; `proxymind ui` and `proxymind proxy` take `--allow-client`, `--proxy-allow-client` and the Setup page's Allowed clients (`docs/capture.md`), and hosted mode still refuses `listeners_set`.
 - REST reads by an agent token get the same redacted view as MCP (findings, the model, ...), and `GET /approvals` shows an agent
   token only its own approvals.
+- Import is for server administrators only, and makes a new project: there is no import into an existing one. The imported audit log is consistent, not authenticated (see "Importing a project file").
 - Export, delete and seal of the project are file operations, not service methods yet (3.3); "viewers comment" waits for 3.4.
 - Step-up is "sign in again" (with a passkey or a password and code); there is no password-only re-check endpoint.
 - Passkeys: attestation is not requested or verified, there is no browser autofill for the username field, and unused enrolment links

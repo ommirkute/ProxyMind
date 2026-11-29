@@ -69,6 +69,7 @@ Who may do what in `pm-service` (ADR-0022, migration steps 1 and 6). Every publi
 | `UpdateSettings` | yes | no | no | yes | Change update settings and check for updates | `pm-api::route_perm`, `update_check`, `update_set` |
 | `MembersManage` | yes | no | no | yes | List members; change or remove their roles | `pm-api::a_few_rows_say_what_the_adr_says`, `pm-api::members_perm`, `pm-api::route_perm` |
 | `ProjectsCreate` | yes | no | no | yes | Create a project and name its first owner (on a project server, a server administrator's act; the account side checks who) | `pm-api::admin` |
+| `ProjectsImport` | yes | no | no | yes | Import a project file as a new project by rebuild (on a project server, a server administrator's act: fresh sign-in, the file is validated and rebuilt, the project opens in safe mode) | `pm-api::projects_import` |
 | `ProjectArchive` | yes | no | no | yes | Rename, archive and unarchive the project (fresh sign-in) | `pm-api::project_archive`, `pm-api::project_rename`, `pm-api::project_unarchive`, `pm-api::route_perm` |
 | `ProjectDelete` | yes | no | no | yes | Delete the project: it goes to the server's trash, and is removed with its backups when the trash expires | `pm-api::project_delete`, `pm-api::route_perm` |
 | `ProjectExport` | yes | no | no | yes | Export the whole project file: scrubbed of credentials, with them (a second sign-in) or sealed under a passphrase | `pm-api::project_export`, `pm-api::route_perm`, `project_export` |

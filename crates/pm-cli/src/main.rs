@@ -1467,6 +1467,28 @@ enum ServerProjectAction {
         #[arg(long, env = "PROXYMIND_SERVER_HOME")]
         server_home: Option<PathBuf>,
     },
+    /// Import a project file as a new project, by rebuild (ADR-0023 section 8): the file is read in quarantine and never
+    /// opened as a project; a new file is written from validated values, with a new project id, and the project opens in
+    /// safe mode until an owner confirms it. A sealed file (`.pmlock`) asks for its passphrase (PROXYMIND_PASSPHRASE or a
+    /// prompt).
+    Import {
+        /// The project file (or a sealed one).
+        file: PathBuf,
+        /// The name people see.
+        #[arg(long)]
+        name: String,
+        /// The first owner's username.
+        #[arg(long)]
+        owner: String,
+        /// The new project's storage quota in bytes (default: the server's).
+        #[arg(long)]
+        max_bytes: Option<i64>,
+        #[arg(long, env = "PROXYMIND_SERVER_HOME")]
+        server_home: Option<PathBuf>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// List the server's projects: id, name, state, where the file is, the cached size and exchange count, owners.
     List {
         #[arg(long, env = "PROXYMIND_SERVER_HOME")]
@@ -1585,6 +1607,9 @@ enum ServerProjectAction {
         /// The quota a new project gets, in bytes.
         #[arg(long)]
         default_max_bytes: Option<i64>,
+        /// The largest project file an import accepts, in bytes (default 2 GiB).
+        #[arg(long)]
+        max_import_bytes: Option<u64>,
         #[command(flatten)]
         home: ServerHomeArg,
     },
@@ -2312,7 +2337,7 @@ fn console_accounts(home: &std::path::Path) -> Result<pm_accounts::Accounts> {
 /// `proxymind server project create|list`.
 fn server_project_command(cli: &Cli, action: &ServerProjectAction) -> Result<()> {
     match action {
-        ServerProjectAction::Create { .. } | ServerProjectAction::List { .. } => {}
+        ServerProjectAction::Create { .. } | ServerProjectAction::List { .. } | ServerProjectAction::Import { .. } => {}
         other => return server_project_lifecycle(cli, other),
     }
     match action {
@@ -2328,6 +2353,60 @@ fn server_project_command(cli: &Cli, action: &ServerProjectAction) -> Result<()>
             accounts.set_default_project_if_unset(pm_accounts::CONSOLE, &p.id)?;
             out!("Created project {} \"{}\"; {} is its owner.", p.id, p.name, user.username);
             out!("A running server finds it at once: {}", format_args!("/api/v1/projects/{}", p.id));
+        }
+        ServerProjectAction::Import { file, name, owner, max_bytes, server_home, json } => {
+            let home = server_home_dir(cli, server_home.as_deref())?;
+            let accounts = console_accounts(&home)?;
+            let user = accounts
+                .get_user_by_username(owner)?
+                .with_context(|| format!("no account named {owner:?} on this server: the first owner must exist"))?;
+            let limits = accounts.host_limits()?;
+            let pass = if is_locked(file) { Some(pm_api::host::Passphrase::new(passphrase(false)?)) } else { None };
+            let job = pm_api::import_api::ImportJob {
+                accounts: &accounts,
+                server_home: &home,
+                limits: &limits,
+                acting: pm_accounts::CONSOLE,
+                name,
+                owner: &user.id,
+                max_bytes: *max_bytes,
+                passphrase: pass.as_ref(),
+            };
+            let (p, report) = pm_api::import_api::import_managed(&job, file).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if *json {
+                out!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "id": p.id, "name": p.name, "state": p.state, "owner": user.username,
+                        "original_project_id": report.original_project_id, "exchanges": report.exchanges,
+                        "audit_records": report.audit_records, "dropped_settings": report.dropped_settings,
+                        "inert": report.inert, "skipped": report.skipped, "safe_mode": true,
+                    }))?
+                );
+            } else {
+                out!(
+                    "Imported {} \"{}\" ({} exchanges); {} is its owner.",
+                    p.id,
+                    p.name,
+                    report.exchanges,
+                    user.username
+                );
+                out!(
+                    "It opens in safe mode: an owner reviews and trusts it (proxymind project trust, or the banner in the UI)."
+                );
+                for d in &report.dropped_settings {
+                    out!("  not copied: {d}");
+                }
+                for i in &report.inert {
+                    out!("  inert: {i}");
+                }
+                if report.audit_records > 0 {
+                    out!(
+                        "  the file's own audit log ({} records) is kept as a read-only segment",
+                        report.audit_records
+                    );
+                }
+            }
         }
         ServerProjectAction::List { server_home, json } => {
             let home = server_home_dir(cli, server_home.as_deref())?;
@@ -2517,6 +2596,7 @@ fn server_project_lifecycle(cli: &Cli, action: &ServerProjectAction) -> Result<(
             max_outbound_connections,
             max_projects,
             default_max_bytes,
+            max_import_bytes,
             home,
         } => {
             let (_, acc) = console_lifecycle(cli, home)?;
@@ -2546,6 +2626,9 @@ fn server_project_lifecycle(cli: &Cli, action: &ServerProjectAction) -> Result<(
             if let Some(n) = default_max_bytes.filter(|n| *n > 0) {
                 l.default_max_bytes = n;
             }
+            if let Some(n) = max_import_bytes.filter(|n| *n > 0) {
+                l.max_import_bytes = n;
+            }
             if l != before {
                 acc.set_host_limits(CONSOLE, &l)?;
                 out!("Saved. They apply the next time the server starts.");
@@ -2570,13 +2653,16 @@ fn server_project_lifecycle(cli: &Cli, action: &ServerProjectAction) -> Result<(
                 l.trash_days
             );
             out!(
-                "free_disk_watermark {}  max_projects {}  default_max_bytes {}",
+                "free_disk_watermark {}  max_projects {}  default_max_bytes {}  max_import_bytes {}",
                 l.free_disk_watermark,
                 l.max_projects,
-                l.default_max_bytes
+                l.default_max_bytes,
+                l.max_import_bytes
             );
         }
-        ServerProjectAction::Create { .. } | ServerProjectAction::List { .. } => unreachable!("handled by the caller"),
+        ServerProjectAction::Create { .. } | ServerProjectAction::List { .. } | ServerProjectAction::Import { .. } => {
+            unreachable!("handled by the caller")
+        }
     }
     Ok(())
 }
