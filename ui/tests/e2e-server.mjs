@@ -928,7 +928,8 @@ try {
     await op.getByTestId("account-page").waitFor();
     await op.locator('[data-testid^="oidc-link-"]').click();
     // The tab bar is already there before the round trip starts: wait for what only the finished one shows.
-    await op.getByText("Identity linked").waitFor();
+    // The toast only: the Account page's empty list says "No identity linked.", which a plain text match also finds.
+    await op.getByTestId("toast").getByText("Identity linked", { exact: true }).waitFor();
     await appLoaded(op);
     await go(op, "account");
     await op.getByTestId("identity-row").waitFor();
@@ -937,6 +938,8 @@ try {
     op.once("dialog", (d) => void d.accept());
     await op.getByTestId("identity-unlink").click();
     await op.getByText("Identity unlinked").waitFor();
+    // The toast comes before the list is read again: give the row a moment to go (it stays if the unlink failed).
+    await op.getByTestId("identity-row").first().waitFor({ state: "detached", timeout: 5000 }).catch(() => {});
     check((await op.getByTestId("identity-row").count()) === 0, "and unlinked again (the owner keeps a password and an authenticator)");
     check(idp.bad.length === 0, `the provider saw only well-formed requests: the exact redirect URI and PKCE S256${idp.bad.length ? " (" + idp.bad.join("; ") + ")" : ""}`);
     check(idp.tokens >= 3, "the provider issued tokens for each round trip");
