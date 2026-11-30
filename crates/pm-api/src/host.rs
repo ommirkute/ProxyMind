@@ -150,6 +150,24 @@ impl RunAsCheck for MembersCheck {
     }
 }
 
+/// Who is on a project, for `@handle` mentions in comments (ADR-0025): the members whose account is active, by handle.
+impl pm_service::MemberDirectory for MembersCheck {
+    fn members(&self, project_id: &str) -> Vec<pm_service::Member> {
+        let Ok(memberships) = self.0.members_of_project(project_id) else { return Vec::new() };
+        memberships
+            .into_iter()
+            .filter_map(|m| {
+                let user = self.0.get_user(&m.user_id).ok().flatten()?;
+                (user.status == pm_accounts::UserStatus::Active).then(|| pm_service::Member {
+                    user_id: user.id,
+                    handle: user.username,
+                    role: crate::server_mode::access_role(m.role),
+                })
+            })
+            .collect()
+    }
+}
+
 /// A passphrase on its way to a key derivation (ADR-0023 step 5). It has no `Debug` text, no `Display`, no `Clone`, a
 /// deserializer whose errors say nothing about the value, and it overwrites its bytes when dropped. It is never put in a
 /// log line, an audit record or an error.
@@ -534,6 +552,8 @@ impl ProjectHost {
         setup: Arc<ProxySetup>,
         fixed: bool,
     ) -> Entry {
+        // Mentions in comments are matched against this server's accounts, for the served project and an opened one alike.
+        service.set_member_directory(Some(self.members.clone() as Arc<dyn pm_service::MemberDirectory>));
         Entry {
             id: id.to_string(),
             name: Mutex::new(name.to_string()),

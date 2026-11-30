@@ -68,6 +68,11 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         ("POST", "/import/har") => Needs(Perm::TrafficImport),
         ("PUT", "/exchanges/{id}/annotation") | ("POST", "/organizer" | "/attack-paths") => Needs(Perm::NotesWrite),
         ("PATCH" | "DELETE", "/organizer/{id}") => Needs(Perm::NotesWrite),
+        // Comments (ADR-0025): the service asks again, and decides who may edit, delete or purge which comment.
+        ("GET", "/comments" | "/comments/counts" | "/comments/{id}/history") => Needs(Perm::CommentsRead),
+        ("POST", "/comments" | "/comments/check") | ("PATCH" | "DELETE", "/comments/{id}") => {
+            Needs(Perm::CommentsWrite)
+        }
         ("DELETE", "/memory/{id}") => Needs(Perm::MemoryDelete),
         ("DELETE", "/attack-paths/{id}") => Needs(Perm::AttackPathsDelete),
         ("GET" | "PUT", "/ui/{key}") => Needs(Perm::UiStateWrite),

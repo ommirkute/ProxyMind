@@ -5,9 +5,14 @@
 //!
 //! Two kinds of input. The raw bytes themselves (almost all stop at the header check, which is the point). And, when the
 //! first byte is odd, a valid project file with the remaining bytes read as patches `(offset, value)`: single bytes
-//! changed anywhere in a real file, which reaches the schema comparison, the typed reader and the blob checks.
+//! changed anywhere in a real file, which reaches the schema comparison, the typed reader, the blob checks and, since
+//! the template holds comments with revisions (ADR-0025), the comment checks: a rebuilt file never has an account as
+//! an author, a mention, or a revision chain with a gap.
 use libfuzzer_sys::fuzz_target;
-use pm_store::{NewExchange, RebuildLimits, RebuildOptions, SettingVerdict, SourceAudit, Store, rebuild_project};
+use pm_store::{
+    CommentChange, CommentInsert, NewComment, NewExchange, RebuildLimits, RebuildOptions, SettingVerdict, SourceAudit,
+    Store, rebuild_project,
+};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -17,7 +22,7 @@ fn dir() -> PathBuf {
     d
 }
 
-/// A valid project file with traffic, settings, an identity and an audit record, made once.
+/// A valid project file with traffic, settings, comments with revisions and an audit record, made once.
 fn template() -> &'static Vec<u8> {
     static T: OnceLock<Vec<u8>> = OnceLock::new();
     T.get_or_init(|| {
@@ -43,6 +48,31 @@ fn template() -> &'static Vec<u8> {
                     ..Default::default()
                 };
                 s.insert_exchange(&ex).expect("an exchange");
+            }
+            for n in 0..3 {
+                let c = NewComment {
+                    target_kind: "exchange".into(),
+                    target_id: 1,
+                    author_user: Some("u_fuzz".into()),
+                    author_name: "fuzz".into(),
+                    author_kind: "human".into(),
+                    author_role: "tester".into(),
+                    audience: if n == 0 { "working" } else { "all" }.into(),
+                    body: format!("comment {n}"),
+                    mentions: "[\"u_other\"]".into(),
+                    ts_ms: n,
+                    ..Default::default()
+                };
+                if let CommentInsert::Added(id) = s.insert_comment(&c, 200, 20_000).expect("a comment") {
+                    let change = CommentChange {
+                        body: format!("edited {n}"),
+                        audience: "all".into(),
+                        mentions: "[]".into(),
+                        actor: "fuzz".into(),
+                        ts_ms: n + 10,
+                    };
+                    s.change_comment(id, &change).expect("an edit");
+                }
             }
             s.set_setting("project_id", "aaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
             s.set_setting("roe", "version: 1\nscope:\n  include: [\"https://fuzz.example/\"]\n").unwrap();
@@ -83,7 +113,13 @@ fuzz_target!(|data: &[u8]| {
     let _ = std::fs::remove_file(&dest);
     std::fs::write(&src, &bytes).expect("write the input");
     let opts = RebuildOptions {
-        limits: RebuildLimits { max_file_bytes: 1 << 20, max_blob_raw: 1 << 20, max_total_raw: 8 << 20, max_dest_bytes: None },
+        limits: RebuildLimits {
+            max_file_bytes: 1 << 20,
+            max_blob_raw: 1 << 20,
+            max_total_raw: 8 << 20,
+            max_dest_bytes: None,
+            ..Default::default()
+        },
         new_project_id: "bbbbbbbbbbbbbbbbbbbbbbbb",
         imported_by: "human:fuzz",
         source_sha256: "00",
@@ -116,4 +152,15 @@ fn check_rebuilt(dest: &Path) {
     let id: String =
         conn.query_row("SELECT value FROM settings WHERE key = 'project_id'", [], |r| r.get(0)).expect("a project id");
     assert_eq!(id, "bbbbbbbbbbbbbbbbbbbbbbbb");
+    // Authors of a file are never trusted: no account, no mention, every name marked as imported, and the revisions of
+    // each comment run 1..n and end at the comment's own number.
+    let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM comments WHERE author_user IS NOT NULL OR mentions <> '[]'"), 0);
+    assert_eq!(n("SELECT count(*) FROM comments WHERE author_name NOT LIKE '% (imported)'"), 0);
+    assert_eq!(
+        n("SELECT count(*) FROM (SELECT r.comment_id FROM comment_revisions r JOIN comments c ON c.id = r.comment_id
+           GROUP BY r.comment_id HAVING min(r.revision) <> 1 OR max(r.revision) <> count(*) OR max(r.revision) <> c.revision)"),
+        0,
+        "a revision chain with a gap in a rebuilt file"
+    );
 }

@@ -454,6 +454,40 @@ pub const COPIED: &[Copied] = &[
             ("updated_ms", Int),
         ],
     },
+    // Comments (ADR-0025 step 1). Authors of a file are never trusted: `fix_row` clears the account and the mentions and
+    // marks every name as imported; the revision chain is checked after the copy (`check_comment_chains`).
+    Copied {
+        table: "comments",
+        cols: &[
+            ("id", Id),
+            ("target_kind", Tok(SHORT)),
+            ("target_id", Int),
+            ("issue_key", Tok(SHORT)),
+            ("author_user", TokO(SHORT)),
+            ("author_name", Text(SHORT)),
+            ("author_kind", Tok(SHORT)),
+            ("author_role", Tok(SHORT)),
+            ("audience", Tok(SHORT)),
+            ("body", Text(MEDIUM)),
+            ("mentions", Json(MEDIUM)),
+            ("revision", Int),
+            ("created_ms", Int),
+            ("edited_ms", IntO),
+            ("deleted_ms", IntO),
+            ("deleted_by", TextO(SHORT)),
+        ],
+    },
+    Copied {
+        table: "comment_revisions",
+        cols: &[
+            ("comment_id", Id),
+            ("revision", Id),
+            ("body", Text(MEDIUM)),
+            ("audience", Tok(SHORT)),
+            ("actor", Text(SHORT)),
+            ("ts_ms", Int),
+        ],
+    },
     Copied {
         table: "ai_scans",
         cols: &[
@@ -807,9 +841,80 @@ fn fix_row(table: &str, names: &[&str], row: &mut [Value], ctx: &mut Ctx<'_>) ->
                 ctx.inert.push("AI scans that were running are marked failed".into());
             }
         }
+        "comments" => {
+            // Nobody of the new server is the author of what a file says: the account is gone, the name stays as a label
+            // that says it was imported, and the people it mentioned are not notified of anything.
+            set(names, row, "author_user", Value::Null);
+            set(names, row, "mentions", Value::Text("[]".into()));
+            for n in ["author_name", "deleted_by"] {
+                if let Some(i) = idx(names, n)
+                    && let Value::Text(t) = &row[i]
+                {
+                    row[i] = Value::Text(imported_label(t));
+                }
+            }
+            let (kind, id) = (idx(names, "target_kind").map(|i| &row[i]), idx(names, "target_id").map(|i| &row[i]));
+            if let (Some(Value::Text(k)), Some(Value::Integer(id))) = (kind, id)
+                && k != "issue"
+                && *id < 1
+            {
+                return Err(format!("comments: a comment on a {k} must name it by a positive id"));
+            }
+        }
+        "comment_revisions" => {
+            if let Some(i) = idx(names, "actor")
+                && let Value::Text(t) = &row[i]
+            {
+                row[i] = Value::Text(imported_label(t));
+            }
+        }
         _ => {}
     }
     Ok(true)
+}
+
+/// A name from a file, as a label that says where it came from (`alice (imported)`), at most 256 bytes.
+fn imported_label(name: &str) -> String {
+    const MARK: &str = " (imported)";
+    if name.ends_with(MARK) {
+        return name.to_string();
+    }
+    let mut keep = (SHORT - MARK.len()).min(name.len());
+    while !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{MARK}", &name[..keep])
+}
+
+/// The revisions of every comment run 1, 2, 3 without a gap and end at the comment's own revision number. A comment with
+/// no revisions at all is fine: an export without secrets drops them.
+fn check_comment_chains(dst: &Connection) -> Result<(), ImportError> {
+    let mut stmt = dst
+        .prepare(
+            "SELECT r.comment_id, count(*), min(r.revision), max(r.revision), c.revision
+             FROM comment_revisions r LEFT JOIN comments c ON c.id = r.comment_id GROUP BY r.comment_id",
+        )
+        .map_err(failed)?;
+    let mut rows = stmt.query([]).map_err(failed)?;
+    while let Some(r) = rows.next().map_err(failed)? {
+        let (id, n, lo, hi): (i64, i64, i64, i64) = (
+            r.get(0).map_err(failed)?,
+            r.get(1).map_err(failed)?,
+            r.get(2).map_err(failed)?,
+            r.get(3).map_err(failed)?,
+        );
+        let head: Option<i64> = r.get(4).map_err(failed)?;
+        let Some(head) = head else {
+            return rejected(format!("comment_revisions: revisions of comment {id}, which the file does not have"));
+        };
+        if lo != 1 || hi != n {
+            return rejected(format!("comment {id}: its revisions are not numbered 1 to {n} without a gap"));
+        }
+        if head != n {
+            return rejected(format!("comment {id}: it says revision {head} but the file has {n} revisions of it"));
+        }
+    }
+    Ok(())
 }
 
 fn copy_table(src: &Connection, dst: &Connection, spec: &Copied, ctx: &mut Ctx<'_>) -> Result<u64, ImportError> {
@@ -1369,6 +1474,7 @@ fn rebuild_rest(
             }
             report.rows.push((spec.table.into(), n));
         }
+        check_comment_chains(dst)?;
 
         // The audit segments: earlier ones the source carried keep their numbers; this one is the next.
         let mut next = 1;

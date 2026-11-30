@@ -38,6 +38,8 @@ struct Canary {
     note: String,
     snapshot: String,
     audit: String,
+    /// The text of a comment on the project's exchange, for everyone (ADR-0025).
+    comment: String,
 }
 
 impl Canary {
@@ -48,11 +50,12 @@ impl Canary {
             note: format!("canary note {tag}"),
             snapshot: format!("canary snapshot {tag}"),
             audit: format!("canary-audit-{tag}"),
+            comment: format!("canary comment {tag}"),
         }
     }
 
-    fn all(&self) -> [&str; 5] {
-        [&self.host, &self.finding, &self.note, &self.snapshot, &self.audit]
+    fn all(&self) -> [&str; 6] {
+        [&self.host, &self.finding, &self.note, &self.snapshot, &self.audit, &self.comment]
     }
 }
 
@@ -110,6 +113,16 @@ async fn seed(m: &Multi, id: &str, c: &Canary) {
     )
     .unwrap();
     svc.organizer_add(&actor, ids[0], &c.note).unwrap();
+    // A comment for everyone (a viewer reads it) on the exchange, and an internal one on the finding that no viewer may.
+    let new = |kind: &str, id: i64, audience: &str| pm_service::NewCommentRequest {
+        kind: kind.into(),
+        id: Some(id),
+        body: c.comment.clone(),
+        audience: Some(audience.into()),
+        ..Default::default()
+    };
+    svc.comment_add(&actor, &new("exchange", ids[0], "all")).unwrap();
+    svc.comment_add(&actor, &new("finding", 1, "working")).unwrap();
     svc.model_snapshot_save(&actor, &c.snapshot).unwrap();
     svc.audit_system(&c.audit, json!({ "canary": true })).unwrap();
 }
@@ -383,7 +396,16 @@ async fn every_operation_as_every_caller_against_every_project_matches_the_commi
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_reads_their_own_canaries_and_never_the_others() {
     let w = World::start().await;
-    let reads = ["/exchanges", "/findings", "/organizer", "/model/snapshots", "/audit?limit=50"];
+    let reads = [
+        "/exchanges",
+        "/findings",
+        "/organizer",
+        "/model/snapshots",
+        "/audit?limit=50",
+        "/comments?kind=exchange&id=1",
+        "/comments?kind=finding&id=1",
+        "/comments/counts?kind=exchange&ids=1,2",
+    ];
     // (caller, target, whose canaries must show)
     for (c, t, own) in
         [(0, 0, &w.canary_a), (0, 1, &w.canary_b), (1, 1, &w.canary_b), (3, 0, &w.canary_a), (6, 1, &w.canary_b)]
@@ -393,6 +415,11 @@ async fn a_member_reads_their_own_canaries_and_never_the_others() {
         for r in reads {
             // A viewer does not read the audit log (alice at B).
             if r.starts_with("/audit") && (c, t) == (0, 1) {
+                continue;
+            }
+            // An agent reads comments only on targets in scope, and the canary exchanges are not (the matrix's MCP rows
+            // and `tests/comments.rs` cover agents).
+            if c >= 3 && r.starts_with("/comments") {
                 continue;
             }
             let (status, text) =
@@ -405,6 +432,9 @@ async fn a_member_reads_their_own_canaries_and_never_the_others() {
         }
         for canary in own.all() {
             if canary == own.audit && (c, t) == (0, 1) {
+                continue;
+            }
+            if canary == own.comment && c >= 3 {
                 continue;
             }
             assert!(seen.contains(canary), "{} at {} does not see {canary}", CALLERS[c], TARGETS[t]);
@@ -451,11 +481,29 @@ async fn one_account_with_two_roles_gets_each_on_its_own_project_concurrently() 
 async fn a_stream_on_one_project_never_carries_an_event_of_the_other() {
     let w = World::start().await;
     let (svc_a, svc_b) = (w.m.service(&w.a).await, w.m.service(&w.b).await);
+    // Comments are written by one person per project, so that an event names its project by its author (ADR-0025).
+    let author = |svc: &pm_service::Service, name: &str| {
+        let a = pm_service::pm_policy::Actor::parse(&format!("human:{name}")).unwrap();
+        svc.register_principal(&pm_service::access::Principal::new(a.clone(), pm_service::access::Role::Owner));
+        a
+    };
+    let (by_a, by_b) = (author(&svc_a, "author-a"), author(&svc_b, "author-b"));
     let writer = tokio::spawn(async move {
         for i in 0..40usize {
             let (ra, rb) = (exchange("stream-a.example", 100 + i), exchange("stream-b.example", 100 + i));
             let _ = svc_a.store_handle().write(|s| s.insert_exchanges(&[ra]));
             let _ = svc_b.store_handle().write(|s| s.insert_exchanges(&[rb]));
+            if i % 8 == 0 {
+                let new = |text: &str| pm_service::NewCommentRequest {
+                    kind: "exchange".into(),
+                    id: Some(1),
+                    body: text.into(),
+                    audience: Some("all".into()),
+                    ..Default::default()
+                };
+                svc_a.comment_add(&by_a, &new("stream canary a")).unwrap();
+                svc_b.comment_add(&by_b, &new("stream canary b")).unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     });
@@ -481,8 +529,16 @@ async fn a_stream_on_one_project_never_carries_an_event_of_the_other() {
     assert!(!on_a.contains("stream-b.example") && !on_a.contains(&w.canary_b.host), "A's stream carries an event of B");
     assert!(on_b.contains("stream-b.example"), "the stream on B carries B's events");
     assert!(!on_b.contains("stream-a.example") && !on_b.contains(&w.canary_a.host), "B's stream carries an event of A");
+    // Comment events (ADR-0025) follow the same line, and carry no text.
+    assert!(
+        on_a.contains("event: comments") && on_a.contains("author-a"),
+        "A's stream carries A's comments: {on_a:.300}"
+    );
+    assert!(on_b.contains("event: comments") && on_b.contains("author-b"), "B's stream carries B's comments");
+    assert!(!on_a.contains("author-b") && !on_b.contains("author-a"), "a comment event crossed projects");
+    assert!(!on_a.contains("stream canary") && !on_b.contains("stream canary"), "comment text travelled in an event");
     // An agent's stream shows it less, but never anything of the other project.
-    assert!(!tok_a.contains("stream-b.example") && !tok_a.contains(&w.canary_b.host));
+    assert!(!tok_a.contains("stream-b.example") && !tok_a.contains(&w.canary_b.host) && !tok_a.contains("author-b"));
     // A stream of a project the caller is not in is the uniform 404, and so is a token's at another project.
     for (c, t) in [(1, 0), (2, 1), (3, 1), (4, 0)] {
         let (status, body) =

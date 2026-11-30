@@ -172,6 +172,20 @@ pub fn operations() -> Vec<Operation> {
         op("post", "/organizer", "organizer_add", "Keep an exchange in the organizer.").body::<OrganizerAdd>().out::<OrganizerItem>(),
         op("patch", "/organizer/{id}", "organizer_update", "Change the status or note of an organizer item.").body::<OrganizerUpdate>().out::<OrganizerItem>(),
         op("delete", "/organizer/{id}", "organizer_delete", "Remove an item from the organizer.").json("Object with `deleted` (the id)."),
+        op("get", "/comments", "comments_list", "The comments on an exchange, a finding or a scanner lead, oldest first, as the caller may see them: a viewer only the ones for everyone, with secrets replaced by placeholders; an agent's wrapped as untrusted content.")
+            .query::<CommentsQuery>().out::<Vec<CommentView>>(),
+        op("get", "/comments/counts", "comment_counts", "How many live comments each of up to 500 exchanges, findings or leads has, as the caller may see them.")
+            .query::<CommentCountsQuery>().out::<CommentCounts>(),
+        op("post", "/comments", "comment_add", "Add a comment. A comment for everyone that holds a secret is refused with `422 secret_in_shared_comment` and a redacted `preview`; send it again with `accept_redacted` to store the redacted text.")
+            .body::<NewCommentRequest>().out::<CommentView>(),
+        op("post", "/comments/check", "comment_check", "Whether a text would be refused as a comment for everyone because it holds a secret, and what it would be stored as. Stores nothing.")
+            .body::<CommentCheckRequest>().out::<CommentCheck>(),
+        op("patch", "/comments/{id}", "comment_edit", "Change a comment's text or audience (its author only; a new revision is kept).")
+            .body::<CommentEdit>().out::<CommentView>(),
+        op("delete", "/comments/{id}", "comment_delete", "Delete a comment to a tombstone (its author or an owner). With `purge=true` (an owner, fresh sign-in on a server) the text of every revision is blanked as well.")
+            .query::<CommentDeleteQuery>().json("Object with `deleted` (the id) and `purged`."),
+        op("get", "/comments/{id}/history", "comment_history", "Every revision of a comment: for its author while it lives, and for an owner always.")
+            .out::<Vec<CommentRevisionView>>(),
         op("post", "/engage/comments", "engage_comments", "Comments found in recorded responses.").body::<EngageFilter>().out::<Vec<FoundComment>>(),
         op("post", "/engage/scripts", "engage_scripts", "Scripts found in recorded responses.").body::<EngageFilter>().out::<Vec<FoundScript>>(),
         op("post", "/engage/js-endpoints", "engage_js_endpoints", "Endpoints referenced from recorded JavaScript.").body::<EngageFilter>().out::<Vec<FoundEndpoint>>(),

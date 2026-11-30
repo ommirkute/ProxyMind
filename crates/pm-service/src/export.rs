@@ -19,7 +19,11 @@
 //! * upstream proxy passwords: blank;
 //! * match-and-replace rules that change a request (they add and swap tokens and cookies): text hidden and the rule
 //!   switched off, so `[hidden]` is never sent anywhere (rules for responses are kept);
-//! * workflows: request templates, edit values and transform values hidden, as an agent sees a definition.
+//! * workflows: request templates, edit values and transform values hidden, as an agent sees a definition;
+//! * comments (ADR-0025): every live comment's text becomes a marker and the revisions are dropped, whatever the audience
+//!   (an internal comment is raw text a tester typed and may quote a credential, and the pattern redactor is not a
+//!   promise); who wrote what, when, on which target and for whom is kept, so counts and "who talked" survive. A deleted
+//!   comment has no text left in the file's heads, and its revisions go with the rest. An export with secrets keeps all.
 //!
 //! Accounts, tokens, model keys and integration secrets are not in a project file at all. **Recorded traffic is not
 //! changed**: a cookie in a captured request stays, because ADR-0002 forbids rewriting evidence. A setting that cannot
@@ -59,6 +63,10 @@ pub struct ScrubReport {
     pub upstream_passwords: usize,
     pub workflow_steps: usize,
     pub rules_hidden: usize,
+    /// Comments whose text was replaced by a marker.
+    pub comments: usize,
+    /// Comment revisions dropped.
+    pub comment_revisions: usize,
     /// Settings that could not be read and were emptied.
     pub emptied: Vec<String>,
 }
@@ -217,6 +225,9 @@ pub fn scrub_secrets(store: &mut Store) -> Result<ScrubReport> {
     setting(NETWORK_SETTING, "{}", &scrub_network)?;
     setting(WORKFLOWS_SETTING, "[]", &scrub_workflows)?;
     setting(crate::RULES_SETTING, "[]", &scrub_rules)?;
+    let (comments, revisions) = store.scrub_comments(crate::comments::SCRUBBED_MARKER)?;
+    report.comments = comments as usize;
+    report.comment_revisions = revisions as usize;
     Ok(report)
 }
 

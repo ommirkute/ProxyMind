@@ -517,3 +517,101 @@ fn a_rebuild_that_runs_past_its_time_limit_is_stopped_and_leaves_nothing() {
     let ok = run(&single, &dest, RebuildLimits::default()).unwrap();
     assert_eq!(ok.exchanges, 6000);
 }
+
+// ---- comments (ADR-0025 step 1) ------------------------------------------------------------------------------------
+
+const COMMENTS_SQL: &str = "
+    INSERT INTO comments (id, target_kind, target_id, issue_key, author_user, author_name, author_kind, author_role,
+        audience, body, mentions, revision, created_ms, edited_ms, deleted_ms, deleted_by)
+      VALUES (1,'exchange',1,'','u_alice','alice','human','tester','working','second text','[\"u_bob\"]',2,10,20,NULL,NULL),
+             (2,'issue',0,'0123456789abcdef','u_bob','claude','agent','tester','working','','[]',1,11,NULL,12,'owner'),
+             (3,'finding',1,'',NULL,'carol (imported)','human','viewer','all','shared','[]',1,13,NULL,NULL,NULL);
+    INSERT INTO comment_revisions (comment_id, revision, body, audience, actor, ts_ms)
+      VALUES (1,1,'first text','working','alice',10), (1,2,'second text','working','alice',20),
+             (2,1,'was here','working','claude',11), (3,1,'shared','all','carol (imported)',13);";
+
+#[test]
+fn comments_are_rebuilt_with_cleared_authors_and_their_text_and_revisions() {
+    let d = Dir::new();
+    let dest = d.file("new.pmproj");
+    let rep = run(&hostile(&d, "comments.pmproj", COMMENTS_SQL), &dest, RebuildLimits::default()).unwrap();
+    assert!(
+        rep.rows.contains(&("comments".to_string(), 3)) && rep.rows.contains(&("comment_revisions".to_string(), 4))
+    );
+    let c = Connection::open(&dest).unwrap();
+    let text = |sql: &str| -> String { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    // Nobody of the new server is the author, and nobody is notified.
+    assert_eq!(count("SELECT count(*) FROM comments WHERE author_user IS NOT NULL"), 0);
+    assert_eq!(count("SELECT count(*) FROM comments WHERE mentions <> '[]'"), 0);
+    assert_eq!(text("SELECT author_name FROM comments WHERE id = 1"), "alice (imported)");
+    assert_eq!(text("SELECT author_name FROM comments WHERE id = 3"), "carol (imported)", "not marked twice");
+    assert_eq!(text("SELECT deleted_by FROM comments WHERE id = 2"), "owner (imported)");
+    assert_eq!(text("SELECT actor FROM comment_revisions WHERE comment_id = 1 AND revision = 1"), "alice (imported)");
+    // What is kept as written: the role, the audience, the text, the tombstone, the times, the revision chain.
+    assert_eq!(text("SELECT author_role FROM comments WHERE id = 3"), "viewer");
+    assert_eq!(text("SELECT audience FROM comments WHERE id = 1"), "working");
+    assert_eq!(text("SELECT body FROM comments WHERE id = 1"), "second text");
+    assert_eq!(text("SELECT body FROM comment_revisions WHERE comment_id = 1 AND revision = 1"), "first text");
+    assert_eq!(count("SELECT deleted_ms FROM comments WHERE id = 2"), 12);
+    assert_eq!(count("SELECT count(*) FROM comment_revisions"), 4);
+    // The new file is a project like any other: the revision triggers are there.
+    assert!(c.execute("DELETE FROM comment_revisions", []).is_err());
+    assert!(c.execute("UPDATE comment_revisions SET body = 'x'", []).is_err());
+}
+
+#[test]
+fn a_gap_in_a_revision_chain_an_over_long_body_a_bad_enum_and_bad_text_are_refused() {
+    let d = Dir::new();
+    let ignore = "PRAGMA ignore_check_constraints = ON;";
+    for (name, extra, expect) in [
+        ("gap", "DELETE FROM comment_revisions WHERE comment_id = 1 AND revision = 1;", "without a gap"),
+        ("gap2", "UPDATE comment_revisions SET revision = 3 WHERE comment_id = 1 AND revision = 2;", "without a gap"),
+        ("head", "UPDATE comments SET revision = 5 WHERE id = 1;", "says revision 5"),
+        ("orphan", "INSERT INTO comment_revisions VALUES (99, 1, 'x', 'all', 'a', 1);", "does not have"),
+        (
+            "long",
+            "UPDATE comments SET body = (SELECT replace(hex(zeroblob(5000)), '00', 'ab')) WHERE id = 3;",
+            "over the limit",
+        ),
+        ("kind", "UPDATE comments SET target_kind = 'report' WHERE id = 3;", "constraint"),
+        ("audience", "UPDATE comments SET audience = 'everyone' WHERE id = 3;", "constraint"),
+        ("utf8", "UPDATE comments SET body = CAST(x'fffe41' AS TEXT) WHERE id = 3;", "UTF-8"),
+        ("target", "UPDATE comments SET target_id = 0 WHERE id = 3;", "positive id"),
+    ] {
+        // A file made by someone who took the revision triggers off, edited, and put them back as they were: the schema is
+        // the one this release makes, so only the content checks can refuse it.
+        let p = hostile(&d, &format!("{name}.pmproj"), &format!("{ignore}{COMMENTS_SQL}"));
+        let c = Connection::open(&p).unwrap();
+        let triggers: Vec<(String, String)> = c
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'comment_revisions'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (t, _) in &triggers {
+            c.execute_batch(&format!("DROP TRIGGER {t}")).unwrap();
+        }
+        c.execute_batch(&format!("PRAGMA foreign_keys = OFF; {ignore}{extra}")).unwrap();
+        for (_, sql) in &triggers {
+            c.execute_batch(sql).unwrap();
+        }
+        drop(c);
+        let why = reject(&p, &d);
+        assert!(why.contains(expect), "{name}: {why}");
+    }
+}
+
+#[test]
+fn a_file_whose_comments_lost_their_revisions_is_accepted() {
+    // What an export without secrets looks like: the heads with a marker, no revisions.
+    let d = Dir::new();
+    let sql = "INSERT INTO comments (id, target_kind, target_id, author_name, author_kind, author_role, audience, body,
+                   revision, created_ms) VALUES (1,'exchange',4,'alice','human','tester','working','[removed]',3,10);";
+    let dest = d.file("new.pmproj");
+    run(&hostile(&d, "scrubbed.pmproj", sql), &dest, RebuildLimits::default()).unwrap();
+    let c = Connection::open(&dest).unwrap();
+    let n: i64 = c.query_row("SELECT count(*) FROM comments WHERE revision = 3", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+}

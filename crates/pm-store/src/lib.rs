@@ -5,6 +5,7 @@
 //! (static files, repeated replays) are stored once.
 
 mod capture;
+mod comments;
 mod import;
 mod integrations;
 mod storage;
@@ -15,6 +16,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 pub use capture::*;
+pub use comments::*;
 pub use import::*;
 pub use integrations::*;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -601,6 +603,49 @@ CREATE TABLE IF NOT EXISTS capture_marks (
     last_addr  TEXT,
     PRIMARY KEY (actor, instance, kind)
 ) WITHOUT ROWID;
+"#,
+    r#"
+-- Comments on exchanges, findings and scanner leads (ADR-0025 step 1). `comments` is the current head of each comment;
+-- `comment_revisions` is every text it ever had, append-only: an UPDATE may only blank the text (an owner's purge, for
+-- the day a real secret was posted) and a DELETE is refused. A deleted comment keeps its row as a tombstone
+-- (`deleted_ms`, `deleted_by`, empty `body`). `target_kind` is `exchange` or `finding` (`target_id`) or `issue` (a
+-- scanner lead named by `issue_key`, `target_id` 0). `author_user` is the account (NULL in single-user mode and for an
+-- imported comment); `author_name` is the handle or the token's name. `mentions` is a JSON list of user ids.
+CREATE TABLE IF NOT EXISTS comments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('exchange', 'finding', 'issue')),
+    target_id   INTEGER NOT NULL DEFAULT 0,
+    issue_key   TEXT NOT NULL DEFAULT '',
+    author_user TEXT,
+    author_name TEXT NOT NULL,
+    author_kind TEXT NOT NULL CHECK (author_kind IN ('human', 'agent')),
+    author_role TEXT NOT NULL CHECK (author_role IN ('owner', 'tester', 'viewer')),
+    audience    TEXT NOT NULL CHECK (audience IN ('working', 'all')),
+    body        TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 8192),
+    mentions    TEXT NOT NULL DEFAULT '[]',
+    revision    INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_ms  INTEGER NOT NULL,
+    edited_ms   INTEGER,
+    deleted_ms  INTEGER,
+    deleted_by  TEXT,
+    CHECK ((target_kind = 'issue') = (issue_key <> ''))
+);
+CREATE INDEX IF NOT EXISTS comments_target ON comments(target_kind, target_id, issue_key);
+CREATE TABLE IF NOT EXISTS comment_revisions (
+    comment_id INTEGER NOT NULL REFERENCES comments(id),
+    revision   INTEGER NOT NULL CHECK (revision >= 1),
+    body       TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 8192),
+    audience   TEXT NOT NULL CHECK (audience IN ('working', 'all')),
+    actor      TEXT NOT NULL,
+    ts_ms      INTEGER NOT NULL,
+    PRIMARY KEY (comment_id, revision)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS comment_revisions_no_update BEFORE UPDATE ON comment_revisions
+WHEN NEW.comment_id IS NOT OLD.comment_id OR NEW.revision IS NOT OLD.revision OR NEW.audience IS NOT OLD.audience
+  OR NEW.actor IS NOT OLD.actor OR NEW.ts_ms IS NOT OLD.ts_ms OR NEW.body <> ''
+BEGIN SELECT RAISE(ABORT, 'comment revisions are append-only (only a purge may blank the text)'); END;
+CREATE TRIGGER IF NOT EXISTS comment_revisions_no_delete BEFORE DELETE ON comment_revisions
+BEGIN SELECT RAISE(ABORT, 'comment revisions are append-only'); END;
 "#,
 ];
 
@@ -3178,7 +3223,7 @@ mod tests {
                  ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 10) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 11) as i64).unwrap();
             let has: i64 = conn
                 .query_row("SELECT count(*) FROM pragma_table_info('exchanges') WHERE name = 'client_addr'", [], |r| {
                     r.get(0)
@@ -3221,7 +3266,7 @@ mod tests {
                  DROP TABLE integration_deliveries; ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 9) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 10) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         let old = s.get_exchange(old_id).unwrap().unwrap();
@@ -3258,7 +3303,7 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch("ALTER TABLE identities DROP COLUMN hosts;").unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 3) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 4) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         let old = s.get_identity("alice").unwrap().unwrap();

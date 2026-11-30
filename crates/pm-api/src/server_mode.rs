@@ -450,10 +450,14 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim()).filter(|t| !t.is_empty())
 }
 
-/// May a token whose role is `viewer` make this request? Reads only; the MCP endpoint decides for itself (it refuses
-/// `tools/call` for a viewer, but answers `initialize` and `tools/list`).
+/// May a token whose role is `viewer` make this request? Reads, and adding a comment (ADR-0025: a viewer, a viewer's
+/// token included, comments on what they can read; the service still holds it to a viewer's limits, and a token never
+/// edits or deletes a comment). The MCP endpoint decides for itself (it refuses `tools/call` for a viewer, but answers
+/// `initialize` and `tools/list`).
 pub(crate) fn viewer_may(method: &Method, path: &str) -> bool {
-    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || path == MCP_PATH
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        || path == MCP_PATH
+        || (*method == Method::POST && matches!(path, "/api/v1/comments" | "/api/v1/comments/check"))
 }
 
 pub(crate) const MCP_PATH: &str = "/api/v1/mcp";

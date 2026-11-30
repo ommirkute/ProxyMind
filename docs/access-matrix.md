@@ -99,6 +99,13 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `POST /organizer` | allow | allow | deny | allow | deny | deny |
 | `PATCH /organizer/{id}` | allow | allow | deny | allow | deny | deny |
 | `DELETE /organizer/{id}` | allow | allow | deny | allow | deny | deny |
+| `GET /comments` | allow | allow | allow | allow | allow | deny |
+| `GET /comments/counts` | allow | allow | allow | allow | allow | deny |
+| `POST /comments` | allow | allow | allow | allow | allow | deny |
+| `POST /comments/check` | allow | allow | allow | allow | allow | deny |
+| `PATCH /comments/{id}` | allow | allow | allow | deny | deny | deny |
+| `DELETE /comments/{id}` | allow | allow | allow | deny | deny | deny |
+| `GET /comments/{id}/history` | allow | allow | allow | deny | deny | deny |
 | `POST /engage/comments` | allow | allow | allow | allow | deny | deny |
 | `POST /engage/scripts` | allow | allow | allow | allow | deny | deny |
 | `POST /engage/js-endpoints` | allow | allow | allow | allow | deny | deny |
@@ -368,6 +375,8 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `organizer_add` | allow | allow | deny | allow | deny | deny |
 | `organizer_list` | allow | allow | allow | allow | allow | deny |
 | `organizer_update` | allow | allow | deny | allow | deny | deny |
+| `comment_list` | allow | allow | allow | allow | allow | deny |
+| `comment_add` | allow | allow | allow | allow | allow | deny |
 | `engage_csrf_poc` | allow | allow | allow | allow | allow | deny |
 | `engage_clickjacking` | allow | allow | allow | allow | allow | deny |
 | `plugin_list` | allow | allow | deny | allow | deny | deny |
@@ -407,7 +416,7 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 
 ## The capture token
 
-A `capture` token (ADR-0023 step 7, `pm3_capture_`, acting as `capture:<name>`) may upload captured traffic to its own project and read its own upload cursor, and nothing else: it cannot read history, send, change a setting, list projects, open the event stream or call MCP. All 290 REST routes (each as a legacy path and as the prefixed one) and all 88 MCP tools were driven with one; apart from the public sign-in routes that need no credential, these are the only ones that let it through:
+A `capture` token (ADR-0023 step 7, `pm3_capture_`, acting as `capture:<name>`) may upload captured traffic to its own project and read its own upload cursor, and nothing else: it cannot read history, send, change a setting, list projects, open the event stream or call MCP. All 297 REST routes (each as a legacy path and as the prefixed one) and all 90 MCP tools were driven with one; apart from the public sign-in routes that need no credential, these are the only ones that let it through:
 
 - `GET /capture/cursor`
 - `POST /capture`

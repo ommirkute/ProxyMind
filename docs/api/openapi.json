@@ -2785,6 +2785,295 @@
         ],
         "type": "object"
       },
+      "CommentCheck": {
+        "description": "What `POST /comments/check` found; nothing is stored.",
+        "properties": {
+          "holds_secret": {
+            "description": "Whether the text holds what looks like a secret (a token, cookie, key or password): a comment for everyone with\nthis text would be refused.",
+            "type": "boolean"
+          },
+          "redacted": {
+            "description": "The text with the secrets replaced by placeholders (empty when there is none).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "holds_secret",
+          "redacted"
+        ],
+        "type": "object"
+      },
+      "CommentCheckRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /comments/check`.",
+        "properties": {
+          "body": {
+            "default": "",
+            "description": "The text to check, as it would be sent in a comment for everyone.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "CommentCounts": {
+        "description": "Live comments per target, as one reader may see them.",
+        "properties": {
+          "counts": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "description": "Target id (or issue key) to its number of live comments; a target with none is absent.",
+            "type": "object"
+          },
+          "kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "counts"
+        ],
+        "type": "object"
+      },
+      "CommentCountsQuery": {
+        "additionalProperties": false,
+        "description": "Query of `GET /comments/counts`.",
+        "properties": {
+          "ids": {
+            "default": "",
+            "description": "Comma-separated ids (for `exchange` and `finding`) or issue keys (for `issue`): at most 500.",
+            "type": "string"
+          },
+          "kind": {
+            "default": "",
+            "description": "`exchange`, `finding` or `issue`.",
+            "enum": [
+              "exchange",
+              "finding",
+              "issue"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "CommentDeleteQuery": {
+        "additionalProperties": false,
+        "description": "Query of `DELETE /comments/{id}`.",
+        "properties": {
+          "purge": {
+            "default": false,
+            "description": "An owner's purge: blank the text of every revision (for the day a real secret was posted). Needs a fresh sign-in\non a project server.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "CommentEdit": {
+        "additionalProperties": false,
+        "description": "Body of `PATCH /comments/{id}`; unset fields stay as they are.",
+        "properties": {
+          "accept_redacted": {
+            "default": false,
+            "description": "As for a new comment: store the redacted text instead of refusing.",
+            "type": "boolean"
+          },
+          "audience": {
+            "default": null,
+            "description": "The new audience: `working` or `all`. Widening runs the secret check again.",
+            "enum": [
+              "working",
+              "all"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "default": null,
+            "description": "The new text (replaces the old; a revision is kept).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CommentRevisionView": {
+        "description": "One text a comment had.",
+        "properties": {
+          "actor": {
+            "description": "Who wrote this revision.",
+            "type": "string"
+          },
+          "audience": {
+            "type": "string"
+          },
+          "body": {
+            "description": "As this reader may see it (see [`CommentView::body`]); empty once purged.",
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ts_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "body",
+          "audience",
+          "actor",
+          "ts_ms"
+        ],
+        "type": "object"
+      },
+      "CommentView": {
+        "description": "A comment as one reader may see it.",
+        "properties": {
+          "audience": {
+            "description": "`working` or `all`.",
+            "type": "string"
+          },
+          "author": {
+            "description": "The author's handle; for an agent, its token's name.",
+            "type": "string"
+          },
+          "author_kind": {
+            "description": "`human` or `agent` (the UI shows an agent badge).",
+            "type": "string"
+          },
+          "author_role": {
+            "description": "The author's role when they wrote it.",
+            "type": "string"
+          },
+          "body": {
+            "description": "The text as this reader may see it: secrets replaced by placeholders for a viewer (and for an agent when the\nrules ask), wrapped as untrusted content for an agent. Empty for a deleted comment. Plain text: show it as text.",
+            "type": "string"
+          },
+          "created_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "deleted": {
+            "description": "Deleted: only a tombstone is left, with no text.",
+            "type": "boolean"
+          },
+          "deleted_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deleted_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "edited_ms": {
+            "description": "When it was last edited (the UI shows \"edited\").",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "issue_key": {
+            "description": "The lead's key (empty for an exchange or finding).",
+            "type": "string"
+          },
+          "mentions": {
+            "description": "The handles the comment names.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mine": {
+            "description": "Whether the reader is the author.",
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "target_id": {
+            "description": "The exchange's or finding's id; 0 for an issue.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "target_kind": {
+            "description": "`exchange`, `finding` or `issue`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "target_kind",
+          "target_id",
+          "issue_key",
+          "author",
+          "author_kind",
+          "author_role",
+          "audience",
+          "body",
+          "mentions",
+          "revision",
+          "created_ms",
+          "edited_ms",
+          "deleted",
+          "deleted_ms",
+          "deleted_by",
+          "mine"
+        ],
+        "type": "object"
+      },
+      "CommentsQuery": {
+        "additionalProperties": false,
+        "description": "Query of `GET /comments`.",
+        "properties": {
+          "id": {
+            "default": null,
+            "description": "The exchange's or finding's id (for `kind` `exchange` or `finding`).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "issue_key": {
+            "default": null,
+            "description": "The lead's `issue_key`, as `GET /scan/issues` lists it (for `kind` `issue`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "default": "",
+            "description": "What the thread is on: `exchange`, `finding` or `issue` (a passive-scan lead).",
+            "enum": [
+              "exchange",
+              "finding",
+              "issue"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "CompareBody": {
         "description": "Body of `POST /tools/compare`.",
         "properties": {
@@ -9247,6 +9536,62 @@
         ],
         "type": "object"
       },
+      "NewCommentRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /comments`.",
+        "properties": {
+          "accept_redacted": {
+            "default": false,
+            "description": "For a comment for everyone that holds what looks like a secret: store the redacted text instead of refusing\n(`422 secret_in_shared_comment`).",
+            "type": "boolean"
+          },
+          "audience": {
+            "default": null,
+            "description": "Who may read it: `working` (owners, testers and agents) or `all` (viewers too). Default: `working` for an owner\nor tester, `all` for a viewer; an agent's is always `working`.",
+            "enum": [
+              "working",
+              "all"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "default": "",
+            "description": "The text, as plain text: at most 8192 bytes (a viewer 4096, an agent 2048).",
+            "type": "string"
+          },
+          "id": {
+            "default": null,
+            "description": "The exchange's or finding's id (for `kind` `exchange` or `finding`).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "issue_key": {
+            "default": null,
+            "description": "The lead's `issue_key` (for `kind` `issue`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "default": "",
+            "description": "What the comment is on: `exchange`, `finding` or `issue` (a passive-scan lead).",
+            "enum": [
+              "exchange",
+              "finding",
+              "issue"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "NewFinding": {
         "additionalProperties": false,
         "properties": {
@@ -13491,6 +13836,10 @@
             },
             "type": "array"
           },
+          "issue_key": {
+            "description": "The lead's key: the first 16 hex characters of blake3 over `check | origin | path`. The same lead has the same\nkey after a re-scan, so it names the thread of comments on it (`kind: \"issue\"`, ADR-0025).",
+            "type": "string"
+          },
           "origin": {
             "description": "scheme://host[:port]",
             "type": "string"
@@ -13514,7 +13863,8 @@
           "path",
           "evidence",
           "count",
-          "exchange_ids"
+          "exchange_ids",
+          "issue_key"
         ],
         "type": "object"
       },
@@ -22292,6 +22642,360 @@
         "summary": "Start the out-of-band SMTP listener."
       }
     },
+    "/api/v1/comments": {
+      "get": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/comments`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "comments_list_legacy",
+        "parameters": [
+          {
+            "description": "What the thread is on: `exchange`, `finding` or `issue` (a passive-scan lead).",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "default": "",
+              "enum": [
+                "exchange",
+                "finding",
+                "issue"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "The exchange's or finding's id (for `kind` `exchange` or `finding`).",
+            "in": "query",
+            "name": "id",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The lead's `issue_key`, as `GET /scan/issues` lists it (for `kind` `issue`).",
+            "in": "query",
+            "name": "issue_key",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CommentView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "The comments on an exchange, a finding or a scanner lead, oldest first, as the caller may see them: a viewer only the ones for everyone, with secrets replaced by placeholders; an agent's wrapped as untrusted content."
+      },
+      "post": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/comments`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "comment_add_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewCommentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommentView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Add a comment. A comment for everyone that holds a secret is refused with `422 secret_in_shared_comment` and a redacted `preview`; send it again with `accept_redacted` to store the redacted text."
+      }
+    },
+    "/api/v1/comments/check": {
+      "post": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/comments/check`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "comment_check_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommentCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommentCheck"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Whether a text would be refused as a comment for everyone because it holds a secret, and what it would be stored as. Stores nothing."
+      }
+    },
+    "/api/v1/comments/counts": {
+      "get": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/comments/counts`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "comment_counts_legacy",
+        "parameters": [
+          {
+            "description": "`exchange`, `finding` or `issue`.",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "default": "",
+              "enum": [
+                "exchange",
+                "finding",
+                "issue"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated ids (for `exchange` and `finding`) or issue keys (for `issue`): at most 500.",
+            "in": "query",
+            "name": "ids",
+            "required": false,
+            "schema": {
+              "default": "",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommentCounts"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "How many live comments each of up to 500 exchanges, findings or leads has, as the caller may see them."
+      }
+    },
+    "/api/v1/comments/{id}": {
+      "delete": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/comments/{id}`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "comment_delete_legacy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "An owner's purge: blank the text of every revision (for the day a real secret was posted). Needs a fresh sign-in\non a project server.",
+            "in": "query",
+            "name": "purge",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Object with `deleted` (the id) and `purged`.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Delete a comment to a tombstone (its author or an owner). With `purge=true` (an owner, fresh sign-in on a server) the text of every revision is blanked as well."
+      },
+      "patch": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/comments/{id}`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "comment_edit_legacy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommentEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommentView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Change a comment's text or audience (its author only; a new revision is kept)."
+      }
+    },
+    "/api/v1/comments/{id}/history": {
+      "get": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/comments/{id}/history`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "comment_history_legacy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CommentRevisionView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Every revision of a comment: for its author while it lives, and for an owner always."
+      }
+    },
     "/api/v1/coverage": {
       "get": {
         "deprecated": true,
@@ -28996,6 +29700,420 @@
           }
         },
         "summary": "Start the out-of-band SMTP listener."
+      }
+    },
+    "/api/v1/projects/{project_id}/comments": {
+      "get": {
+        "operationId": "comments_list",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "What the thread is on: `exchange`, `finding` or `issue` (a passive-scan lead).",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "default": "",
+              "enum": [
+                "exchange",
+                "finding",
+                "issue"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "The exchange's or finding's id (for `kind` `exchange` or `finding`).",
+            "in": "query",
+            "name": "id",
+            "required": false,
+            "schema": {
+              "default": null,
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The lead's `issue_key`, as `GET /scan/issues` lists it (for `kind` `issue`).",
+            "in": "query",
+            "name": "issue_key",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CommentView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "The comments on an exchange, a finding or a scanner lead, oldest first, as the caller may see them: a viewer only the ones for everyone, with secrets replaced by placeholders; an agent's wrapped as untrusted content."
+      },
+      "post": {
+        "operationId": "comment_add",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewCommentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommentView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Add a comment. A comment for everyone that holds a secret is refused with `422 secret_in_shared_comment` and a redacted `preview`; send it again with `accept_redacted` to store the redacted text."
+      }
+    },
+    "/api/v1/projects/{project_id}/comments/check": {
+      "post": {
+        "operationId": "comment_check",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommentCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommentCheck"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Whether a text would be refused as a comment for everyone because it holds a secret, and what it would be stored as. Stores nothing."
+      }
+    },
+    "/api/v1/projects/{project_id}/comments/counts": {
+      "get": {
+        "operationId": "comment_counts",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "`exchange`, `finding` or `issue`.",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "default": "",
+              "enum": [
+                "exchange",
+                "finding",
+                "issue"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated ids (for `exchange` and `finding`) or issue keys (for `issue`): at most 500.",
+            "in": "query",
+            "name": "ids",
+            "required": false,
+            "schema": {
+              "default": "",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommentCounts"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "How many live comments each of up to 500 exchanges, findings or leads has, as the caller may see them."
+      }
+    },
+    "/api/v1/projects/{project_id}/comments/{id}": {
+      "delete": {
+        "operationId": "comment_delete",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "An owner's purge: blank the text of every revision (for the day a real secret was posted). Needs a fresh sign-in\non a project server.",
+            "in": "query",
+            "name": "purge",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Object with `deleted` (the id) and `purged`.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Delete a comment to a tombstone (its author or an owner). With `purge=true` (an owner, fresh sign-in on a server) the text of every revision is blanked as well."
+      },
+      "patch": {
+        "operationId": "comment_edit",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommentEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommentView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Change a comment's text or audience (its author only; a new revision is kept)."
+      }
+    },
+    "/api/v1/projects/{project_id}/comments/{id}/history": {
+      "get": {
+        "operationId": "comment_history",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CommentRevisionView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Every revision of a comment: for its author while it lives, and for an owner always."
       }
     },
     "/api/v1/projects/{project_id}/coverage": {

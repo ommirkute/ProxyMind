@@ -204,6 +204,12 @@ const TABLE_DECISIONS: &[(&str, &str)] = &[
     ("authz_results", "evidence: authorization test results"),
     ("hypotheses", "text a person or an agent wrote, through the redactor"),
     ("organizer", "notes a person wrote"),
+    (
+        "comments",
+        "scrubbed: every live comment's text becomes a marker (an internal comment is raw text a tester typed); who, when, \
+         target and audience stay",
+    ),
+    ("comment_revisions", "scrubbed: dropped (every earlier text of a comment); the head keeps only the marker"),
     ("agent_memory", "text an agent wrote, through the redactor"),
     ("assistant_chats", "model conversation, through the redactor"),
     ("ai_scans", "model scan log, through the redactor"),
@@ -337,4 +343,101 @@ fn rules_that_change_a_request_are_never_audited_in_the_clear_and_leave_a_scrubb
     assert_eq!(made.scrub.as_ref().map(|r| r.rules_hidden), Some(2));
     // The live project is untouched.
     assert!(svc.match_replace_rules().unwrap()[0].replace.contains("S3CR3T_RULE_TOKEN"));
+}
+
+// ---- ADR-0025 step 1: comments in an export ---------------------------------------------------------------------
+
+/// A working comment, an edited one (its first revision too) and a tombstone, each with a seeded secret: an export
+/// without secrets has no byte of any of them, keeps who wrote what where and when, and the export with secrets keeps all.
+#[test]
+fn an_export_without_secrets_has_no_comment_text_a_revision_or_a_tombstones_text_and_keeps_the_counts() {
+    use pm_service::{CommentEdit, NewCommentRequest};
+    let dir = temp("comments");
+    let mut store = Store::open(&dir.join("p.pmproj")).unwrap();
+    let id = store
+        .insert_exchange(&pm_service::pm_store::NewExchange {
+            ts_ms: 1,
+            source: "proxy".into(),
+            actor_id: "human:local".into(),
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: 80,
+            method: "GET".into(),
+            path: "/".into(),
+            status: Some(200),
+            request: b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec(),
+            response: Some(b"HTTP/1.1 200 OK\r\n\r\nok".to_vec()),
+            ..Default::default()
+        })
+        .unwrap();
+    let svc = Service::new(store, Policy::new(Roe::parse(ROE).unwrap())).unwrap();
+    svc.attach_plugin_home(dir.join("home"));
+    let human = Actor { kind: ActorKind::Human, name: "local".into() };
+    let new = |body: &str, audience: Option<&str>| NewCommentRequest {
+        kind: "exchange".into(),
+        id: Some(id),
+        body: body.into(),
+        audience: audience.map(Into::into),
+        ..Default::default()
+    };
+    let working = svc.comment_add(&human, &new("password=C0MMENTSECRET1 in a working comment", None)).unwrap();
+    let edited = svc.comment_add(&human, &new("first text C0MMENTSECRET2", None)).unwrap();
+    svc.comment_edit(
+        &human,
+        edited.id,
+        &CommentEdit { body: Some("second text C0MMENTSECRET3".into()), ..Default::default() },
+    )
+    .unwrap();
+    let gone = svc.comment_add(&human, &new("C0MMENTSECRET4 then deleted", None)).unwrap();
+    svc.comment_delete(&human, gone.id, false).unwrap();
+    assert!(working.id > 0);
+
+    let out = dir.join("exports");
+    let made = svc.project_export(&human, ProjectExportOptions::default(), &out).unwrap();
+    let report = made.scrub.clone().unwrap();
+    assert_eq!((report.comments, report.comment_revisions), (2, 4));
+    // The whole file, every page of it: no byte of any text, in the heads or the revisions, deleted or not.
+    let bytes = std::fs::read(&made.path).unwrap();
+    assert!(!bytes.windows(13).any(|w| w == b"C0MMENTSECRET"), "a comment's text is in the exported file");
+    let copy = Store::open_read_only(&made.path).unwrap();
+    let all = copy.all_text().unwrap();
+    assert!(!all.contains("C0MMENTSECRET") && !all.contains("working comment") && !all.contains("second text"));
+    // What stays: the marker, who wrote what where and when, the audience, the revision counter, the tombstone.
+    let rows = copy.comments_of("exchange", id, "").unwrap();
+    assert_eq!(rows.len(), 3, "the counts survive");
+    assert_eq!(rows[0].body, "[comment text removed from this export]");
+    assert!(rows.iter().all(|r| r.author_name == "local" && r.audience == "working" && r.target_id == id));
+    assert_eq!(rows[1].revision, 2);
+    assert!(rows[2].deleted_ms.is_some() && rows[2].body.is_empty());
+    assert!(copy.comment_revisions(rows[1].id).unwrap().is_empty());
+    // The live project is untouched.
+    assert!(svc.store_handle().read(|s| s.all_text()).unwrap().contains("C0MMENTSECRET1"));
+    // The file is a project file the import accepts (schema equality, the chain check with no revisions).
+    let dest = dir.join("imported.pmproj");
+    let opts = pm_service::pm_store::RebuildOptions {
+        limits: Default::default(),
+        new_project_id: "cccccccccccccccccccccccc",
+        imported_by: "human:importer",
+        source_sha256: "00",
+        now_ms: 1,
+        setting: &|_, _| pm_service::pm_store::SettingVerdict::Drop("test"),
+        audit: &|_| Ok(()),
+    };
+    pm_service::pm_store::rebuild_project(&made.path, &dest, &opts).unwrap();
+    let imported = Store::open_read_only(&dest).unwrap();
+    assert_eq!(imported.comments_of("exchange", id, "").unwrap().len(), 3);
+    assert!(
+        imported
+            .comments_of("exchange", id, "")
+            .unwrap()
+            .iter()
+            .all(|r| r.author_user.is_none() && r.author_name == "local (imported)")
+    );
+
+    // With secrets the file is the project as the owner holds it.
+    let whole = svc.project_export(&human, ProjectExportOptions { secrets: true, sealed: false }, &out).unwrap();
+    assert!(whole.scrub.is_none());
+    let full = Store::open_read_only(&whole.path).unwrap();
+    assert!(full.all_text().unwrap().contains("C0MMENTSECRET2"), "the first revision is kept");
+    assert_eq!(full.comment_revisions(edited.id).unwrap().len(), 2);
 }

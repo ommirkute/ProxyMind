@@ -867,6 +867,108 @@ class CollaboratorStatus(TypedDict):
     smtp: _t.Optional[str]
 
 
+class CommentCheck(TypedDict):
+    """What `POST /comments/check` found; nothing is stored."""
+    # Whether the text holds what looks like a secret (a token, cookie, key or password): a comment for everyone with
+    # this text would be refused.
+    holds_secret: bool
+    # The text with the secrets replaced by placeholders (empty when there is none).
+    redacted: str
+
+
+class CommentCheckRequest(TypedDict, total=False):
+    """Body of `POST /comments/check`."""
+    # The text to check, as it would be sent in a comment for everyone.
+    body: str
+
+
+class CommentCounts(TypedDict):
+    """Live comments per target, as one reader may see them."""
+    # Target id (or issue key) to its number of live comments; a target with none is absent.
+    counts: _t.Dict[str, int]
+    kind: str
+
+
+class CommentCountsQuery(TypedDict, total=False):
+    """Query of `GET /comments/counts`."""
+    # Comma-separated ids (for `exchange` and `finding`) or issue keys (for `issue`): at most 500.
+    ids: str
+    # `exchange`, `finding` or `issue`.
+    kind: _t.Literal["exchange", "finding", "issue"]
+
+
+class CommentDeleteQuery(TypedDict, total=False):
+    """Query of `DELETE /comments/{id}`."""
+    # An owner's purge: blank the text of every revision (for the day a real secret was posted). Needs a fresh sign-in
+    # on a project server.
+    purge: bool
+
+
+class CommentEdit(TypedDict, total=False):
+    """Body of `PATCH /comments/{id}`; unset fields stay as they are."""
+    # As for a new comment: store the redacted text instead of refusing.
+    accept_redacted: bool
+    # The new audience: `working` or `all`. Widening runs the secret check again.
+    audience: _t.Literal["working", "all"]
+    # The new text (replaces the old; a revision is kept).
+    body: _t.Optional[str]
+
+
+class CommentRevisionView(TypedDict):
+    """One text a comment had."""
+    # Who wrote this revision.
+    actor: str
+    audience: str
+    # As this reader may see it (see [`CommentView::body`]); empty once purged.
+    body: str
+    revision: int
+    ts_ms: int
+
+
+class CommentView(TypedDict):
+    """A comment as one reader may see it."""
+    # `working` or `all`.
+    audience: str
+    # The author's handle; for an agent, its token's name.
+    author: str
+    # `human` or `agent` (the UI shows an agent badge).
+    author_kind: str
+    # The author's role when they wrote it.
+    author_role: str
+    # The text as this reader may see it: secrets replaced by placeholders for a viewer (and for an agent when the
+    # rules ask), wrapped as untrusted content for an agent. Empty for a deleted comment. Plain text: show it as text.
+    body: str
+    created_ms: int
+    # Deleted: only a tombstone is left, with no text.
+    deleted: bool
+    deleted_by: _t.Optional[str]
+    deleted_ms: _t.Optional[int]
+    # When it was last edited (the UI shows "edited").
+    edited_ms: _t.Optional[int]
+    id: int
+    # The lead's key (empty for an exchange or finding).
+    issue_key: str
+    # The handles the comment names.
+    mentions: _t.List[str]
+    # Whether the reader is the author.
+    mine: bool
+    revision: int
+    # The exchange's or finding's id; 0 for an issue.
+    target_id: int
+    # `exchange`, `finding` or `issue`.
+    target_kind: str
+
+
+class CommentsQuery(TypedDict, total=False):
+    """Query of `GET /comments`."""
+    # The exchange's or finding's id (for `kind` `exchange` or `finding`).
+    id: _t.Optional[int]
+    # The lead's `issue_key`, as `GET /scan/issues` lists it (for `kind` `issue`).
+    issue_key: _t.Optional[str]
+    # What the thread is on: `exchange`, `finding` or `issue` (a passive-scan lead).
+    kind: _t.Literal["exchange", "finding", "issue"]
+
+
 class CompareBody(TypedDict):
     """Body of `POST /tools/compare`."""
     # First exchange id.
@@ -2904,6 +3006,24 @@ class NewAttackPath(TypedDict):
     title: str
 
 
+class NewCommentRequest(TypedDict, total=False):
+    """Body of `POST /comments`."""
+    # For a comment for everyone that holds what looks like a secret: store the redacted text instead of refusing
+    # (`422 secret_in_shared_comment`).
+    accept_redacted: bool
+    # Who may read it: `working` (owners, testers and agents) or `all` (viewers too). Default: `working` for an owner
+    # or tester, `all` for a viewer; an agent's is always `working`.
+    audience: _t.Literal["working", "all"]
+    # The text, as plain text: at most 8192 bytes (a viewer 4096, an agent 2048).
+    body: str
+    # The exchange's or finding's id (for `kind` `exchange` or `finding`).
+    id: _t.Optional[int]
+    # The lead's `issue_key` (for `kind` `issue`).
+    issue_key: _t.Optional[str]
+    # What the comment is on: `exchange`, `finding` or `issue` (a passive-scan lead).
+    kind: _t.Literal["exchange", "finding", "issue"]
+
+
 class _NewFindingRequired(TypedDict):
     # What is wrong, impact, and how to reproduce.
     description: str
@@ -4265,6 +4385,9 @@ class ScanIssue(TypedDict):
     evidence: str
     # First few exchanges showing it.
     exchange_ids: _t.List[int]
+    # The lead's key: the first 16 hex characters of blake3 over `check | origin | path`. The same lead has the same
+    # key after a re-scan, so it names the thread of comments on it (`kind: "issue"`, ADR-0025).
+    issue_key: str
     # scheme://host[:port]
     origin: str
     # Path template, or "*" for host-wide issues such as missing headers.

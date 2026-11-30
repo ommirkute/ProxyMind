@@ -251,6 +251,40 @@ Each step ships alone with tests and extends the access matrix and the isolation
    an agent gets no event for an out-of-scope exchange; export without secrets has no byte of a seeded secret from a body, a revision or a tombstone and keeps the counts;
    export with secrets keeps all; the import rebuilds with cleared authors, rejects a gap in the revision chain, an over-long body, an invalid enum and invalid UTF-8,
    and `every_table_is_covered` passes (proptest on the body check, fuzz target `project_import` extended); a stored `<img onerror>` and `javascript:` text render as text (e2e).
+   *Done 2026-11-30.* What was built, and where it differs from the text above:
+   - **Store.** Migration 31 (`comments`, `comment_revisions`; `crates/pm-store/src/comments.rs`). The revision table's UPDATE trigger refuses every change except one that only sets `body`
+     to the empty text (that is what an owner's purge does); the DELETE trigger refuses everything. A tombstone keeps its head row with an empty `body`; a purge of a live comment
+     deletes it as well. Checks in the schema: kinds, audience, author kind and role, a lead has a key and nothing else has, 8 KiB. An export scrubs on a private copy by taking the two
+     triggers off, deleting, and putting back the very SQL `sqlite_master` held, so the schema still equals the migrations' (the import compares it).
+   - **Service.** `pm-service/src/comments.rs`: `comment_add`, `comment_edit`, `comment_delete` (with `purge`), `comment_list`, `comment_counts`, `comment_history`, `comment_check` and
+     `comment_view`. Audience, the secret check at write (shared redactor `redactor_scope("comments")`, `422 secret_in_shared_comment` with `preview`, `accept_redacted`, the same pass when a
+     comment is widened or a shared text is edited), redaction at read through the reader's own redactor (never un-redacted), the agent wrapper
+     (`<untrusted_target_content source="comment" author=".." role=".." kind="..">`), limits (8 KiB, viewer 4 KiB, agent 2 KiB; 200 live per target and 20,000 per project as `422 comment_limit`;
+     20 an hour per viewer and 30 per token as `429 comment_rate`; at most 100 revisions of one comment, which the ADR did not name), mentions, audit (`comment_added`, `comment_edited`,
+     `comment_audience_changed`, `comment_deleted`, `comment_purged`: target, audience, author kind and **byte length**, no text, no hash). `ServiceError::Unprocessable { code, message, preview }`
+     is the new refusal (422, and 429 for the rate).
+   - **Who.** `Perm::CommentsRead|CommentsWrite|CommentsModerate`; `Principal::allows` gives the first two to people and agents only (a plugin, scanner, pipeline or capture token has no voice) and
+     `Principal::is_person()`/`is_agent()` carry the kind rules (an agent adds, reads and counts; it never edits, deletes or reads a history). A viewer-ceiling token is a viewer: it reads only
+     what is for everyone and may add a comment; `viewer_may` in the guard lets `POST /comments` and `POST /comments/check` through for it (reads were the only thing it could do), and the comment is
+     the agent's (internal, 2 KiB, 30 an hour). Agents are held to the scope of the target; a target whose scope cannot be told is out of scope, as for the event stream.
+   - **Leads.** `ScanIssue` gained `issue_key` (the first 16 hex characters of blake3 over `check | origin | path`, joined with ` | `); every passive scan remembers where its leads are in memory
+     (`note_issue_leads`), so an agent's scope check and the event's scope work without a new scan, and a comment on a lead needs the lead to be in the current passive scan (a scan is run when the key
+     is not known). A lead is not stored, so a thread outlives its lead and a person can still list it.
+   - **Events.** `Topic::Comments`, `Event::CommentChanged` (ids, handles and state words; `issue_key` only for leads), `topic_perm` `CommentsRead`; `event_for` drops `audience: working` for a viewer and
+     anything out of scope for an agent. One deliberate consequence of "a viewer only gets `audience: all`": narrowing a comment sends the viewer nothing (the event says the new audience), so the
+     viewer's page learns of it when it refetches; the ADR's wording is kept.
+   - **API and MCP.** The routes of the text, in `routes.rs`, `route_perms.rs`, the contract table and the OpenAPI document (`GET /comments/counts` takes `ids` as ids for exchanges and findings and as keys
+     for leads); a purge needs a recent sign-in on a server; `comment_list` and `comment_add` for agents (`CommentAddArgs` has no audience and no accept flag). `@handle` is matched through a
+     `MemberDirectory` the project host installs (`ProjectHost::entry`, from `server.db`; none in single-user mode, so no mention is resolved there).
+   - **Export and import.** `comments` and `comment_revisions` have `TABLE_DECISIONS` entries and a scrub (`Store::scrub_comments`); `COPIED` has typed columns for both, `fix_row` clears `author_user` and
+     `mentions` and marks names `(imported)`, and `check_comment_chains` refuses a revision chain with a gap, a head that disagrees with its revisions, and revisions of a comment the file does not have
+     (a scrubbed export, with no revisions at all, is accepted). The fuzz target `project_import` has comments with revisions in its template and checks the same in what it rebuilds.
+   - **Tests.** `pm-store` (store unit tests, `tests/import.rs`), `pm-service/tests/comments.rs` (20 tests: every rule above), `tests/export.rs`, `tests/access.rs`, `pm-api/tests/comments.rs`
+     (REST, MCP, 422/429, purge with a fresh sign-in, mentions against the accounts, the stream by role, audience and scope, a secret stored raw), the access matrix, and the isolation matrix with a
+     comment canary and comment events on both projects' streams.
+   - **Differences.** No `proptest` (not a dependency of the workspace): the body check has a property test over generated texts in `comments.rs`. The e2e of hostile text (`<img onerror>`, `javascript:`) is
+     step 4's, since the step ships no UI; step 1 proves the API stores and returns such text byte for byte as plain JSON strings and never interprets it. The pattern redactor is line-anchored for headers
+     (F-6): `Authorization: Bearer ..` in the middle of a sentence is not caught by the write-time pass, `password=..` and a header on a line of its own are.
 2. **Assignment.** Migration (`assignments`), `pm-service/src/assignments.rs`, `Perm::AssignmentsRead|Write`, `topic assignments` and `Event::AssignmentChanged`, routes,
    release on demotion or removal (`principals_of_user_changed`), notifier kinds `assignment_changed` and `comment_added` (off by default, ids and handles only,
    `integration_events.rs`), `COPIED` and `TABLE_DECISIONS` entries, matrices. Tests: owner and tester assign any working member, a viewer and an agent (REST and MCP)

@@ -146,8 +146,27 @@ impl Principal {
         match self.actor.kind {
             ActorKind::Capture => perm == Perm::TrafficCapture && spec.roles.contains(&self.role),
             _ if perm == Perm::TrafficCapture && self.actor.kind != ActorKind::Human => false,
+            // Comments (ADR-0025) are a conversation of people and the agents they run: a plugin, a scanner or a pipeline
+            // has no voice in it.
+            _ if matches!(perm, Perm::CommentsRead | Perm::CommentsWrite)
+                && !matches!(self.actor.kind, ActorKind::Human | ActorKind::Agent) =>
+            {
+                false
+            }
             _ => spec.roles.contains(&self.role) && (!spec.people_only || self.actor.kind == ActorKind::Human),
         }
+    }
+
+    /// Whether this principal is a person (not an agent, plugin, scanner or pipeline). For rules that are not a role's
+    /// but a kind's, such as "an agent adds comments and never edits one" (ADR-0025).
+    pub fn is_person(&self) -> bool {
+        self.actor.kind == ActorKind::Human
+    }
+
+    /// Whether this principal is an agent (a model working through MCP or a token): what it is shown is untrusted
+    /// content (ADR-0025: no comment is ever an instruction to a model).
+    pub fn is_agent(&self) -> bool {
+        self.actor.kind == ActorKind::Agent
     }
 }
 
@@ -327,6 +346,13 @@ perms! {
     /// Upload recorded traffic from a tester's local project (ADR-0023 step 7, F-27): the one thing a `capture` token
     /// may do, and read its own cursor. The server derives what a row says from its bytes and stores it as a lead.
     TrafficCapture,
+    /// Read the comments on exchanges, findings and scanner leads, their counts, and one's own comment's history
+    /// (ADR-0025): a viewer reads the ones for everyone, redacted.
+    CommentsRead,
+    /// Add a comment; edit and delete one's own (ADR-0025). A viewer may comment on what they can read; an agent only adds.
+    CommentsWrite,
+    /// Delete another person's comment, purge one, read the history of others' (ADR-0025): an owner's act.
+    CommentsModerate,
 }
 
 impl Perm {
@@ -630,6 +656,24 @@ impl Perm {
                 false,
                 "Upload recorded traffic from a local project (capture upload) and read one's own upload cursor: the only thing a capture token may do",
                 "only a capture token (or a person who works on the project) can upload captured traffic",
+            ),
+            Perm::CommentsRead => rule(
+                ANYONE,
+                false,
+                "List and count the comments on what the role can read, and the history of one's own comment (viewers: only the ones shared with everyone, redacted; agents: wrapped as untrusted content)",
+                "your role may not read comments",
+            ),
+            Perm::CommentsWrite => rule(
+                ANYONE,
+                false,
+                "Add a comment; edit and delete one's own (a viewer comments on what they can read, shared and rate limited; an agent adds internal comments only)",
+                "your role may not write comments",
+            ),
+            Perm::CommentsModerate => rule(
+                OWNER,
+                true,
+                "Delete another person's comment, purge a comment's text for good, read the history of others' comments",
+                "only an owner of the project can moderate comments",
             ),
         }
     }
