@@ -113,3 +113,228 @@ fn an_export_is_made_by_an_owner_and_carries_a_checkpoint_that_covers_it() {
     assert!(actions.contains(&"project_exported_with_secrets".to_string()));
     svc.audit_verify().unwrap();
 }
+
+// ---- ADR-0023 step 9: the scrub against the schema as it is now ---------------------------------------------------
+
+/// Every project setting key the code names (`const X_SETTING: &str = "key"` in `pm-service` and `pm-store`), found
+/// by reading the sources, so a setting added later is in this list or the test fails.
+fn setting_keys_in_the_sources() -> std::collections::BTreeSet<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let mut keys = std::collections::BTreeSet::new();
+    for krate in ["pm-service", "pm-store"] {
+        let mut stack = vec![root.join(krate).join("src")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    for line in std::fs::read_to_string(&path).unwrap().lines() {
+                        let line = line.trim_start();
+                        let named = line.starts_with("pub const ") || line.starts_with("const ");
+                        if named
+                            && let Some((name, rest)) = line.split_once(": &str = \"")
+                            && name.trim_end().ends_with("_SETTING")
+                            && let Some((key, _)) = rest.split_once('"')
+                        {
+                            keys.insert(key.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// How each project setting is treated by an export without secrets. A setting the code adds must be put here, with
+/// the decision, or `every_setting_has_a_decision_in_the_export_scrub` fails: that is the point of the test.
+const SETTING_DECISIONS: &[(&str, &str)] = &[
+    // Scrubbed (`scrub_secrets`).
+    ("network", "scrubbed: upstream proxy passwords blank"),
+    ("session_handling", "scrubbed: macro requests and rule values hidden"),
+    ("workflows", "scrubbed: request templates and values hidden"),
+    ("match_replace_rules", "scrubbed: request rules hidden and off"),
+    // Carry no credential: names, flags, counts, public addresses, host patterns, templates.
+    ("roe", "no secret: the rules of engagement"),
+    (
+        "assistant",
+        "no secret: the model's address and the NAME of a key variable, never a key (model-keys.json is in the home)",
+    ),
+    (
+        "integrations",
+        "no secret: where each secret is kept (slot to `saved` or `env:NAME`); the values are in the home",
+    ),
+    ("capture", "no secret: the in-scope-only flag"),
+    ("devices", "no secret: client address to device name"),
+    ("history_recording", "no secret: recording switches"),
+    ("report_templates", "no secret: report layout"),
+    ("scan_profiles", "no secret: scan settings"),
+    ("graphql_import", "no secret: the URL and schema last imported"),
+    ("openapi_import", "no secret: the URL and spec last imported"),
+    ("proxy_listeners", "no secret: listener addresses and client allow-lists"),
+    ("oast_public_url", "no secret: a public address"),
+    ("oast_dns_domain", "no secret: a public name"),
+    ("oast_smtp", "no secret: a listener address"),
+    ("project_id", "no secret: the id"),
+];
+
+#[test]
+fn every_setting_has_a_decision_in_the_export_scrub() {
+    let known: std::collections::BTreeSet<&str> = SETTING_DECISIONS.iter().map(|d| d.0).collect();
+    let found = setting_keys_in_the_sources();
+    let undecided: Vec<&String> = found.iter().filter(|k| !known.contains(k.as_str())).collect();
+    assert!(
+        undecided.is_empty(),
+        "a project setting has no decision for the export without secrets: {undecided:?}. If it can hold a credential, \
+         scrub it in pm-service/src/export.rs (`scrub_secrets`) and say so here; if not, list it with the reason."
+    );
+}
+
+/// Every table of the project file, with what an export without secrets does about it. A table added by a migration
+/// must be put here (the import's coverage test makes the same demand for the copy).
+const TABLE_DECISIONS: &[(&str, &str)] = &[
+    ("exchanges", "evidence: recorded traffic is never rewritten (ADR-0002); the dialog says so"),
+    ("blobs", "evidence: the bytes of recorded traffic"),
+    ("streams", "evidence: recorded raw streams"),
+    ("stream_chunks", "evidence: recorded raw streams"),
+    ("ws_messages", "evidence: recorded WebSocket messages"),
+    ("findings", "evidence: written from recorded traffic by a person or an agent through the redactor"),
+    ("proofs", "evidence: re-sent requests and their answers"),
+    ("authz_results", "evidence: authorization test results"),
+    ("hypotheses", "text a person or an agent wrote, through the redactor"),
+    ("organizer", "notes a person wrote"),
+    ("agent_memory", "text an agent wrote, through the redactor"),
+    ("assistant_chats", "model conversation, through the redactor"),
+    ("ai_scans", "model scan log, through the redactor"),
+    ("attack_paths", "text an agent wrote, through the redactor"),
+    ("model_snapshots", "the app model learned from recorded traffic"),
+    ("oast_interactions", "callbacks received"),
+    ("oast_payloads", "callback tokens of this project (open finding F-34: tokens travel in a file export)"),
+    ("oast_probes", "callback tokens of this project (open finding F-34)"),
+    ("approvals", "requests an agent made, as the gate showed them (open finding F-34: a person's raw request)"),
+    ("scan_schedules", "scan settings; no credential (an identity is named, not carried)"),
+    ("scan_tasks", "scan state: URLs and counters (open finding F-34: the identity's session is not kept)"),
+    ("workflow_runs", "run records of a workflow (open finding F-34: extracted variables are in the record)"),
+    ("integration_deliveries", "what was sent where: no credential"),
+    ("identities", "scrubbed: cookies, header values, login steps, health request"),
+    ("settings", "per key: see SETTING_DECISIONS"),
+    ("audit_log", "the chain is never rewritten: credentials are never written into it (tested)"),
+    ("audit_checkpoints", "signed heads"),
+    ("imported_audit", "an imported chain, read only"),
+    ("imported_audit_segments", "an imported chain, read only"),
+    ("imported_audit_checkpoints", "an imported chain, read only"),
+    ("exchange_text", "derived full-text index of recorded traffic"),
+    ("exchange_text_config", "derived full-text index of recorded traffic"),
+    ("exchange_text_data", "derived full-text index of recorded traffic"),
+    ("exchange_text_docsize", "derived full-text index of recorded traffic"),
+    ("exchange_text_idx", "derived full-text index of recorded traffic"),
+    ("text_index_state", "derived"),
+    ("text_index_truncated", "derived"),
+    ("capture_origins", "ids of uploaded records"),
+    ("capture_marks", "counters of uploads"),
+];
+
+#[test]
+fn every_table_has_a_decision_in_the_export_scrub() {
+    let dir = temp("tables");
+    let path = dir.join("p.pmproj");
+    drop(Store::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap();
+    let tables: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let known: std::collections::BTreeSet<&str> = TABLE_DECISIONS.iter().map(|d| d.0).collect();
+    let undecided: Vec<&String> = tables.iter().filter(|t| !known.contains(t.as_str())).collect();
+    assert!(
+        undecided.is_empty(),
+        "a table has no decision for the export without secrets: {undecided:?}. If it can hold a credential, scrub it \
+         in pm-service/src/export.rs (`scrub_secrets`); if not, list it in TABLE_DECISIONS with the reason."
+    );
+    let stale: Vec<&&str> = known.iter().filter(|k| !tables.iter().any(|t| t == **k)).collect();
+    assert!(stale.is_empty(), "TABLE_DECISIONS names tables the schema no longer has: {stale:?}");
+}
+
+#[test]
+fn rules_that_change_a_request_are_never_audited_in_the_clear_and_leave_a_scrubbed_export_hidden_and_off() {
+    use pm_proxy::rewrite::{Part, Rule};
+    use pm_service::{SessionConfig, SessionRule, SetValue};
+    let dir = temp("rules");
+    let store = Store::open(&dir.join("p.pmproj")).unwrap();
+    let svc = Service::new(store, Policy::new(Roe::parse(ROE).unwrap())).unwrap();
+    svc.attach_plugin_home(dir.join("home"));
+    let human = Actor { kind: ActorKind::Human, name: "local".into() };
+    svc.set_match_replace_rules(
+        &human,
+        vec![
+            Rule {
+                part: Part::RequestHeader,
+                replace: "Authorization: Bearer S3CR3T_RULE_TOKEN".into(),
+                comment: "add the API token".into(),
+                ..Default::default()
+            },
+            Rule {
+                part: Part::RequestBody,
+                pattern: "old=S3CR3T_RULE_OLD".into(),
+                replace: "new=S3CR3T_RULE_NEW".into(),
+                ..Default::default()
+            },
+            Rule { part: Part::ResponseHeader, replace: "X-Frame-Options: DENY".into(), ..Default::default() },
+        ],
+    )
+    .unwrap();
+    svc.session_set(
+        &human,
+        SessionConfig {
+            rules: vec![SessionRule {
+                name: "r".into(),
+                set: vec![
+                    SetValue {
+                        name: "Authorization".into(),
+                        value: "Bearer S3CR3T_SESSION_SET".into(),
+                        ..Default::default()
+                    },
+                    SetValue { name: "X-Token".into(), value: "{{token}}".into(), ..Default::default() },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // The chain is never rewritten and travels with an export: nothing of the kind may be in it.
+    let live = svc.store_handle().read(|s| s.all_text()).unwrap();
+    let audit: String = svc
+        .store_handle()
+        .read(|s| s.audit_records())
+        .unwrap()
+        .into_iter()
+        .map(|r| format!("{} {}", r.action, r.detail))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(audit.contains("match_replace_rules") && audit.contains("session_handling"), "{audit}");
+    assert!(!audit.contains("S3CR3T"), "a credential was written into the audit chain: {audit}");
+    assert!(audit.contains("{{token}}"), "a reference to a variable stays readable: {audit}");
+    assert!(audit.contains("add the API token"), "what the rule is for stays: {audit}");
+    // The live rules keep their text: only the audit record and the export are hidden.
+    assert!(live.contains("S3CR3T_RULE_TOKEN"));
+
+    let out = dir.join("exports");
+    let made = svc.project_export(&human, ProjectExportOptions::default(), &out).unwrap();
+    let copy = Store::open_read_only(&made.path).unwrap();
+    let text = copy.all_text().unwrap();
+    assert!(!text.contains("S3CR3T"), "a credential is in the export: {text}");
+    let rules: Vec<Rule> = serde_json::from_str(&copy.get_setting("match_replace_rules").unwrap().unwrap()).unwrap();
+    assert_eq!(rules.len(), 3);
+    for r in &rules[..2] {
+        assert!(!r.enabled, "a hidden rule is switched off: [hidden] must never be sent");
+        assert!(r.replace == "[hidden]" && (r.pattern.is_empty() || r.pattern == "[hidden]"), "{r:?}");
+    }
+    assert_eq!(rules[0].comment, "add the API token");
+    assert!(rules[2].enabled && rules[2].replace == "X-Frame-Options: DENY", "a response rule is kept as it is");
+    assert_eq!(made.scrub.as_ref().map(|r| r.rules_hidden), Some(2));
+    // The live project is untouched.
+    assert!(svc.match_replace_rules().unwrap()[0].replace.contains("S3CR3T_RULE_TOKEN"));
+}

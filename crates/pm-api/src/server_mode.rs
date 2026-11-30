@@ -949,9 +949,33 @@ pub(crate) async fn run_as(ctx: ProjectCtx, mut me: Me, mut req: Request, next: 
     let principal = me.principal();
     ctx.service.register_principal(&principal);
     req.extensions_mut().insert(me);
+    if let Some(idle) = ctx.body_idle() {
+        req = idle_limited(req, idle);
+    }
     let service = ctx.service.clone();
     req.extensions_mut().insert(ctx);
     service.in_request(principal, run_next(req, next, true)).await
+}
+
+/// The request with a body that fails once it has sent nothing for `idle`: a stalled upload ends (the handler sees a
+/// read error) instead of holding its request slot, and the project open, for ever. The time counts from the moment the
+/// handler asks for the next piece, so a handler that is busy elsewhere is never the one cut off.
+fn idle_limited(req: Request, idle: std::time::Duration) -> Request {
+    use futures_util::StreamExt;
+    let (parts, body) = req.into_parts();
+    let stream = futures_util::stream::unfold(Some(body.into_data_stream()), move |state| async move {
+        let mut inner = state?;
+        match tokio::time::timeout(idle, inner.next()).await {
+            Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some(inner))),
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), None)),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the request body stopped arriving")),
+                None,
+            )),
+        }
+    });
+    Request::from_parts(parts, axum::body::Body::from_stream(stream))
 }
 
 /// Whether the sign-in or token behind a long-lived request (an event stream) still holds, and the role it holds now:

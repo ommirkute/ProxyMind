@@ -779,7 +779,7 @@ impl EventStream {
 }
 
 async fn exchanges(p: ProjectCtx, me: Me, Query(f): Query<HistoryFilter>) -> ApiResult {
-    ok(p.service.history_search(&me.actor, &f)?)
+    ok(blocking(move || p.service.history_search(&me.actor, &f)).await?)
 }
 
 /// Query of `GET /exchanges/{id}`.
@@ -1259,7 +1259,11 @@ async fn audit(p: ProjectCtx, Query(q): Query<LimitQuery>) -> ApiResult {
 }
 
 async fn audit_verify(p: ProjectCtx) -> ApiResult {
-    ok(p.service.audit_verify_report(Vec::new(), None))
+    let service = p.service.clone();
+    match tokio::task::spawn_blocking(move || service.audit_verify_report(Vec::new(), None)).await {
+        Ok(r) => ok(r),
+        Err(_) => Err(ApiError::Service(ServiceError::Invalid("the request was interrupted".into()))),
+    }
 }
 
 async fn audit_checkpoint(p: ProjectCtx, me: Me) -> ApiResult {
@@ -1294,7 +1298,7 @@ const EVIDENCE_LIMIT: usize = 512 * 1024 * 1024;
 
 /// A signed evidence pack (ZIP) to hand to the client.
 async fn evidence_pack(p: ProjectCtx, me: Me, Query(q): Query<PackQuery>) -> Result<Response, ApiError> {
-    let (bytes, fingerprint) = p.service.evidence_pack(&me.actor, q.all)?;
+    let (bytes, fingerprint) = blocking(move || p.service.evidence_pack(&me.actor, q.all)).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip".to_string()),
@@ -1321,7 +1325,7 @@ async fn regress_list(p: ProjectCtx, me: Me) -> ApiResult {
 
 /// The regression tests as a ZIP (tests, README, example CI workflow).
 async fn regress_export(p: ProjectCtx, me: Me) -> Result<Response, ApiError> {
-    let (bytes, _) = p.service.regression_zip(&me.actor)?;
+    let (bytes, _) = blocking(move || p.service.regression_zip(&me.actor)).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip".to_string()),
@@ -1495,7 +1499,7 @@ async fn import_har(p: ProjectCtx, me: Me, Json(r): Json<pm_service::ImportReque
 
 /// A HAR download: it holds target content, so it is never rendered here.
 async fn export_har(p: ProjectCtx, me: Me, Json(r): Json<pm_service::ExportRequest>) -> Result<Response, ApiError> {
-    let har = p.service.traffic_export_har(&me.actor, &r)?;
+    let har = blocking(move || p.service.traffic_export_har(&me.actor, &r)).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/json"),

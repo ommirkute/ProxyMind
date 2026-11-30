@@ -89,6 +89,10 @@ pub struct HostConfig {
     /// The Argon2id cost a project is sealed with (a sealed export, seal at rest). The default is `pm-vault`'s; a
     /// sealed file records its own, so a different value here never stops an older file from opening.
     pub vault_cost: pm_vault::Cost,
+    /// A request body that sends nothing for this long is cut (the request ends with an error and gives its slot
+    /// back). Without it a member, or a stolen capture token, could hold every request slot of a project with
+    /// connections that announce a body and never send it (F-25).
+    pub request_body_idle: Duration,
 }
 
 /// The one interception proxy a server may run (loopback, default project only).
@@ -109,6 +113,7 @@ impl HostConfig {
             free_disk: Arc::new(disk_free),
             maintenance_every: Duration::from_secs(60),
             vault_cost: pm_vault::Cost::default(),
+            request_body_idle: Duration::from_secs(30),
         }
     }
 }
@@ -269,6 +274,7 @@ pub struct Entry {
     streams: AtomicUsize,
     inflight: Arc<Semaphore>,
     max_streams: usize,
+    body_idle: Duration,
     /// The project is being taken out of service (archived, suspended, deleted): nothing new pins it, and it closes
     /// as soon as what holds it lets go.
     retired: AtomicBool,
@@ -305,6 +311,11 @@ impl Lease {
     /// Whether the project is being archived, suspended or deleted: a long-lived holder (an event stream) lets go.
     pub fn retired(&self) -> bool {
         self.entry.retired.load(Ordering::SeqCst)
+    }
+
+    /// How long a request body may send nothing before it is cut.
+    pub fn body_idle(&self) -> Duration {
+        self.entry.body_idle
     }
 
     /// A slot for one request in this project (`max_inflight_requests`), or `None` when they are all taken.
@@ -536,6 +547,7 @@ impl ProjectHost {
             streams: AtomicUsize::new(0),
             inflight: Arc::new(Semaphore::new(self.cfg.limits.max_inflight_requests)),
             max_streams: self.cfg.limits.max_event_streams,
+            body_idle: self.cfg.request_body_idle,
             retired: AtomicBool::new(false),
         }
     }
@@ -566,6 +578,17 @@ impl ProjectHost {
         if self.cfg.server_home.as_os_str().is_empty() {
             return Err(HostError::NotFound);
         }
+        // The open runs as its own task: a client that goes away while it is under way (a dropped request future) must
+        // not leave a reserved slot behind or a half-made entry, or a member could use up `max_open_projects` with
+        // requests they abandon. The task finishes, and the lease it makes is dropped if nobody is waiting for it.
+        let me = self.clone();
+        let wanted = id.to_string();
+        tokio::spawn(async move { me.get_slow(&wanted).await }).await.map_err(|e| HostError::Failed(e.to_string()))?
+    }
+
+    /// The slow path of [`ProjectHost::get`]: wait out a close, take the project's gate, read the catalogue, make
+    /// room and open. Never cancelled by a caller (see `get`).
+    async fn get_slow(self: &Arc<Self>, id: &str) -> Result<Lease, HostError> {
         // A project that is closing (archived, suspended or deleted a moment ago, and maybe back already): wait for
         // the old `Service` to go before looking at the catalogue, so two are never open for one file.
         if !self.wait_closed(id).await {

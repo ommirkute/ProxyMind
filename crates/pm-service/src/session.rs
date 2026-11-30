@@ -242,13 +242,19 @@ impl SessionConfig {
         Ok(())
     }
 
-    /// The settings with every macro request replaced by its request line,
-    /// for the audit log (requests hold passwords).
+    /// The settings with every macro request replaced by its request line and every value a rule sets hidden
+    /// (variable references stay), for the audit log: requests hold passwords and a rule's value is typically a
+    /// token. The chain is never rewritten, so a secret written into it would travel with every export.
     fn for_audit(&self) -> serde_json::Value {
         let mut c = self.clone();
         for m in &mut c.macros {
             for s in &mut m.steps {
                 s.request = s.request.lines().next().unwrap_or_default().to_string();
+            }
+        }
+        for r in &mut c.rules {
+            for v in &mut r.set {
+                v.value = crate::workflow::mask(&v.value);
             }
         }
         json!(c)

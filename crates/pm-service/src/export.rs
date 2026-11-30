@@ -17,6 +17,8 @@
 //!   values hidden (their passwords, tokens), as an agent would see them;
 //! * session handling: macro requests hidden, rules' set values hidden;
 //! * upstream proxy passwords: blank;
+//! * match-and-replace rules that change a request (they add and swap tokens and cookies): text hidden and the rule
+//!   switched off, so `[hidden]` is never sent anywhere (rules for responses are kept);
 //! * workflows: request templates, edit values and transform values hidden, as an agent sees a definition.
 //!
 //! Accounts, tokens, model keys and integration secrets are not in a project file at all. **Recorded traffic is not
@@ -56,6 +58,7 @@ pub struct ScrubReport {
     pub session_values: usize,
     pub upstream_passwords: usize,
     pub workflow_steps: usize,
+    pub rules_hidden: usize,
     /// Settings that could not be read and were emptied.
     pub emptied: Vec<String>,
 }
@@ -166,6 +169,13 @@ fn scrub_network(text: &str, report: &mut ScrubReport) -> Option<String> {
     serde_json::to_string(&v).ok()
 }
 
+/// Request rules with their text hidden and switched off (see the module documentation).
+fn scrub_rules(text: &str, report: &mut ScrubReport) -> Option<String> {
+    let mut rules: Vec<pm_proxy::rewrite::Rule> = serde_json::from_str(text).ok()?;
+    report.rules_hidden += crate::rules::hide_request_values(&mut rules, true);
+    serde_json::to_string(&rules).ok()
+}
+
 /// Workflows with their request templates and values hidden, the way an agent sees a definition.
 fn scrub_workflows(text: &str, report: &mut ScrubReport) -> Option<String> {
     let list: Vec<crate::Workflow> = serde_json::from_str(text).ok()?;
@@ -206,6 +216,7 @@ pub fn scrub_secrets(store: &mut Store) -> Result<ScrubReport> {
     setting(SESSION_SETTING, "{}", &scrub_session)?;
     setting(NETWORK_SETTING, "{}", &scrub_network)?;
     setting(WORKFLOWS_SETTING, "[]", &scrub_workflows)?;
+    setting(crate::RULES_SETTING, "[]", &scrub_rules)?;
     Ok(report)
 }
 

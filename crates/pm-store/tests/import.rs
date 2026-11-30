@@ -482,3 +482,38 @@ fn bytes_changed_anywhere_in_a_good_file_are_refused_or_rebuilt_whole() {
     }
     assert!(refused > 10, "the changes reach the checks: {refused} refused, {accepted} accepted");
 }
+
+/// F-24 residual closed (ADR-0023 step 9): SQLite's integrity check has no time bound of its own, so the rebuild has
+/// one. A file that takes longer than the limit is rejected, whatever it is doing, and leaves nothing behind.
+#[test]
+fn a_rebuild_that_runs_past_its_time_limit_is_stopped_and_leaves_nothing() {
+    let dir = Dir::new();
+    let big = dir.file("big.pmproj");
+    {
+        let mut s = Store::open(&big).unwrap();
+        let rows: Vec<NewExchange> = (0..6000)
+            .map(|i| {
+                let mut e = exchange("t.test", REQ, Some(RESP));
+                e.path = format!("/p/{i}");
+                e.request = format!("GET /p/{i} HTTP/1.1\r\nHost: t.test\r\nX-N: {}\r\n\r\n", "x".repeat(300 + i % 50))
+                    .into_bytes();
+                e
+            })
+            .collect();
+        s.insert_exchanges(&rows).unwrap();
+        s.checkpoint_truncate().unwrap();
+    }
+    let single = dir.file("single.pmproj");
+    pm_store::snapshot(&big, &single).unwrap();
+    let dest = dir.file("out.pmproj");
+    let tight = RebuildLimits { max_time: std::time::Duration::from_millis(1), ..Default::default() };
+    match run(&single, &dest, tight) {
+        Err(ImportError::Rejected(why)) => assert!(why.contains("ran out of time"), "{why}"),
+        other => panic!("expected the time limit to stop the rebuild, got {other:?}"),
+    }
+    assert!(!dest.exists(), "no file is left");
+    assert!(!Path::new(&format!("{}-wal", dest.display())).exists());
+    // With the default limit the same file is rebuilt: the limit is the only difference.
+    let ok = run(&single, &dest, RebuildLimits::default()).unwrap();
+    assert_eq!(ok.exchanges, 6000);
+}

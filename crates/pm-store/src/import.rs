@@ -55,11 +55,20 @@ pub struct RebuildLimits {
     pub max_total_raw: u64,
     /// The size limit of the new file (the project's quota); `None`: unlimited.
     pub max_dest_bytes: Option<u64>,
+    /// How long the whole rebuild may take. SQLite's own checks (`quick_check`) have no time bound, and a hostile file
+    /// can be made to run them for a long time; a watchdog interrupts the quarantine connection when this is up.
+    pub max_time: std::time::Duration,
 }
 
 impl Default for RebuildLimits {
     fn default() -> Self {
-        Self { max_file_bytes: 2 << 30, max_blob_raw: 256 << 20, max_total_raw: 64 << 30, max_dest_bytes: None }
+        Self {
+            max_file_bytes: 2 << 30,
+            max_blob_raw: 256 << 20,
+            max_total_raw: 64 << 30,
+            max_dest_bytes: None,
+            max_time: std::time::Duration::from_secs(3600),
+        }
     }
 }
 
@@ -1179,7 +1188,74 @@ fn rebuild_inner(src: &Path, dest: &Path, opts: &RebuildOptions<'_>) -> Result<R
     let limits = opts.limits;
     check_header(src, &limits)?;
     let q = open_quarantine(src)?;
+    let watchdog = Watchdog::start(&q, limits.max_time);
+    let result = rebuild_rest(&q, dest, opts, limits);
+    if result.is_err() && watchdog.fired() {
+        return rejected(format!(
+            "the import ran out of time ({} seconds): the file is too large or too slow to check",
+            limits.max_time.as_secs().max(1)
+        ));
+    }
+    result
+}
 
+/// Interrupts a connection once a time limit is up, and keeps interrupting it (a statement that starts after one
+/// interrupt is not affected by it) until it is dropped.
+struct Watchdog {
+    state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    fired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn start(conn: &Connection, limit: std::time::Duration) -> Self {
+        use std::sync::atomic::Ordering;
+        let handle = conn.get_interrupt_handle();
+        let state = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (st, flag) = (state.clone(), fired.clone());
+        let thread = std::thread::spawn(move || {
+            let (lock, cv) = &*st;
+            let start = std::time::Instant::now();
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                let left = limit.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    flag.store(true, Ordering::SeqCst);
+                    handle.interrupt();
+                    let (d, _) =
+                        cv.wait_timeout(done, std::time::Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner());
+                    done = d;
+                } else {
+                    let (d, _) = cv.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner());
+                    done = d;
+                }
+            }
+        });
+        Self { state, fired, thread: Some(thread) }
+    }
+
+    fn fired(&self) -> bool {
+        self.fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        *self.state.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.state.1.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn rebuild_rest(
+    q: &Connection,
+    dest: &Path,
+    opts: &RebuildOptions<'_>,
+    limits: RebuildLimits,
+) -> Result<RebuildReport, ImportError> {
     // The schema, before anything is read.
     let version: i64 =
         q.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| sqlite_err("user_version", e))?;
@@ -1193,7 +1269,7 @@ fn rebuild_inner(src: &Path, dest: &Path, opts: &RebuildOptions<'_>) -> Result<R
             MIGRATIONS.len()
         ));
     }
-    let found = schema_of(&q).map_err(|e| sqlite_err("the schema cannot be read", e))?;
+    let found = schema_of(q).map_err(|e| sqlite_err("the schema cannot be read", e))?;
     let want = expected_schema(version).map_err(failed)?;
     if found != want {
         let extra: Vec<String> =
@@ -1222,7 +1298,7 @@ fn rebuild_inner(src: &Path, dest: &Path, opts: &RebuildOptions<'_>) -> Result<R
     let mut ctx = Ctx { opts, inert: Vec::new() };
     let mut report = RebuildReport { source_version: version, ..Default::default() };
 
-    let original = if has_table(&q, "settings") {
+    let original = if has_table(q, "settings") {
         q.query_row("SELECT value FROM settings WHERE key = 'project_id'", [], |r| {
             r.get_ref(0).map(|v| match v {
                 ValueRef::Text(b) => std::str::from_utf8(b).ok().and_then(plausible_id),
@@ -1236,13 +1312,13 @@ fn rebuild_inner(src: &Path, dest: &Path, opts: &RebuildOptions<'_>) -> Result<R
     report.original_project_id = original.clone();
 
     // The audit data is read and checked first: a file whose own record of what happened does not hold is refused.
-    let audit = read_source_audit(&q, original.clone())?;
+    let audit = read_source_audit(q, original.clone())?;
     (opts.audit)(&audit).map_err(ImportError::Rejected)?;
 
     dst.execute_batch("BEGIN IMMEDIATE").map_err(failed)?;
     let body = (|| -> Result<(), ImportError> {
         // Settings: every row goes through the caller's rule; only the keys it keeps get in.
-        if has_table(&q, "settings") {
+        if has_table(q, "settings") {
             let mut stmt = q.prepare("SELECT key, value FROM settings").map_err(|e| sqlite_err("settings", e))?;
             let mut rows = stmt.query([]).map_err(|e| sqlite_err("settings", e))?;
             let mut kept = 0u64;
@@ -1282,12 +1358,12 @@ fn rebuild_inner(src: &Path, dest: &Path, opts: &RebuildOptions<'_>) -> Result<R
         )
         .map_err(dest_error)?;
 
-        let (copied, left_out, raw) = copy_blobs(&q, dst, &limits)?;
+        let (copied, left_out, raw) = copy_blobs(q, dst, &limits)?;
         report.rows.push(("blobs".into(), copied));
         report.unreferenced_blobs = left_out;
         report.raw_bytes = raw;
         for spec in COPIED {
-            let n = copy_table(&q, dst, spec, &mut ctx)?;
+            let n = copy_table(q, dst, spec, &mut ctx)?;
             if spec.table == "exchanges" {
                 report.exchanges = n;
             }
