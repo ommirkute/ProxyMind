@@ -477,3 +477,58 @@ async fn an_integrations_allow_private_flag_needs_the_administrator() {
     svc.set_egress_floor(floor(FloorConfig { integrations_allow_private: true, ..Default::default() }));
     svc.integration_set(&human(), "wh", input()).unwrap();
 }
+
+/// ADR-0023 step 2 says no redirect gets around the floor, and the sender never follows one itself: a hop a crawl
+/// follows is a new send through the same connect path. An allowed server answering `302` to a denied address (here
+/// a second loopback address, denied by the floor) sees its redirect refused, and the denied listener never hears from
+/// the crawl.
+#[tokio::test]
+async fn a_redirect_to_a_denied_address_is_a_new_send_and_is_refused() {
+    let denied = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let denied_port = denied.local_addr().unwrap().port();
+    let denied_hits = Arc::new(AtomicUsize::new(0));
+    let h = denied_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = denied.accept().await else { return };
+            h.fetch_add(1, Ordering::SeqCst);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret").await;
+        }
+    });
+    let allowed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let allowed_port = allowed.local_addr().unwrap().port();
+    let allowed_hits = Arc::new(AtomicUsize::new(0));
+    let h = allowed_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = allowed.accept().await else { return };
+            h.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:{denied_port}/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let roe = "version: 1\nscope:\n  include: [\"http://127.0.0.1:*/\", \"http://127.0.0.2:*/\"]\n";
+    let svc = Arc::new(Service::new(Store::open_in_memory().unwrap(), Policy::new(Roe::parse(roe).unwrap())).unwrap());
+    svc.set_egress_floor(Floor::with_networks(vec!["127.0.0.2/32".parse().unwrap()]));
+    let r = svc
+        .crawl(
+            &human(),
+            CrawlRequest {
+                url: format!("http://127.0.0.1:{allowed_port}/"),
+                robots: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let text = format!("{r:?}");
+    assert!(allowed_hits.load(Ordering::SeqCst) >= 1, "the allowed server was crawled: {text}");
+    assert_eq!(denied_hits.load(Ordering::SeqCst), 0, "the redirect reached the denied address: {text}");
+    assert!(text.contains("127.0.0.2"), "the redirect target was seen and not followed: {text}");
+}

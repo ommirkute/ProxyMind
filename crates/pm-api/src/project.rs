@@ -90,6 +90,11 @@ impl ProjectCtx {
         }
     }
 
+    /// How long a request body may send nothing before it is cut (`None` outside a host).
+    pub(crate) fn body_idle(&self) -> Option<std::time::Duration> {
+        self.lease.as_ref().map(|l| l.body_idle())
+    }
+
     /// A slot for one request in this project (the limit is `max_inflight_requests`); `Some(None)` outside a host.
     pub(crate) fn try_inflight(&self) -> Option<Option<tokio::sync::OwnedSemaphorePermit>> {
         match &self.lease {

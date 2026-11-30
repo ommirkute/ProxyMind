@@ -358,3 +358,65 @@ async fn raw(port: u16, who: &Who, method: &str, path: &str, body: Option<&serde
     let status = text.split(' ').nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
     (status, text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
 }
+
+/// F-25 (ADR-0023 step 9): a caller that goes away while its project is being opened must not take a slot with it.
+/// The request future of a client that disconnects is dropped by the server; the open used to be part of that future,
+/// so a drop between "slot reserved" and "project open" left the reservation behind for good, and a member could use
+/// up `max_open_projects` with requests they abandon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_dropped_while_its_project_opens_leaves_no_slot_behind() {
+    let m = Multi::start(limits(1, 3600)).await;
+    let alice = m.user("alice");
+    let (p1, p2) = (m.project("one", &alice), m.project("two", &alice));
+    // Give up on the open at every moment from "just started" to "done": some of these land in the middle of it.
+    for ms in (0..=160).step_by(2) {
+        let _ = tokio::time::timeout(Duration::from_millis(ms), m.host.get(&p1)).await;
+    }
+    // Whatever was left half done finishes by itself.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // One slot in all: if a reservation leaked, nothing can close to make room and this is `Busy`.
+    let l2 = m.host.get(&p2).await.expect("a slot is free: the one the abandoned opens used was given back");
+    assert_eq!(l2.id(), p2);
+    drop(l2);
+    drop(m.host.get(&p1).await.expect("and back again"));
+    assert_eq!(m.host.open_ids().len(), 1);
+}
+
+/// F-25: a body that stops arriving is cut after the idle time, and its request slot comes back. Before, a member (or
+/// the holder of a stolen capture token) could hold every request slot of a project with requests that announce a body
+/// and never send it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_body_that_stalls_gives_its_slot_back() {
+    let mut l = limits(4, 3600);
+    l.max_inflight_requests = 2;
+    let m = Multi::start_with(l, |cfg| cfg.request_body_idle = Duration::from_millis(800)).await;
+    let alice = m.user("alice");
+    let p = m.project("one", &alice);
+    let who = m.session_of(&alice);
+    let Who::Session(cookie) = &who else { unreachable!() };
+    // Two connections announce a body and send none: both slots are taken.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let req = format!(
+            "POST /api/v1/projects/{p}/organizer HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: pm_session={cookie}\r\nX-ProxyMind: 1\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
+            port = m.port
+        );
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", m.port)).await.unwrap();
+        c.write_all(req.as_bytes()).await.unwrap();
+        stalled.push(c);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, body) = m.call(&who, "GET", &format!("/api/v1/projects/{p}/status"), None).await;
+    assert_eq!(status, 503, "every request slot is held by a stalled upload: {body}");
+    assert!(body.contains("busy"), "{body}");
+    // The idle time passes: the stalled requests end with an error answer, and the project serves again.
+    for c in &mut stalled {
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), c.read_to_end(&mut buf)).await;
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 4"), "a stalled body ends with a client error, not a hang: {text}");
+    }
+    let (status, body) = m.call(&who, "GET", &format!("/api/v1/projects/{p}/status"), None).await;
+    assert_eq!(status, 200, "{body}");
+}

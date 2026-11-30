@@ -923,6 +923,18 @@ Each step ships alone with tests and keeps single-user mode and every existing c
 9. **Security review for 3.3.** Review against this ADR, add F-23 to F-28 to the threat model with closed or accepted
    status and the owner's name, extend `docs/security-review-phase3.md` or a sibling, update the Phase 3 gate status.
 
+   *Done 2026-11-30.* The review is `docs/security-review-3.3.md` (checklist with evidence, findings, the gate statement). What it found and where it differs from the text above:
+   - **The owner's name is not recorded.** The step asks for "closed or accepted status and the owner's name"; F-23 to F-29 have final statuses in the threat model, and every
+     acceptance field stays `pending owner`: nothing is recorded as accepted by anyone.
+   - **Fixed, with tests that fail without the fix:** F-30 (an abandoned request leaked a project slot: `ProjectHost::get` now runs the open as its own task), F-31 (a stalled request
+     body held a request slot: `HostConfig::request_body_idle`, 30 s), F-32 (request rules and session rule values in the audit chain and in an export without secrets: audit
+     records hide them, the scrub hides them and switches request rules off, and two tests fail when a setting or table has no export decision), F-33 (the import had no time bound:
+     `RebuildLimits::max_time`, a watchdog interrupt). F-25's residual was reduced (`/exchanges`, HAR export, audit verify, evidence pack and regression export run on the blocking pool).
+     A redirect test was added for the egress floor.
+   - **Open:** F-34 (an export without secrets still carries replay drafts, approval parameters, workflow run variables, callback tokens and earlier audit records), F-35 (two copies of
+     one project file lose captured rows under one token), F-36 (an administrator can invite into any project, against section 3's "cannot add themselves"), F-37 (no connection-level
+     timeouts before authentication). None is high. Not run: `cargo deny`, `cargo audit`, libFuzzer.
+
 **The isolation matrix** (`crates/pm-api/tests/isolation.rs`, from step 3, grown with each step): projects A and B with
 canary data in each (a finding title, an exchange host, a note, a model snapshot, an audit entry); accounts alice
 (owner of A, viewer of B), bob (owner of B), carol (none), tokens for A (agent) and B (capture), an anonymous caller.

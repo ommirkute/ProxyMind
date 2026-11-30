@@ -7,6 +7,12 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Security review of the project server** (ADR-0023 step 9; `docs/security-review-3.3.md`). Fixes: an abandoned request no longer leaks a project slot (F-30), a stalled request
+  body no longer holds a request slot (F-31, `request_body_idle`), request-changing match-and-replace rules and session rule values are no longer written into the audit chain
+  and are hidden (and the rules switched off) in an export without secrets (F-32), the import has a time limit (F-33), and `/exchanges`, HAR export, audit verify, the evidence
+  pack and the regression export run on the blocking pool. New threat-model findings F-30 to F-37 (F-34 to F-37 open, none high); tests that fail when a setting or table is added
+  without an export decision; a redirect test for the egress floor.
+
 - **Project switcher and per-project UI** (ADR-0023 step 8). In server mode the web UI addresses the selected project: a switcher in the header lists the projects
   you are a member of, the choice is in the address as `?project=<id>` (links, reloads and the back button keep it; with none, the default project and the unprefixed
   routes are used), and the app talks to `/api/v1/projects/{id}/…` for it. Switching closes the old event stream, opens the new project's and starts the app again, so

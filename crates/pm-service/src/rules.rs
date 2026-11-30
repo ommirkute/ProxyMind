@@ -46,6 +46,30 @@ pub(crate) fn sync_rules_gated(store: &Store, r: &Rewriter, gate: &crate::TrustG
     Ok(true)
 }
 
+/// Hides what the rules that change a **request** hold (`match` and `replace`: they inject or swap tokens, cookies and
+/// passwords), for the audit record and for a project export without secrets. With `disable`, such a rule is also
+/// switched off, so a hidden text is never applied to traffic. Rules for responses cannot carry a credential into a
+/// request and are left alone. Returns how many rules were hidden.
+pub(crate) fn hide_request_values(rules: &mut [Rule], disable: bool) -> usize {
+    use pm_proxy::rewrite::Part;
+    let mut n = 0;
+    for r in rules {
+        let request = matches!(r.part, Part::RequestFirstLine | Part::RequestHeader | Part::RequestBody);
+        if request && !(r.pattern.is_empty() && r.replace.is_empty()) {
+            for t in [&mut r.pattern, &mut r.replace] {
+                if !t.is_empty() {
+                    *t = "[hidden]".into();
+                }
+            }
+            if disable {
+                r.enabled = false;
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
 impl Service {
     /// Connects the proxy's rewriter: in-scope-only rules use this
     /// project's rules of engagement, and saved rules are loaded now.
@@ -76,7 +100,11 @@ impl Service {
         let text = serde_json::to_string(&rules).map_err(|e| ServiceError::Invalid(e.to_string()))?;
         let was_trusted = self.trust_before();
         self.store.write(|db| db.set_setting(RULES_SETTING, &text))?;
-        self.audit(&actor.id(), "match_replace_rules", json!({ "rules": rules }), "allow")?;
+        // The chain is never rewritten and travels with every export: a rule that adds a credential is audited with
+        // its text hidden.
+        let mut shown = rules.clone();
+        hide_request_values(&mut shown, false);
+        self.audit(&actor.id(), "match_replace_rules", json!({ "rules": shown }), "allow")?;
         // Applies at once when the project is trusted (it was, and a person just edited it); in safe mode the
         // proxy keeps running without the file's rules.
         self.trust_after(actor, was_trusted);
