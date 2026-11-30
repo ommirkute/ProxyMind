@@ -149,6 +149,12 @@ impl Multi {
         self.accounts.create_token(&owner.id, &owner.id, project, &spec).unwrap().token.expose().to_string()
     }
 
+    /// A capture token (ADR-0023 step 7): it may upload captured traffic to `project` and do nothing else.
+    pub fn capture_token(&self, owner: &User, project: &str, name: &str) -> String {
+        let spec = NewTokenSpec::new(TokenKind::Capture, name);
+        self.accounts.create_token(&owner.id, &owner.id, project, &spec).unwrap().token.expose().to_string()
+    }
+
     pub fn session_of(&self, user: &User) -> Who {
         Who::Session(
             self.accounts.create_session(&user.id, "test", &ClientInfo::default()).unwrap().id.expose().to_string(),

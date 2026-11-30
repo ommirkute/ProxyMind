@@ -46,7 +46,7 @@ export function TokensPanel({ serverMode = false, isOwner = false }: { serverMod
     void run(async () => {
       const n = Math.max(1, Math.min(365, Math.round(Number(days)) || 30));
       const body: Record<string, unknown> = { kind, name: name.trim(), role, expires_days: n };
-      if (cap) body.tier_cap = cap;
+      if (cap && kind !== "capture") body.tier_cap = cap;
       if (serverMode && isOwner && forUser.trim()) body.for_user = forUser.trim();
       setMade(await api.post<TokenCreated>("/tokens", body));
       setName("");
@@ -80,6 +80,8 @@ export function TokensPanel({ serverMode = false, isOwner = false }: { serverMod
         you pick{serverMode ? " and never more than its owner's role" : ""}, and at most the highest tier you allow; the
         rules of engagement can only narrow that further. It is sent as <span className="mono">Authorization: Bearer</span>,
         shown once here, and a token cannot create or revoke tokens.
+        {serverMode &&
+          " A capture token (pm3_capture_…) is for a tester's machine: it may upload the traffic it recorded to this project, and read its own upload cursor, and nothing else (Setup shows how)."}
       </p>
       <form onSubmit={create} className="row" style={{ alignItems: "flex-end", flexWrap: "wrap", marginBottom: 12 }}>
         <div className="field" style={{ margin: 0 }}>
@@ -89,6 +91,7 @@ export function TokensPanel({ serverMode = false, isOwner = false }: { serverMod
               <option value="agent">agent</option>
               <option value="ci">ci</option>
               <option value="plugin">plugin</option>
+              {serverMode && <option value="capture">capture (uploads captured traffic, nothing else)</option>}
             </select>
           </label>
         </div>
@@ -105,7 +108,7 @@ export function TokensPanel({ serverMode = false, isOwner = false }: { serverMod
         <div className="field" style={{ margin: 0 }}>
           <label>
             <span>Highest tier</span>
-            <select value={cap} onChange={(e) => setCap(e.target.value as TierName | "")} data-testid="token-cap">
+            <select value={kind === "capture" ? "" : cap} disabled={kind === "capture"} onChange={(e) => setCap(e.target.value as TierName | "")} data-testid="token-cap">
               {CAPS.map(([v, text]) => (
                 <option key={v} value={v}>{text}</option>
               ))}

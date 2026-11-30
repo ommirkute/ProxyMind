@@ -20,6 +20,7 @@
 //! by the policy gate. In single-user mode the install token still means the human.
 
 mod auth_api;
+mod capture_api;
 mod contract_table;
 pub mod contracts;
 pub mod egress_api;

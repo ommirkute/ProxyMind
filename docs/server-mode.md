@@ -700,6 +700,35 @@ checkpoint (`proxymind audit verify --checkpoint-key`) if you need to know who w
 nothing is left behind (no row, no directory, nothing in `incoming/`). One import runs at a time. A stop in the middle (a crash, a power cut) is cleaned up
 at the next start: the project is `importing` from before its file is written, nobody can reach it, and the next start removes it.
 
+## Capture: testers' machines upload their traffic
+
+The server stores and analyses; the tester's machine intercepts. Each tester runs `proxymind ui`, `proxy` or the desktop app as usual (their own CA, rules, intercept queue
+and hooks stay local) and their **local project replicates to the server project** (ADR-0023 section 5). The server never sits in the interception path and never holds
+a CA.
+
+1. **A project owner makes a capture token** for the tester: Account, Tokens, kind `capture` (or `proxymind token create --kind capture --name laptop --server-home DIR
+   --user NAME --project-id ID` on the server host). It acts as `capture:<name>`, belongs to its owner (a demotion narrows it, a removal or revocation ends it, a viewer's
+   token stores nothing) and has one permission, `TrafficCapture`: it can call `POST /capture` and `GET /capture/cursor` of its project and nothing else. A stolen laptop
+   token can add noise within its rate limit and the quota, not read.
+2. **The tester sets it up once**: `proxymind capture set --server https://pm.example.com --project PROJECT_ID --token-env CAPTURE_TOKEN [--pin sha256:...]
+   [--all-traffic]` (the project id is on the Projects page). The server is asked first; the setup goes to `<home>/capture.json` (0600), the token is in no output.
+3. **New rows go up on their own** while `ui`, `proxy` or the desktop app run: the sync reads `exchanges.id > cursor` (and WebSocket messages and ended streams) of
+   the local project, waits a moment after the last new row, sends batches of about 30 MiB and, after an error, waits 2 s, 4 s ... up to 5 minutes. Cursors are local
+   settings, moved only when the server answered, so a killed upload or an hour offline just resumes. `proxymind capture push` sends now, `capture status` shows what
+   waits, the last answer and error and the server's own cursor, `capture off` pauses, `capture clear` forgets. The Setup page shows the same.
+4. **What the server stores.** The bytes exactly as recorded. Method, path, host, port and status come from the bytes (a request that does not parse is stored with an
+   error note); a mismatch with the client's claim is ignored and counted (`corrected`). `source` is `capture`, the actor the token's, the address the uploader's; the
+   client's time is kept inside a window (90 days back, 5 minutes ahead). A port is the `Host` header's, else the scheme's default; the host of a stream, and of a
+   request with no `Host` header, is the uploader's claim. Rows are leads: a finding still needs a proof the gate made.
+5. **Scope.** The client leaves out what its own rules call out of scope (`--all-traffic` turns that off); the server drops, and counts, what the **project's** rules call
+   out of scope while `capture_in_scope_only` is on (the default; owners change it on the Setup page or with `PUT /capture`). The egress floor does not apply: nothing
+   is sent.
+6. **Limits** (`proxymind server project limits`): `max_capture_record` 64 MiB (a larger record is refused whole and reported, never cut), `max_capture_batch` 32 MiB
+   (a request holds several records only up to it), `capture_records_per_min` 60,000 and `capture_bytes_per_min` 1 GiB per token (`429` with `Retry-After`; what came before
+   stays), and the project's quota (`507`, as everywhere). Copying a project file copies its instance id: do not capture from two copies into one server project.
+
+The wire format is in `pm-service/src/capture_frame.rs`; `GET /capture` shows owners and testers who uploaded and what happened to their rows.
+
 ## Tokens, login and the MCP bridge
 
 Agents, CI jobs and plugins use **`pm3_` tokens**, one credential per actor, owned by a person. A token is

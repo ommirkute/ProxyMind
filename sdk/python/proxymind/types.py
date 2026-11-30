@@ -604,6 +604,105 @@ class CaptureBody(_CaptureBodyRequired, total=False):
     role: _t.Optional[str]
 
 
+class CaptureCursor(TypedDict):
+    """`GET /capture/cursor`: where this token's uploads stand."""
+    # The token's actor.
+    actor: str
+    # Per instance (one when the query names it).
+    instances: _t.Dict[str, "CaptureMarks"]
+
+
+class CaptureInfo(TypedDict):
+    """`GET /capture`: the settings and who has uploaded."""
+    settings: "CaptureSettings"
+    sources: _t.List["CaptureSource"]
+
+
+class CaptureMarks(TypedDict):
+    """The highest local id the server has handled, per kind, for one uploader's instance."""
+    exchange: int
+    stream: int
+    ws_message: int
+
+
+class CaptureRejection(TypedDict):
+    """One refused record (the first ones are listed, all are counted)."""
+    kind: str
+    local_id: _t.Optional[int]
+    reason: str
+
+
+class CaptureReport(TypedDict):
+    """What an upload did. Counts are of this request."""
+    # Per instance: the highest local id the server has handled for each kind (all uploads together).
+    acked_through: _t.Dict[str, "CaptureMarks"]
+    # Records whose time was moved into the window.
+    clamped_times: int
+    # Whether every record of the body was handled (false when the upload stopped: see `stopped`).
+    complete: bool
+    # Records stored under values worked out from their bytes that differ from what the client claimed.
+    corrected: int
+    # Records whose target is not in scope (or whose exchange was dropped): not stored, never retried.
+    dropped_out_of_scope: int
+    # Records an earlier upload had handled: nothing inserted.
+    duplicates: int
+    # Records refused: malformed, over the record limit, or a message of an exchange never uploaded.
+    rejected: int
+    # The first refusals, with their reasons.
+    rejections: _t.List["CaptureRejection"]
+    # When it stopped for the rate: seconds until a retry is worth making.
+    retry_after_secs: _t.Optional[int]
+    # Why it stopped, when it did.
+    stopped: _t.Optional[str]
+    # Records stored as new rows.
+    stored: int
+
+
+class CaptureSettings(TypedDict):
+    """The project's capture settings."""
+    # Drop uploaded records whose target is not in scope (default true).
+    in_scope_only: bool
+
+
+class CaptureSource(TypedDict):
+    """One uploader instance as the project's owners and testers see it."""
+    acked_through: "CaptureMarks"
+    # The token's actor (`capture:laptop`).
+    actor: str
+    corrected: int
+    dropped_out_of_scope: int
+    duplicates: int
+    first_at: int
+    instance: str
+    # The address of the last upload.
+    last_addr: _t.Optional[str]
+    last_at: int
+    rejected: int
+    stored: int
+
+
+class CaptureSyncStatus(TypedDict):
+    """What `GET /capture/sync` and `proxymind capture status` show."""
+    # False on a project server (it receives captures, it does not send them) and where this process has no home folder.
+    available: bool
+    configured: bool
+    enabled: bool
+    # This process is a project server: the Setup page shows its side of capture, not a sync.
+    hosted: bool
+    in_scope_only: bool
+    # This local project's id as the server knows it.
+    instance: _t.Optional[str]
+    # Why the status cannot be read, when it cannot (a damaged or world-readable config file).
+    problem: _t.Optional[str]
+    project: _t.Optional[str]
+    queue: "SyncQueue"
+    # The server's address and the project, as saved (never the token).
+    server: _t.Optional[str]
+    # The command that sets it up.
+    setup_command: str
+    state: "SyncState"
+
+
 class _ChangeRequired(TypedDict):
     # What changed it: `rule` (match and replace), `intercept` (edited in the intercept queue) or `hook` (a plugin
     # hook; the name is `<plugin>/<kind>`). A hook entry whose note starts with `bypassed:` or `failed:` is a note
@@ -909,6 +1008,13 @@ class CurlParsed(TypedDict):
     # Where to send it (scheme://host[:port]).
     url: str
     warnings: _t.List[str]
+
+
+class CursorQuery(TypedDict, total=False):
+    """Query of `GET /capture/cursor`."""
+    # The local project's instance id (8 to 64 characters of letters, digits, `-` and `_`); every instance this token
+    # has used when left out.
+    instance: _t.Optional[str]
 
 
 class CustomCheck(TypedDict):
@@ -4963,6 +5069,33 @@ class StreamRow(_StreamRowRequired, total=False):
     sni: _t.Optional[str]
 
 
+class SyncQueue(TypedDict):
+    """What is waiting to go."""
+    exchanges: int
+    streams: int
+    ws_messages: int
+
+
+class SyncState(TypedDict):
+    """Where the sync stands for one target (server and project), kept in the local project's settings."""
+    # The newest local exchange id handled (sent, or left out as out of scope).
+    exchange: int
+    last_error: _t.Optional[str]
+    last_error_ms: _t.Optional[int]
+    # When the server last answered a push.
+    last_ok_ms: _t.Optional[int]
+    # Records the server refused.
+    rejected: int
+    # Records the server dropped as out of its scope.
+    server_dropped: int
+    # Records left out here because they were out of this machine's scope.
+    skipped_out_of_scope: int
+    stream: int
+    # Records the server stored (counts since the sync was set up for this target).
+    uploaded: int
+    ws_message: int
+
+
 class TargetAnalysis(TypedDict):
     content_types: _t.Dict[str, int]
     # URLs that take input (with a query or a body), up to 300.
@@ -5032,7 +5165,9 @@ TokenAnalyzerResult = _t.Union[
 ]
 
 class _TokenCreateBodyRequired(TypedDict):
-    # What the token acts as: `agent`, `ci` or `plugin` (`agent:<name>`, `ci:<name>`, `plugin:<name>`).
+    # What the token acts as: `agent`, `ci`, `plugin` or `capture` (`agent:<name>`, `ci:<name>`, `plugin:<name>`,
+    # `capture:<name>`). A `capture` token (server mode) may upload recorded traffic to this project and nothing else:
+    # it cannot read, send or change anything.
     kind: "TokenKindName"
     # The actor name: 1 to 64 characters of letters, digits and `- _ . @`. Unique among live tokens of its kind.
     name: str
@@ -5058,7 +5193,7 @@ class TokenCreated(TypedDict):
     expires_at: int
     # `t_…`: what `DELETE /tokens/{id}` takes, and what the audit log records.
     id: str
-    # `agent`, `ci` or `plugin`.
+    # `agent`, `ci`, `plugin` or `capture`.
     kind: str
     last_used_at: _t.Optional[int]
     name: str
@@ -5081,7 +5216,7 @@ class TokenCreated(TypedDict):
 
 
 # What a token acts as.
-TokenKindName = _t.Literal["agent", "ci", "plugin"]
+TokenKindName = _t.Literal["agent", "ci", "plugin", "capture"]
 
 # A token's role ceiling. Never `owner`.
 TokenRoleName = _t.Literal["tester", "viewer"]
@@ -5094,7 +5229,7 @@ class TokenView(TypedDict):
     expires_at: int
     # `t_…`: what `DELETE /tokens/{id}` takes, and what the audit log records.
     id: str
-    # `agent`, `ci` or `plugin`.
+    # `agent`, `ci`, `plugin` or `capture`.
     kind: str
     last_used_at: _t.Optional[int]
     name: str

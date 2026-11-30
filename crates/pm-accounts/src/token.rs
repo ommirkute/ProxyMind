@@ -36,12 +36,14 @@ pub const MAX_NAME: usize = 64;
 /// lists agree (this crate depends on no other ProxyMind crate).
 pub const TIER_NAMES: [&str; 5] = ["read", "passive", "active_safe", "active_intrusive", "destructive"];
 
-/// What a token acts as: `agent:<name>`, `ci:<name>` or `plugin:<name>`. Never `human`.
+/// What a token acts as: `agent:<name>`, `ci:<name>`, `plugin:<name>` or `capture:<name>`. Never `human`. A `capture`
+/// token (ADR-0023 step 7) may upload recorded traffic to its project and do nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenKind {
     Agent,
     Ci,
     Plugin,
+    Capture,
 }
 
 impl TokenKind {
@@ -50,6 +52,7 @@ impl TokenKind {
             TokenKind::Agent => "agent",
             TokenKind::Ci => "ci",
             TokenKind::Plugin => "plugin",
+            TokenKind::Capture => "capture",
         }
     }
 
@@ -58,7 +61,8 @@ impl TokenKind {
             "agent" => Ok(TokenKind::Agent),
             "ci" => Ok(TokenKind::Ci),
             "plugin" => Ok(TokenKind::Plugin),
-            _ => Err(AccountError::InvalidArgument("a token's kind is agent, ci or plugin")),
+            "capture" => Ok(TokenKind::Capture),
+            _ => Err(AccountError::InvalidArgument("a token's kind is agent, ci, plugin or capture")),
         }
     }
 }
@@ -88,7 +92,8 @@ impl NewTokenSpec {
             kind: self.kind,
             name: validate_name(&self.name)?,
             role: validate_role(self.role)?,
-            tier_cap: validate_tier_cap(self.tier_cap.as_deref())?,
+            // A capture token never reaches the policy gate, so a tier cap means nothing for it.
+            tier_cap: if self.kind == TokenKind::Capture { None } else { validate_tier_cap(self.tier_cap.as_deref())? },
             ttl: validate_ttl(self.ttl)?,
         })
     }

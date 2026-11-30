@@ -7,6 +7,19 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Capture upload** (ADR-0023 step 7; threat model F-27 closed). A tester's machine keeps its proxy, CA, rules and intercept queue and replicates its **local project**
+  to a server project: `proxymind capture set --server URL --project ID --token-env VAR` (written to `<home>/capture.json`, 0600), `capture push`, `capture status`,
+  `capture off` and `capture clear`, and a background sync in `ui`, `proxy` and the desktop app (debounced, with a growing pause after an error; the local project is the
+  offline buffer, and what was recorded while offline goes up when the server is back, with its recorded times). New token kind **`capture`** (`pm3_capture_…`, acting as
+  `capture:<name>`; migration 7 of `server.db` rebuilds `tokens`) whose only permission, the new `Perm::TrafficCapture`, reaches `POST /capture` and `GET /capture/cursor` of
+  its own project and nothing else (the access matrix drives every route and tool with one). The body is a stream of length-prefixed frames
+  (`application/vnd.proxymind.capture`: a JSON header and the **raw bytes** of each request, response, WebSocket message or stream, so recorded bytes are never normalised),
+  committed in batches as it arrives. The server **derives** method, path, host, port and status from the bytes (`pm_http::summary`), ignores and counts what the client
+  claimed, stamps `source` capture, the token's actor and the uploader's address, clamps the time, and with the project setting `capture_in_scope_only` (default on, owners
+  change it with `PUT /capture`) drops out-of-scope rows and counts them. An origin table in the project file (migration 30 of the project schema) makes a retry or a killed
+  upload resume without duplicates. Limits: 64 MiB a record (refused whole), 32 MiB a request unless it holds one record, a per-token rate (`429`), the project's quota
+  (`507`); host limits `max_capture_batch`, `max_capture_record`, `capture_records_per_min`, `capture_bytes_per_min`. The Setup page has a capture section (sync status on a
+  tester's machine, settings and uploaders on a server) and the token form offers `capture`. New routes `GET/PUT /capture`, `GET /capture/sync`; fuzz target `capture_frames`.
 - **Import by rebuild** (ADR-0023 step 6; threat model F-24 closed). A server administrator (a person, fresh sign-in) imports a project file, or a sealed one with
   its passphrase, as a **new project** (`POST /projects/import`, Projects page, `proxymind server project import`). The file is never opened as a project:
   it is read in quarantine (read-only, immutable, defensive mode, no triggers or views), refused unless its schema is exactly what this release makes

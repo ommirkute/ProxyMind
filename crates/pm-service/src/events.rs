@@ -204,7 +204,8 @@ pub enum Event {
     },
     /// Something about the project as a whole that people on it should see: `what` is `storage_warning` (90% of
     /// the quota), `storage_full` (the quota is reached: recording and writes stop, reads and deletes work),
-    /// `storage_ok` (room again), `scheduled_run_skipped` (the person who vouched is no longer a member who may
+    /// `storage_ok` (room again), `capture_sync` (on a tester's machine: the capture sync answered, failed or its setup
+    /// changed; the Setup page reads its status again), `scheduled_run_skipped` (the person who vouched is no longer a member who may
     /// run it) or `archived`. `message` is written by the server, never taken from target traffic.
     ProjectNotice {
         what: String,

@@ -135,9 +135,19 @@ impl Principal {
     }
 
     /// Whether this principal may take actions of kind `perm`.
+    ///
+    /// A `capture` actor (a `pm3_capture_` token) may take exactly one kind of action, [`Perm::TrafficCapture`], and
+    /// only the capture actor may take that one: the upload endpoint is the whole of a capture token's reach, whatever
+    /// its owner's role (ADR-0023 step 7, F-27). A person with a working role may take it too, so the table has one
+    /// meaning of "may store captured traffic"; agents, plugins, scanners and pipelines may not: rows they send are
+    /// not what a tester recorded.
     pub fn allows(&self, perm: Perm) -> bool {
         let spec = perm.spec();
-        spec.roles.contains(&self.role) && (!spec.people_only || self.actor.kind == ActorKind::Human)
+        match self.actor.kind {
+            ActorKind::Capture => perm == Perm::TrafficCapture && spec.roles.contains(&self.role),
+            _ if perm == Perm::TrafficCapture && self.actor.kind != ActorKind::Human => false,
+            _ => spec.roles.contains(&self.role) && (!spec.people_only || self.actor.kind == ActorKind::Human),
+        }
     }
 }
 
@@ -314,6 +324,9 @@ perms! {
     ProjectExport,
     /// Seal the project at rest (its file becomes a `.pmlock`) and unseal it again (ADR-0023 step 5).
     ProjectSeal,
+    /// Upload recorded traffic from a tester's local project (ADR-0023 step 7, F-27): the one thing a `capture` token
+    /// may do, and read its own cursor. The server derives what a row says from its bytes and stores it as a lead.
+    TrafficCapture,
 }
 
 impl Perm {
@@ -611,6 +624,12 @@ impl Perm {
                 true,
                 "Seal the project at rest (its file becomes a passphrase-protected .pmlock) and unseal it (fresh sign-in)",
                 "only a person who owns the project can seal or unseal it",
+            ),
+            Perm::TrafficCapture => rule(
+                WORKERS,
+                false,
+                "Upload recorded traffic from a local project (capture upload) and read one's own upload cursor: the only thing a capture token may do",
+                "only a capture token (or a person who works on the project) can upload captured traffic",
             ),
         }
     }

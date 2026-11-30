@@ -33,7 +33,8 @@ struct Server {
     accounts: Arc<Accounts>,
     /// owner, tester, viewer, and carol (an account that is a member of nothing).
     ids: [String; 4],
-    tokens: [String; 2],
+    /// The agent token (ceiling tester), the viewer token and a capture token, all the owner's.
+    tokens: [String; 3],
     /// The served project's id, and one this server does not serve that the owner is a member of.
     project: String,
     foreign: String,
@@ -82,7 +83,13 @@ impl Server {
             spec.role = role;
             accounts.create_token(&owner.id, &owner.id, &project, &spec).unwrap().token.expose().to_string()
         };
-        let tokens = [token("matrix-agent", Role::Tester), token("matrix-viewer", Role::Viewer)];
+        let capture = accounts
+            .create_token(&owner.id, &owner.id, &project, &NewTokenSpec::new(TokenKind::Capture, "matrix-capture"))
+            .unwrap()
+            .token
+            .expose()
+            .to_string();
+        let tokens = [token("matrix-agent", Role::Tester), token("matrix-viewer", Role::Viewer), capture];
         // An account with no membership anywhere, and a project this server does not serve that the owner belongs to.
         let invite =
             accounts.create_invite(&owner.id, Role::Viewer, Some(&project), Duration::from_secs(3600)).unwrap();
@@ -211,45 +218,50 @@ fn prefixed(project: &str, legacy: &str) -> String {
     format!("/api/v1/projects/{project}{}", legacy.strip_prefix("/api/v1").unwrap())
 }
 
+/// The body each operation is driven with: empty input, except where the handler reads the body before it asks about the
+/// role (invites, tokens) or the act is one a project server refuses to everyone.
+fn body_of(method: &str, template: &str) -> Option<Value> {
+    match (method, template) {
+        ("POST", "/api/v1/auth/invites") => Some(json!({ "role": "viewer" })),
+        ("PUT", "/api/v1/auth/settings/passkey-required") => Some(json!({ "required": false })),
+        // Host-local acts, which a project server refuses to everyone (ADR-0023): the body parses, so the refusal
+        // is what answers.
+        ("PUT", "/api/v1/proxy/listeners") => Some(json!({ "listeners": [] })),
+        ("POST", "/api/v1/collaborator/listener" | "/api/v1/collaborator/smtp") => {
+            Some(json!({ "listen": "127.0.0.1:0" }))
+        }
+        ("PUT", "/api/v1/plugins/{name}") => Some(json!({ "enabled": true })),
+        ("PUT", "/api/v1/plugins/{name}/hooks/{kind}") => Some(json!({ "action": "enable" })),
+        ("PUT", "/api/v1/update") => Some(json!({ "enabled": false })),
+        ("PUT", "/api/v1/auth/settings/egress") => Some(json!({})),
+        ("POST", "/api/v1/tokens") => Some(json!({ "kind": "agent", "name": "matrix-made" })),
+        // The lifecycle (ADR-0023 step 4): bodies that parse and are then refused (rules that are not YAML, an empty
+        // name, no confirmation), so the role decides and no project is made, renamed, archived or deleted.
+        ("POST", "/api/v1/projects") => Some(json!({ "name": "matrix", "roe": "not: [valid" })),
+        ("PATCH", "/api/v1/project") => Some(json!({ "name": "" })),
+        ("POST", "/api/v1/project/archive") => Some(json!({ "confirm": false })),
+        // Whole-file export, seal and unseal (ADR-0023 step 5): bodies that parse and are then refused (a passphrase
+        // that is too short, no confirmation), so the role decides and nothing is exported, sealed or opened.
+        ("POST", "/api/v1/project/export") => Some(json!({ "passphrase": "short" })),
+        ("POST", "/api/v1/project/seal") => Some(json!({ "passphrase": "short", "confirm": false })),
+        ("POST", "/api/v1/project/unseal") => Some(json!({ "passphrase": "short" })),
+        ("DELETE", "/api/v1/project") => Some(json!({ "confirm_name": "" })),
+        ("PUT", "/api/v1/admin/projects/{id}/quota") => Some(json!({ "max_bytes": 1 })),
+        // A body that parses and then fails validation (the issuer), so the role is what decides and nothing is made.
+        ("POST" | "PUT", "/api/v1/auth/oidc/providers" | "/api/v1/auth/oidc/providers/{id}") => {
+            Some(json!({ "name": "matrix", "issuer": "not a url", "client_id": "matrix" }))
+        }
+        ("GET" | "DELETE", _) => None,
+        _ => Some(json!({})),
+    }
+}
+
 async fn rest_rows(server: &Server) -> Vec<(String, [bool; 6])> {
     let mut rows = Vec::new();
     for op in pm_api::contracts::operations() {
         let path = concrete(&op.path, op.id_is_string);
         let method = op.method.to_ascii_uppercase();
-        // Empty input, except where the handler reads the body before it asks about the role (invites, tokens).
-        let body = match (method.as_str(), op.path.as_str()) {
-            ("POST", "/api/v1/auth/invites") => Some(json!({ "role": "viewer" })),
-            ("PUT", "/api/v1/auth/settings/passkey-required") => Some(json!({ "required": false })),
-            // Host-local acts, which a project server refuses to everyone (ADR-0023): the body parses, so the refusal
-            // is what answers.
-            ("PUT", "/api/v1/proxy/listeners") => Some(json!({ "listeners": [] })),
-            ("POST", "/api/v1/collaborator/listener" | "/api/v1/collaborator/smtp") => {
-                Some(json!({ "listen": "127.0.0.1:0" }))
-            }
-            ("PUT", "/api/v1/plugins/{name}") => Some(json!({ "enabled": true })),
-            ("PUT", "/api/v1/plugins/{name}/hooks/{kind}") => Some(json!({ "action": "enable" })),
-            ("PUT", "/api/v1/update") => Some(json!({ "enabled": false })),
-            ("PUT", "/api/v1/auth/settings/egress") => Some(json!({})),
-            ("POST", "/api/v1/tokens") => Some(json!({ "kind": "agent", "name": "matrix-made" })),
-            // The lifecycle (ADR-0023 step 4): bodies that parse and are then refused (rules that are not YAML, an empty
-            // name, no confirmation), so the role decides and no project is made, renamed, archived or deleted.
-            ("POST", "/api/v1/projects") => Some(json!({ "name": "matrix", "roe": "not: [valid" })),
-            ("PATCH", "/api/v1/project") => Some(json!({ "name": "" })),
-            ("POST", "/api/v1/project/archive") => Some(json!({ "confirm": false })),
-            // Whole-file export, seal and unseal (ADR-0023 step 5): bodies that parse and are then refused (a passphrase
-            // that is too short, no confirmation), so the role decides and nothing is exported, sealed or opened.
-            ("POST", "/api/v1/project/export") => Some(json!({ "passphrase": "short" })),
-            ("POST", "/api/v1/project/seal") => Some(json!({ "passphrase": "short", "confirm": false })),
-            ("POST", "/api/v1/project/unseal") => Some(json!({ "passphrase": "short" })),
-            ("DELETE", "/api/v1/project") => Some(json!({ "confirm_name": "" })),
-            ("PUT", "/api/v1/admin/projects/{id}/quota") => Some(json!({ "max_bytes": 1 })),
-            // A body that parses and then fails validation (the issuer), so the role is what decides and nothing is made.
-            ("POST" | "PUT", "/api/v1/auth/oidc/providers" | "/api/v1/auth/oidc/providers/{id}") => {
-                Some(json!({ "name": "matrix", "issuer": "not a url", "client_id": "matrix" }))
-            }
-            ("GET" | "DELETE", _) => None,
-            _ => Some(json!({})),
-        };
+        let body = body_of(&method, &op.path);
         let mut answers = [false; 6];
         for (i, slot) in answers.iter_mut().enumerate() {
             let (status, _) = server.call(&who(i), &method, &path, body.as_ref()).await;
@@ -323,6 +335,56 @@ async fn mcp_rows(server: &Server) -> Vec<(String, [bool; 6])> {
     rows
 }
 
+/// What a capture token (ADR-0023 step 7) may reach: every REST route (as a legacy path and as the prefixed one) and every
+/// MCP tool is driven with it, and the ones that let it through are returned. The answer must be exactly the upload and its
+/// cursor: a capture token cannot read, send or change anything.
+async fn capture_rows(server: &Server) -> (Vec<String>, usize, usize) {
+    let (mut allowed, mut routes, mut tools) = (Vec::new(), 0, 0);
+    let who = Who::Token(2);
+    for op in pm_api::contracts::operations() {
+        let path = concrete(&op.path, op.id_is_string);
+        let method = op.method.to_ascii_uppercase();
+        let body = body_of(&method, &op.path);
+        let (status, text) = server.call(&who, &method, &path, body.as_ref()).await;
+        assert_ne!(status, 0, "{method} {path} as a capture token: no answer");
+        let open = !matches!(status, 401 | 403);
+        if op.scope == pm_api::Scope::Project {
+            let canonical = prefixed(&server.project, &path);
+            let (status2, text2) = server.call(&who, &method, &canonical, body.as_ref()).await;
+            assert_eq!(
+                !matches!(status2, 401 | 403),
+                open,
+                "{method} {canonical} as a capture token is not answered like the legacy path ({status2}: {text2}; {status}: {text})"
+            );
+        }
+        routes += 1;
+        if open {
+            allowed.push(format!("{method} {}", op.path.trim_start_matches("/api/v1")));
+        }
+    }
+    for tool in pm_mcp::tool_definitions() {
+        let name = tool["name"].as_str().unwrap().to_string();
+        let msg =
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": {} } });
+        for path in ["/api/v1/mcp".to_string(), prefixed(&server.project, "/api/v1/mcp")] {
+            let (status, body) = server.call(&who, "POST", &path, Some(&msg)).await;
+            let open = match status {
+                401 | 403 => false,
+                200 => {
+                    let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{name}: {e}: {body}"));
+                    let text = v["result"]["content"][0]["text"].as_str().unwrap_or_default();
+                    !(v["result"]["isError"] == true && text.starts_with("access denied:"))
+                }
+                other => panic!("{name} as a capture token: unexpected status {other}: {body}"),
+            };
+            assert!(!open, "the tool {name} is open to a capture token at {path}");
+        }
+        tools += 1;
+    }
+    allowed.sort();
+    (allowed, routes, tools)
+}
+
 /// The callers of the project axis, as columns.
 const AXIS_CALLERS: [&str; 5] = ["owner", "viewer", "non-member", "agent token", "anonymous"];
 
@@ -359,7 +421,12 @@ async fn axis_rows(server: &Server) -> Vec<(String, [String; 5])> {
     rows
 }
 
-fn render(rest: &[(String, [bool; 6])], tools: &[(String, [bool; 6])], axis: &[(String, [String; 5])]) -> String {
+fn render(
+    rest: &[(String, [bool; 6])],
+    tools: &[(String, [bool; 6])],
+    axis: &[(String, [String; 5])],
+    capture: &(Vec<String>, usize, usize),
+) -> String {
     let mut s = String::from(
         "# Access matrix\n\n\
          <!-- Generated by `crates/pm-api/tests/matrix.rs`. Do not edit by hand: run \
@@ -402,6 +469,17 @@ fn render(rest: &[(String, [bool; 6])], tools: &[(String, [bool; 6])], axis: &[(
         s.push_str(&format!("| {title} | {} |\n", cells.join(" | ")));
     }
     s.push('\n');
+    s.push_str(&format!(
+        "## The capture token\n\nA `capture` token (ADR-0023 step 7, `pm3_capture_`, acting as `capture:<name>`) may upload \
+         captured traffic to its own project and read its own upload cursor, and nothing else: it cannot read history, send, \
+         change a setting, list projects, open the event stream or call MCP. All {} REST routes (each as a legacy path and as \
+         the prefixed one) and all {} MCP tools were driven with one; apart from the public sign-in routes that need no credential, these are the only ones that let it through:\n\n",
+        capture.1, capture.2
+    ));
+    for name in &capture.0 {
+        s.push_str(&format!("- `{name}`\n"));
+    }
+    s.push('\n');
     s
 }
 
@@ -415,6 +493,14 @@ async fn the_access_matrix_matches_the_committed_table() {
     let rest = rest_rows(&server).await;
     let tools = mcp_rows(&server).await;
     let axis = axis_rows(&server).await;
+    let mut capture = capture_rows(&server).await;
+    // The public sign-in routes need no credential, so a capture token "reaches" them as an anonymous client does.
+    capture.0.retain(|name| !rest.iter().any(|(n, a)| n == name && a[5]));
+    assert_eq!(
+        capture.0,
+        ["GET /capture/cursor", "POST /capture"],
+        "a capture token reaches the upload and its cursor and nothing else"
+    );
     assert!(rest.len() > 230, "only {} routes were driven", rest.len());
     assert!(tools.len() > 80, "only {} tools were driven", tools.len());
 
@@ -452,7 +538,7 @@ async fn the_access_matrix_matches_the_committed_table() {
     assert!(!find(&rest, "GET /auth/members")[1], "a tester does not");
     assert!(!find(&rest, "GET /events")[5] && find(&rest, "GET /events")[2], "viewers get the stream");
 
-    let want = render(&rest, &tools, &axis);
+    let want = render(&rest, &tools, &axis, &capture);
     let path = doc_path();
     if std::env::var_os("UPDATE_ACCESS_MATRIX").is_some() {
         std::fs::write(&path, &want).unwrap();

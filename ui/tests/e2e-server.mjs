@@ -594,6 +594,64 @@ try {
     check((await call("GET", "/status")).status === 401, "after revoking, the token gets 401");
   });
 
+  await section("Capture upload: a capture token uploads and does nothing else; the Setup page shows the server's side", async () => {
+    await go(page, "account");
+    await page.getByTestId("token-kind").selectOption("capture");
+    check(await page.getByTestId("token-cap").isDisabled(), "a capture token has no tier cap to pick");
+    await page.getByTestId("token-name").fill("e2e-laptop");
+    await page.getByTestId("token-create").click();
+    await page.getByTestId("token-made").waitFor();
+    const secret = await page.getByTestId("token-value").inputValue();
+    check(/^pm3_capture_[0-9a-f]{64}$/.test(secret), "the token is shown once, as pm3_capture_ and 64 hex digits");
+    await page.getByTestId("token-dismiss").click();
+    // One upload, in the wire format, built here: the magic, then a length-prefixed JSON header and the raw bytes.
+    const frame = (kind, header, parts) => {
+      const h = Buffer.from(JSON.stringify({ ...header, kind, parts: parts.map((p) => (p ? p.length : null)) }));
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(h.length);
+      return Buffer.concat([len, h, ...parts.filter(Boolean)]);
+    };
+    const body = (...frames) => Buffer.concat([Buffer.from("PMCAP\x01\0\0", "latin1"), ...frames]);
+    const instance = "e2e-instance-0001";
+    const upload = (...frames) =>
+      fetch(`${base}/api/v1/capture`, { method: "POST", headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/vnd.proxymind.capture" }, body: body(...frames) });
+    const exchange = (id, host, path) => {
+      const req = Buffer.from(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
+      const resp = Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+      return frame("exchange", { instance, local_id: id, ts_ms: Date.now(), scheme: "http", host: "claimed.example", port: 1, method: "POST", path: "/claimed", status: 500 }, [req, resp, null, null]);
+    };
+    const first = await upload(exchange(1, "127.0.0.1:9", "/e2e-in-scope"), exchange(2, "elsewhere.example", "/e2e-personal"));
+    const report = await first.json();
+    check(first.status === 200 && report.stored === 1 && report.dropped_out_of_scope === 1, `one record stored, the out-of-scope one dropped and counted (${JSON.stringify(report).slice(0, 120)})`);
+    check(report.corrected === 1 && report.acked_through[instance].exchange === 2, "the claimed summary was corrected from the bytes, and the server says how far it got");
+    const again = await (await upload(exchange(1, "127.0.0.1:9", "/e2e-in-scope"))).json();
+    check(again.duplicates === 1 && again.stored === 0, "the same record again is a duplicate, not a second row");
+    const call = (method, path, b) => fetch(`${base}/api/v1${path}`, { method, headers: { Authorization: `Bearer ${secret}`, ...(b ? { "Content-Type": "application/json" } : {}) }, body: b && JSON.stringify(b) });
+    for (const [m, p, b] of [["GET", "/exchanges"], ["GET", "/status"], ["GET", "/events"], ["POST", "/replay", { raw: "GET / HTTP/1.1\r\n\r\n" }], ["PUT", "/capture", { in_scope_only: false }], ["POST", "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }]]) {
+      const r = await call(m, p, b);
+      check(r.status === 403, `a capture token cannot use ${m} ${p} (${r.status})`);
+    }
+    check((await call("GET", "/capture/cursor")).status === 200, "it can read its own upload cursor");
+    // The owner reads what was uploaded, as history, with the upload's mark on it.
+    const rows = await page.evaluate(async () => (await (await fetch("/api/v1/exchanges?path=e2e-")).json()).exchanges.map((x) => [x.path, x.source, x.actor_id]));
+    check(rows.length === 1 && rows[0][0] === "/e2e-in-scope" && rows[0][1] === "capture" && rows[0][2] === "capture:e2e-laptop", `the row is in history under the derived path, source capture (${JSON.stringify(rows)})`);
+    // The Setup page, on the server: the setting, and who uploaded.
+    await go(page, "setup");
+    await page.getByTestId("capture-server").waitFor();
+    await page.getByTestId("capture-sources").waitFor();
+    const sources = await page.getByTestId("capture-sources").textContent();
+    check(sources.includes("capture:e2e-laptop"), "the page lists the token that uploaded");
+    check(await page.getByTestId("capture-in-scope").isChecked(), "out-of-scope uploads are dropped by default");
+    await page.screenshot({ path: join(SHOTS, "server-9b-capture.png"), fullPage: true });
+    await page.getByTestId("capture-in-scope").uncheck();
+    await page.waitForFunction(async () => (await (await fetch("/api/v1/capture")).json()).settings.in_scope_only === false);
+    const second = await (await upload(exchange(3, "elsewhere.example", "/e2e-kept"))).json();
+    check(second.stored === 1 && second.dropped_out_of_scope === 0, "with the setting off the owner keeps everything uploaded");
+    await page.getByTestId("capture-in-scope").check();
+    await page.waitForFunction(async () => (await (await fetch("/api/v1/capture")).json()).settings.in_scope_only === true);
+    check(!consoleText.some((t) => t.includes(secret)), "the token never reached the console");
+  });
+
   await section("Projects: the administrator creates one, its owner renames, archives, unarchives and deletes it", async () => {
     await go(page, "projects");
     await page.getByTestId("projects-page").waitFor();

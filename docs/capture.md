@@ -264,3 +264,10 @@ host from the request.
 Chains of proxies: point a rule at another tool's proxy listener (an HTTP or SOCKS5 proxy that itself forwards further),
 for example a second inspection tool or a VPN client's SOCKS port. Hosts that must not take that detour get a `direct`
 rule above it.
+
+## Sending what you record to a project server
+
+A team's project server stores and analyses; your machine keeps intercepting (your CA, rules, intercept queue and hooks never leave it) and the local project is the
+buffer. `proxymind capture set --server URL --project ID --token-env VAR` (a `capture` token from a project owner) starts a background sync in `proxymind ui`, `proxymind
+proxy` and the desktop app: new rows go up unchanged, only what your own rules of engagement call in scope unless you pass `--all-traffic`, and what was recorded offline
+goes up when the server is back. `capture push`, `capture status`, `capture off` and `capture clear` do the rest; details and limits: `docs/server-mode.md` ("Capture").

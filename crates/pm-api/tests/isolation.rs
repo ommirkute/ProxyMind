@@ -1,11 +1,12 @@
 //! ADR-0023 step 3: **the isolation matrix.** Two projects, A and B, each with canary data (a finding title, an exchange
 //! host, a note, a model snapshot, an audit entry), and six callers: alice (owner of A, viewer of B), bob (owner of B),
-//! carol (a member of nothing), an agent token for A, an agent token for B (a capture token comes with step 7), and an
-//! anonymous caller. Every operation of the contract table and every MCP tool is driven as each caller against A, B and
+//! carol (a member of nothing), an agent token for A, a **capture token** for B (ADR-0023 step 7: it may upload captured
+//! traffic to B and nothing else), and an anonymous caller. Every operation of the contract table and every MCP tool is driven as each caller against A, B and
 //! a project that does not exist, over a real socket, and each answer is compared with the committed expectation:
 //!
 //! * the expectation of a member is its role's column of `docs/access-matrix.md` (alice at A is an owner, at B a viewer;
-//!   bob at B an owner; a token acts as an agent with the ceiling tester);
+//!   bob at B an owner; token A acts as an agent with the ceiling tester; token B, a capture token, may reach
+//!   `POST /capture` and `GET /capture/cursor` and every other route and tool is denied);
 //! * anyone who is not a member of the project addressed (and every caller at a project that does not exist) gets the
 //!   one `404 project_not_found`, whose body is the same for all of them and the same as for a nonexistent project's;
 //! * the anonymous caller gets `401` everywhere.
@@ -63,7 +64,10 @@ struct World {
     a: String,
     b: String,
     tok_a: String,
+    /// A capture token for B.
     tok_b: String,
+    /// An agent token for B, for the checks that need a token that reads (the legacy form, the project list).
+    tok_b_agent: String,
     canary_a: Canary,
     canary_b: Canary,
 }
@@ -117,11 +121,12 @@ impl World {
         let (a, b) = (m.project("alpha", &alice), m.project("beta", &bob));
         m.member(&b, &bob, &alice, Role::Viewer);
         let tok_a = m.token(&alice, &a, "iso-a", Role::Tester);
-        let tok_b = m.token(&bob, &b, "iso-b", Role::Tester);
+        let tok_b = m.capture_token(&bob, &b, "iso-b");
+        let tok_b_agent = m.token(&bob, &b, "iso-b-agent", Role::Tester);
         let (canary_a, canary_b) = (Canary::of("a"), Canary::of("b"));
         seed(&m, &a, &canary_a).await;
         seed(&m, &b, &canary_b).await;
-        Self { m, alice, bob, carol, a, b, tok_a, tok_b, canary_a, canary_b }
+        Self { m, alice, bob, carol, a, b, tok_a, tok_b, tok_b_agent, canary_a, canary_b }
     }
 
     /// Caller `i` of [`CALLERS`], with a fresh session where it is a person.
@@ -132,6 +137,8 @@ impl World {
             2 => self.m.session_of(&self.carol),
             3 => Who::Token(self.tok_a.clone()),
             4 => Who::Token(self.tok_b.clone()),
+            // Not a column of the matrix: an agent token for B, for the checks that need one that may read.
+            6 => Who::Token(self.tok_b_agent.clone()),
             _ => Who::Nobody,
         }
     }
@@ -150,12 +157,15 @@ impl World {
     }
 }
 
-const CALLERS: [&str; 6] = ["alice", "bob", "carol", "token A", "token B", "anonymous"];
+const CALLERS: [&str; 7] = ["alice", "bob", "carol", "token A", "capture token B", "anonymous", "agent token B"];
+
+/// The two routes a capture token may use, as the table names them.
+const CAPTURE_ROUTES: [&str; 2] = ["POST /capture", "GET /capture/cursor"];
 const TARGETS: [&str; 3] = ["A", "B", "nowhere"];
 
 /// What the committed table says caller `c` may do at target `t`, from its column of `docs/access-matrix.md`
 /// (`None`: the caller is not a member, so the answer is the uniform 404; `Some(false)` is a denial).
-fn expected(row: &[bool; 6], c: usize, t: usize) -> Expect {
+fn expected(row: &[bool; 6], key: &str, c: usize, t: usize) -> Expect {
     match (c, t) {
         (5, _) => Expect::Deny,
         (2, _) | (_, 2) => Expect::NotFound,
@@ -165,8 +175,10 @@ fn expected(row: &[bool; 6], c: usize, t: usize) -> Expect {
         // bob: owner of B, nothing at A
         (1, 1) => from(row[0]),
         (1, 0) => Expect::NotFound,
-        // tokens: an agent with the ceiling tester, on their own project only
-        (3, 0) | (4, 1) => from(row[3]),
+        // token A: an agent with the ceiling tester, on its own project only
+        (3, 0) => from(row[3]),
+        // token B: a capture token, which reaches the upload and its cursor on its own project and nothing else
+        (4, 1) => from(CAPTURE_ROUTES.contains(&key)),
         _ => Expect::NotFound,
     }
 }
@@ -314,7 +326,7 @@ async fn every_operation_as_every_caller_against_every_project_matches_the_commi
             let mut nowhere_body: Option<String> = None;
             for c in 0..6 {
                 let (class, text) = cell(&w, c, t, &method, &to, body.as_ref()).await;
-                let want = expected(row, c, t);
+                let want = expected(row, &key, c, t);
                 assert_eq!(class, want, "{method} {to} as {} at {}: {text}", CALLERS[c], TARGETS[t]);
                 cells += 1;
                 // The 404 is one answer: byte for byte the same for everyone who gets it, wherever they got it.
@@ -347,7 +359,7 @@ async fn every_operation_as_every_caller_against_every_project_matches_the_commi
                 };
                 assert_eq!(
                     class,
-                    expected(row, c, t),
+                    expected(row, "MCP", c, t),
                     "tool {name} as {} at {}: {status} {text}",
                     CALLERS[c],
                     TARGETS[t]
@@ -374,7 +386,7 @@ async fn a_member_reads_their_own_canaries_and_never_the_others() {
     let reads = ["/exchanges", "/findings", "/organizer", "/model/snapshots", "/audit?limit=50"];
     // (caller, target, whose canaries must show)
     for (c, t, own) in
-        [(0, 0, &w.canary_a), (0, 1, &w.canary_b), (1, 1, &w.canary_b), (3, 0, &w.canary_a), (4, 1, &w.canary_b)]
+        [(0, 0, &w.canary_a), (0, 1, &w.canary_b), (1, 1, &w.canary_b), (3, 0, &w.canary_a), (6, 1, &w.canary_b)]
     {
         let other = if std::ptr::eq(own, &w.canary_a) { &w.canary_b } else { &w.canary_a };
         let mut seen = String::new();
@@ -491,8 +503,8 @@ async fn the_legacy_form_means_the_default_project_or_the_tokens_own() {
     let (status, body) = w.m.call(&w.who(1), "GET", "/api/v1/exchanges", None).await;
     assert_eq!(status, 403, "{body}");
     assert!(body.contains("not_a_member"));
-    // A token's legacy path is its own project, which is B for token B although the default is A.
-    let (_, body) = w.m.call(&w.who(4), "GET", "/api/v1/exchanges", None).await;
+    // A token's legacy path is its own project, which is B for B's tokens although the default is A.
+    let (_, body) = w.m.call(&w.who(6), "GET", "/api/v1/exchanges", None).await;
     assert!(body.contains(&w.canary_b.host) && !body.contains(&w.canary_a.host), "{body}");
     // The list shows each person their projects, with the default marked, and never anything else.
     let list = |body: &str| -> Vec<(String, String, bool)> {
@@ -525,8 +537,11 @@ async fn the_legacy_form_means_the_default_project_or_the_tokens_own() {
     assert_eq!(list(&bob), [(w.b.clone(), "owner".to_string(), false)]);
     let (_, carol) = w.m.call(&w.who(2), "GET", "/api/v1/projects", None).await;
     assert_eq!(list(&carol), []);
-    let (_, tok) = w.m.call(&w.who(4), "GET", "/api/v1/projects", None).await;
+    let (_, tok) = w.m.call(&w.who(6), "GET", "/api/v1/projects", None).await;
     assert_eq!(list(&tok), [(w.b.clone(), "tester".to_string(), false)]);
+    // A capture token is not told which projects exist, not even its own.
+    let (status, _) = w.m.call(&w.who(4), "GET", "/api/v1/projects", None).await;
+    assert_eq!(status, 403);
     // A server administrator who is a member of nothing sees no project of their own.
     let admin = w.m.session_of(&w.m.admin);
     let (_, none) = w.m.call(&admin, "GET", "/api/v1/projects", None).await;

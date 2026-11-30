@@ -140,6 +140,10 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         ("PATCH", "/project") | ("POST", "/project/archive" | "/project/unarchive") => Needs(Perm::ProjectArchive),
         ("DELETE", "/project") => Needs(Perm::ProjectDelete),
         ("POST", "/project/export") => Needs(Perm::ProjectExport),
+        // Capture upload (ADR-0023 step 7): the capture token's only routes, and the project's capture settings.
+        ("POST", "/capture") | ("GET", "/capture/cursor") => Needs(Perm::TrafficCapture),
+        ("GET", "/capture" | "/capture/sync") => Needs(Perm::ConfigRead),
+        ("PUT", "/capture") => Needs(Perm::NetworkWrite),
         ("POST", "/project/seal" | "/project/unseal") => Needs(Perm::ProjectSeal),
         ("PUT", "/plugins/{name}") | ("POST", "/plugins/{name}/accept") | ("GET", "/plugins/{name}/panels/{panel}") => {
             Needs(Perm::PluginsManage)

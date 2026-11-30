@@ -709,6 +709,8 @@ impl ProjectHost {
                 client_filter: Default::default(),
             }),
             audit_checkpoint_every: self.cfg.checkpoint_every,
+            // A server receives captures; it never sends them.
+            capture_home: None,
         };
         let running = service.start_background(opts).await.map_err(|e| e.to_string())?;
         let setup = match running.proxy() {

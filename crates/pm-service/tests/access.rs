@@ -16,8 +16,8 @@ use pm_service::pm_policy::{Actor, ActorKind, Policy, Roe};
 use pm_service::pm_store::Store;
 use pm_service::{Service, ServiceError};
 
-const KINDS: [ActorKind; 5] =
-    [ActorKind::Human, ActorKind::Agent, ActorKind::Plugin, ActorKind::Scanner, ActorKind::Ci];
+const KINDS: [ActorKind; 6] =
+    [ActorKind::Human, ActorKind::Agent, ActorKind::Plugin, ActorKind::Scanner, ActorKind::Ci, ActorKind::Capture];
 const ROLES: [Role; 3] = [Role::Owner, Role::Tester, Role::Viewer];
 
 fn actor(kind: ActorKind) -> Actor {
@@ -81,6 +81,29 @@ fn people_only_perms_refuse_every_non_person_whatever_the_role() {
         assert!(Principal::from_actor(&actor(ActorKind::Human)).allows(perm), "{}", perm.name());
     }
     assert!(people_only >= 20, "expected most of the table to be people-only, found {people_only}");
+}
+
+/// ADR-0023 step 7 (F-27): a capture token's actor may take exactly one kind of action, uploading captured traffic,
+/// whatever its role; the other machine actors may not take it at all; a person with a working role may.
+#[test]
+fn a_capture_actor_may_do_one_thing_and_only_it_may() {
+    for role in ROLES {
+        let p = Principal::new(actor(ActorKind::Capture), role);
+        let allowed: Vec<&str> = Perm::ALL.iter().filter(|perm| p.allows(**perm)).map(|perm| perm.name()).collect();
+        match role {
+            Role::Viewer => assert!(allowed.is_empty(), "a viewer-level capture actor may do nothing: {allowed:?}"),
+            _ => assert_eq!(allowed, ["TrafficCapture"], "{role:?}"),
+        }
+    }
+    for kind in [ActorKind::Agent, ActorKind::Plugin, ActorKind::Scanner, ActorKind::Ci] {
+        for role in ROLES {
+            assert!(!Principal::new(actor(kind), role).allows(Perm::TrafficCapture), "{kind:?} {role:?}");
+        }
+    }
+    assert!(Principal::new(actor(ActorKind::Human), Role::Tester).allows(Perm::TrafficCapture));
+    assert!(!Principal::new(actor(ActorKind::Human), Role::Viewer).allows(Perm::TrafficCapture));
+    assert_eq!(Actor::parse("capture:laptop").unwrap().kind, ActorKind::Capture);
+    assert_eq!(actor(ActorKind::Capture).id(), "capture:t");
 }
 
 #[test]
@@ -473,6 +496,9 @@ fn render() -> String {
          plugin, scanner or CI actor acts as `tester`, the ceiling the ADR gives machine credentials.\n\
          - **People only** means that only an actor of kind `human` may, whatever the role: an owner's agent token is \
          still an agent, and a non-person is never above `tester`.\n\
+         - **Capture tokens** (`capture:<name>`, ADR-0023 step 7) may take `TrafficCapture` and nothing else: it is the \
+         whole of what they can do, whatever their owner's role (a viewer's capture token may not even upload). \
+         Agents, plugins, scanners and pipelines may not take it at all; a person with a working role may.\n\
          - **Viewers** read what the Owner/Tester/Viewer columns say they read, with secrets replaced by placeholders \
          as agents see them; they cannot send, write or configure anything.\n\
          - Roles and `people_only` narrow what the policy gate allows; they never widen it. Traffic still goes \

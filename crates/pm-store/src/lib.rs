@@ -4,6 +4,7 @@
 //! zstd-compressed blobs keyed by their blake3 hash, so identical bodies
 //! (static files, repeated replays) are stored once.
 
+mod capture;
 mod import;
 mod integrations;
 mod storage;
@@ -13,6 +14,7 @@ mod workflow_runs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+pub use capture::*;
 pub use import::*;
 pub use integrations::*;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -568,6 +570,37 @@ CREATE TRIGGER IF NOT EXISTS imported_audit_checkpoints_no_update BEFORE UPDATE 
 BEGIN SELECT RAISE(ABORT, 'imported audit segments are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS imported_audit_checkpoints_no_delete BEFORE DELETE ON imported_audit_checkpoints
 BEGIN SELECT RAISE(ABORT, 'imported audit segments are append-only'); END;
+"#,
+    r#"
+-- Capture upload (ADR-0023 step 7, F-27). A tester's machine replicates its local project to this one; this is what
+-- the server remembers about each uploader so that a retry after a cut connection inserts nothing twice.
+-- `capture_origins` maps one record of one uploader (the capture token's actor, the local project's `instance` id, the
+-- kind of record and its id in the local project) to the row it became here, or to NULL when it was dropped (out of
+-- scope): a record is handled once, whatever the outcome. `capture_marks` is the per-uploader high-water mark of
+-- handled ids per kind (what `GET /capture/cursor` answers) with the counters of what happened to the records.
+CREATE TABLE IF NOT EXISTS capture_origins (
+    actor    TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    kind     TEXT NOT NULL CHECK (kind IN ('exchange', 'ws_message', 'stream')),
+    local_id INTEGER NOT NULL,
+    row_id   INTEGER,
+    PRIMARY KEY (actor, instance, kind, local_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS capture_marks (
+    actor      TEXT NOT NULL,
+    instance   TEXT NOT NULL,
+    kind       TEXT NOT NULL CHECK (kind IN ('exchange', 'ws_message', 'stream')),
+    high       INTEGER NOT NULL DEFAULT 0,
+    stored     INTEGER NOT NULL DEFAULT 0,
+    duplicates INTEGER NOT NULL DEFAULT 0,
+    dropped    INTEGER NOT NULL DEFAULT 0,
+    rejected   INTEGER NOT NULL DEFAULT 0,
+    corrected  INTEGER NOT NULL DEFAULT 0,
+    first_at   INTEGER NOT NULL,
+    last_at    INTEGER NOT NULL,
+    last_addr  TEXT,
+    PRIMARY KEY (actor, instance, kind)
+) WITHOUT ROWID;
 "#,
 ];
 
@@ -3145,7 +3178,7 @@ mod tests {
                  ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 9) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 10) as i64).unwrap();
             let has: i64 = conn
                 .query_row("SELECT count(*) FROM pragma_table_info('exchanges') WHERE name = 'client_addr'", [], |r| {
                     r.get(0)
@@ -3188,7 +3221,7 @@ mod tests {
                  DROP TABLE integration_deliveries; ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 8) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 9) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         let old = s.get_exchange(old_id).unwrap().unwrap();
@@ -3225,7 +3258,7 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch("ALTER TABLE identities DROP COLUMN hosts;").unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 2) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 3) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         let old = s.get_identity("alice").unwrap().unwrap();

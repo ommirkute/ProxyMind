@@ -1448,6 +1448,46 @@ mod tokens {
         assert_eq!(TIER_NAMES, ["read", "passive", "active_safe", "active_intrusive", "destructive"]);
     }
 
+    /// ADR-0023 step 7: the `capture` kind. Its token is `pm3_capture_…`, acts as `capture:<name>`, never has a tier cap
+    /// (it never reaches the gate), is the owner's like any other (a demotion narrows it, a removal kills it), and is
+    /// refused by the single-user file store (there is no server to capture into).
+    #[test]
+    fn a_capture_token_is_a_token_of_its_own_kind() {
+        let e = env();
+        let (admin, tester, viewer) = team(&e);
+        let t = token::generate(TokenKind::Capture).unwrap();
+        assert!(t.expose().starts_with("pm3_capture_") && t.expose().len() == "pm3_capture_".len() + 64);
+        assert_eq!(token::shape(t.expose()), Some(TokenKind::Capture));
+        assert_eq!(TokenKind::parse("capture").unwrap(), TokenKind::Capture);
+        let mut s = spec(TokenKind::Capture, "laptop");
+        s.tier_cap = Some("read".into());
+        let made = e.acc.create_token(&tester.id, &tester.id, "p", &s).unwrap();
+        assert_eq!(made.info.actor_id(), "capture:laptop");
+        assert_eq!(made.info.tier_cap, None, "a capture token never reaches the gate: a cap means nothing");
+        let a = auth(&e, made.token.expose()).unwrap();
+        assert_eq!((a.info.kind, a.role, a.tier_cap), (TokenKind::Capture, Role::Tester, None));
+        // The name is taken per kind: an agent may have the same.
+        e.acc.create_token(&tester.id, &tester.id, "p", &spec(TokenKind::Agent, "laptop")).unwrap();
+        assert!(matches!(
+            e.acc.create_token(&tester.id, &tester.id, "p", &spec(TokenKind::Capture, "LAPTOP")),
+            Err(AccountError::TokenNameTaken)
+        ));
+        // A viewer's capture token is a viewer's: the role is the lower of the two, read at every request.
+        let weak = e.acc.create_token(&viewer.id, &viewer.id, "p", &spec(TokenKind::Capture, "vlaptop")).unwrap();
+        assert_eq!(auth(&e, weak.token.expose()).unwrap().role, Role::Viewer);
+        // Removing the owner from the project kills it at once.
+        e.acc.remove_membership(&admin.id, "p", &tester.id).unwrap();
+        assert!(matches!(auth(&e, made.token.expose()), Err(AccountError::InvalidToken)));
+        // The single-user file store has no use for one.
+        let dir = std::env::temp_dir().join(format!("pm-tokens-capture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = crate::TokenFile::open(&dir).unwrap();
+        assert!(matches!(file.create(&spec(TokenKind::Capture, "x")), Err(AccountError::InvalidArgument(_))));
+        assert!(file.create(&spec(TokenKind::Agent, "x")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_token_authenticates_its_owner_with_a_ceiling_and_a_cap() {
         let e = env();

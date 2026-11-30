@@ -15,6 +15,9 @@ mod authz;
 mod authz_matrix;
 mod auto;
 mod browser;
+pub mod capture;
+pub mod capture_frame;
+pub mod capture_sync;
 mod changes;
 mod ci;
 mod collaborator;
@@ -314,6 +317,10 @@ pub struct Service {
     runtime: parking_lot::Mutex<Option<std::sync::Arc<runtime::RuntimeInner>>>,
     /// Set by the first [`Service::shutdown`]; later calls return at once.
     closed: std::sync::atomic::AtomicBool,
+    /// Capture upload (ADR-0023 step 7): the rate buckets per uploader.
+    capture: capture::CaptureState,
+    /// The folder `capture.json` is in, once the background capture sync was started with one (for the Setup page).
+    capture_home: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 /// The handle of a project's indexer thread: a flag and a wake-up for it to stop, and the thread to wait for.
@@ -538,6 +545,8 @@ impl Service {
             indexer: parking_lot::Mutex::new(indexer),
             runtime: parking_lot::Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
+            capture: capture::CaptureState::default(),
+            capture_home: std::sync::OnceLock::new(),
             session: parking_lot::Mutex::default(),
             session_lock: tokio::sync::Mutex::new(()),
             relogins: Default::default(),

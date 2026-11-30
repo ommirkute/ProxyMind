@@ -168,6 +168,15 @@ pub struct HostLimits {
     pub default_max_bytes: i64,
     /// The largest project file an import accepts (ADR-0023 section 8). Default 2 GiB.
     pub max_import_bytes: u64,
+    /// The most bytes one capture upload request may carry, unless it holds a single record (ADR-0023 step 7). Default
+    /// 32 MiB.
+    pub max_capture_batch: u64,
+    /// The most bytes one captured record (an exchange, a stream) may have: larger ones are refused whole. Default 64 MiB.
+    pub max_capture_record: u64,
+    /// Records one capture token may upload per minute. Default 60,000.
+    pub capture_records_per_min: u64,
+    /// Bytes one capture token may upload per minute. Default 1 GiB.
+    pub capture_bytes_per_min: u64,
 }
 
 impl Default for HostLimits {
@@ -187,6 +196,10 @@ impl Default for HostLimits {
             max_projects: 1000,
             default_max_bytes: DEFAULT_MAX_BYTES,
             max_import_bytes: 2 * 1024 * 1024 * 1024,
+            max_capture_batch: 32 * 1024 * 1024,
+            max_capture_record: 64 * 1024 * 1024,
+            capture_records_per_min: 60_000,
+            capture_bytes_per_min: 1024 * 1024 * 1024,
         }
     }
 }
@@ -507,6 +520,11 @@ impl Accounts {
             limits.default_max_bytes = n;
         }
         limits.max_import_bytes = get("max_import_bytes").map_or(limits.max_import_bytes, |n| n.max(1));
+        limits.max_capture_batch = get("max_capture_batch").map_or(limits.max_capture_batch, |n| n.max(1));
+        limits.max_capture_record = get("max_capture_record").map_or(limits.max_capture_record, |n| n.max(1));
+        limits.capture_records_per_min =
+            get("capture_records_per_min").map_or(limits.capture_records_per_min, |n| n.max(1));
+        limits.capture_bytes_per_min = get("capture_bytes_per_min").map_or(limits.capture_bytes_per_min, |n| n.max(1));
         Ok(limits)
     }
 
@@ -527,6 +545,10 @@ impl Accounts {
             "max_projects": limits.max_projects,
             "default_max_bytes": limits.default_max_bytes,
             "max_import_bytes": limits.max_import_bytes,
+            "max_capture_batch": limits.max_capture_batch,
+            "max_capture_record": limits.max_capture_record,
+            "capture_records_per_min": limits.capture_records_per_min,
+            "capture_bytes_per_min": limits.capture_bytes_per_min,
         })
         .to_string();
         self.tx(|tx| {

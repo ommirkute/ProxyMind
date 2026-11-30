@@ -189,6 +189,11 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `DELETE /project` | allow | deny | deny | deny | deny | deny |
 | `POST /project/archive` | allow | deny | deny | deny | deny | deny |
 | `POST /project/unarchive` | allow | deny | deny | deny | deny | deny |
+| `POST /capture` | allow | allow | deny | deny | deny | deny |
+| `GET /capture/cursor` | allow | allow | deny | deny | deny | deny |
+| `GET /capture` | allow | allow | deny | allow | deny | deny |
+| `PUT /capture` | allow | deny | deny | deny | deny | deny |
+| `GET /capture/sync` | allow | allow | deny | allow | deny | deny |
 | `POST /project/export` | allow | deny | deny | deny | deny | deny |
 | `POST /project/seal` | allow | deny | deny | deny | deny | deny |
 | `POST /project/unseal` | allow | deny | deny | deny | deny | deny |
@@ -399,4 +404,11 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | a project this server does not serve (the owner is a member of it) | not found | not found | not found | not found | unauthenticated |
 | an id that names nothing | not found | not found | not found | not found | unauthenticated |
 | an id that is not an id | not found | not found | not found | not found | unauthenticated |
+
+## The capture token
+
+A `capture` token (ADR-0023 step 7, `pm3_capture_`, acting as `capture:<name>`) may upload captured traffic to its own project and read its own upload cursor, and nothing else: it cannot read history, send, change a setting, list projects, open the event stream or call MCP. All 290 REST routes (each as a legacy path and as the prefixed one) and all 88 MCP tools were driven with one; apart from the public sign-in routes that need no credential, these are the only ones that let it through:
+
+- `GET /capture/cursor`
+- `POST /capture`
 
