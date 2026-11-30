@@ -28,3 +28,4 @@ Short records of decisions that are hard to reverse. Each one says what was deci
 | [0022](0022-identity-and-access.md) | Identity and access: local accounts first and OIDC second, server-side sessions, scoped tokens, roles enforced in `pm-service`, TLS for the project server | Accepted |
 | [0023](0023-project-server.md) | Project server: many projects in one process, addressed by id, with per-project state, lifecycle, import by rebuild and capture upload | Accepted |
 | [0024](0024-hosted-callback-server.md) | Hosted callback server: a separate `oast-host` process (DNS, HTTP, SMTP) with keyed per-project ids and tokens, pulled by each project | Accepted |
+| [0025](0025-shared-work.md) | Shared work: assignment of findings and Organizer items, comments with audience and redaction (viewers may comment), and in-memory presence over the event bus | Accepted |
