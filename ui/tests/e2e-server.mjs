@@ -813,6 +813,8 @@ try {
     // Invite a viewer.
     await go(page, "admin");
     await page.getByTestId("admin-page").waitFor();
+    // The member list loads for the selected project after the page itself: wait for it, then count.
+    await page.getByTestId("member-owner").first().waitFor({ timeout: 10000 }).catch(() => {});
     check((await page.getByTestId("member-owner").count()) === 1, "the Members panel lists the owner");
     await page.getByTestId("invite-role").selectOption("viewer");
     const before = await page.getByTestId("invite-url").count() ? await page.getByTestId("invite-url").inputValue() : "";
