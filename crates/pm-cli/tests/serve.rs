@@ -97,25 +97,63 @@ fn unsafe_combinations_are_refused_before_anything_is_opened() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn spawn_server(dir: &Path, port: u16, extra: &[&str]) -> (Child, mpsc::Receiver<String>) {
+/// Starts `serve` on a free port and returns it with the child and its stdout lines. A port taken from the OS and
+/// released can be taken by another test before the server binds it, so a start that fails with the address in use is
+/// retried on a new port; any other early exit fails with the server's stderr.
+fn spawn_server(dir: &Path, extra: &[&str]) -> (Child, mpsc::Receiver<String>, u16) {
     let sh = dir.join("server");
-    let mut child = pm(
-        dir,
-        &["serve", "--accounts", "--server-home", sh.to_str().unwrap(), "--listen", &format!("127.0.0.1:{port}")],
-    )
-    .args(extra)
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
-    let (tx, rx) = mpsc::channel();
-    let out = child.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            let _ = tx.send(line);
+    let mut last_err = String::new();
+    for _ in 0..5 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut child = pm(
+            dir,
+            &["serve", "--accounts", "--server-home", sh.to_str().unwrap(), "--listen", &format!("127.0.0.1:{port}")],
+        )
+        .args(extra)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let err = child.stderr.take().unwrap();
+        let (etx, erx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = BufReader::new(err).read_to_string(&mut s);
+            let _ = etx.send(s);
+        });
+        // Up once the first line is out; an exit before that is a failed start.
+        let (ftx, frx) = mpsc::channel();
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(first) => {
+                let _ = ftx.send(first);
+                std::thread::spawn(move || {
+                    for line in rx {
+                        if ftx.send(line).is_err() {
+                            return;
+                        }
+                    }
+                });
+                return (child, frx, port);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                last_err = erx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+                let lower = last_err.to_lowercase();
+                if !(lower.contains("address already in use") || lower.contains("address in use")) {
+                    panic!("serve did not start: {last_err}");
+                }
+            }
         }
-    });
-    (child, rx)
+    }
+    panic!("serve did not start after five ports: {last_err}");
 }
 
 fn http(
@@ -167,8 +205,7 @@ fn b32(s: &str) -> Vec<u8> {
 fn serve_sets_up_an_owner_and_reset_owner_ends_sessions() {
     let dir = home("run");
     with_roe(&dir);
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let (mut child, lines) = spawn_server(&dir, port, &[]);
+    let (mut child, lines, port) = spawn_server(&dir, &[]);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // The setup URL appears on the console, with the token in the fragment.
         let setup = loop {
@@ -280,8 +317,7 @@ fn a_server_key_other_users_can_read_is_refused() {
     use std::os::unix::fs::PermissionsExt;
     let dir = home("keymode");
     with_roe(&dir);
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let (mut child, lines) = spawn_server(&dir, port, &[]);
+    let (mut child, lines, port) = spawn_server(&dir, &[]);
     // Wait for the first start to have made the key, then stop it and loosen the mode.
     loop {
         let l = lines.recv_timeout(Duration::from_secs(60)).expect("the server started");
@@ -319,8 +355,7 @@ fn serve_never_makes_the_interception_ca_and_signs_a_checkpoint_when_it_stops() 
     use std::os::unix::fs::PermissionsExt;
     let dir = home("shutdown");
     with_roe(&dir);
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let (mut child, lines) = spawn_server(&dir, port, &[]);
+    let (mut child, lines, port) = spawn_server(&dir, &[]);
     loop {
         let l = lines.recv_timeout(Duration::from_secs(60)).expect("the server started");
         if l.contains("#setup=") {
@@ -421,8 +456,7 @@ fn serve_holds_the_egress_floor_under_a_project_that_scopes_loopback() {
     std::fs::write(&roe, "version: 1\nscope:\n  include: [\"http://127.0.0.1:*/\", \"http://localhost:*/\"]\n")
         .unwrap();
     assert!(pm(&dir, &["roe", "use", roe.to_str().unwrap()]).output().unwrap().status.success());
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let (mut child, lines) = spawn_server(&dir, port, &["--egress-deny", "10.99.0.0/16"]);
+    let (mut child, lines, port) = spawn_server(&dir, &["--egress-deny", "10.99.0.0/16"]);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let cookie = owner_session(port, &lines);
         for host in ["127.0.0.1", "localhost"] {
