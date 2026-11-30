@@ -1006,6 +1006,16 @@ pub(crate) fn token_restrictions(me: &Me, method: &Method, path: &str) -> Result
             "a token cannot use the account endpoints",
         )));
     }
+    // A capture token (ADR-0023 step 7, F-27) may upload captures and read its own cursor and nothing else: not the
+    // history, not the event stream, not MCP, not a list of projects. The permission table says the same (it is
+    // the second line); this is the first, before anything is opened.
+    if me.actor.kind == pm_service::pm_policy::ActorKind::Capture && !capture_route(method, path) {
+        return Err(Box::new(deny(
+            StatusCode::FORBIDDEN,
+            "token_not_allowed",
+            "a capture token may only upload captured traffic and read its own upload cursor",
+        )));
+    }
     if crate::lifecycle_api::is_lifecycle_route(method.as_str(), path) {
         return Err(Box::new(deny(
             StatusCode::FORBIDDEN,
@@ -1021,6 +1031,12 @@ pub(crate) fn token_restrictions(me: &Me, method: &Method, path: &str) -> Result
         )));
     }
     Ok(())
+}
+
+/// The two routes a capture token may use: the upload and its cursor (as the unprefixed path the guard reads).
+pub(crate) fn capture_route(method: &Method, path: &str) -> bool {
+    (*method == Method::POST && path == "/api/v1/capture")
+        || (*method == Method::GET && path == "/api/v1/capture/cursor")
 }
 
 /// Runs the rest of the stack; API answers are never cached.

@@ -220,6 +220,16 @@ enum Command {
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Replicate this machine's project to a project server (ADR-0023): `set` once, then new rows go up on their own
+    /// while `ui`, `proxy` or the desktop app run; `push` does a round now.
+    ///
+    /// The proxy, CA, rules and intercept queue stay on this machine; the local project is the buffer. What is sent is
+    /// the recorded bytes, unchanged. Uses a `capture` token (made by a project owner: Account, Tokens) that can upload
+    /// and nothing else.
+    Capture {
+        #[command(subcommand)]
+        action: CaptureAction,
+    },
     /// Save a project server's address, certificate pin and your token, and check them by asking who you are.
     ///
     /// `--project ID` (the global option, here the project's id on the server, 24 hex digits from the web UI or
@@ -1393,10 +1403,11 @@ struct TokenTarget {
 enum TokenAction {
     /// Make a token. It is printed once, on stdout alone; keep it where only the agent or job can read it.
     Create {
-        /// What it acts as
-        #[arg(long, value_parser = ["agent", "ci", "plugin"])]
+        /// What it acts as (`capture`: a tester's machine uploading what it recorded, on a project server; it can do
+        /// nothing else)
+        #[arg(long, value_parser = ["agent", "ci", "plugin", "capture"])]
         kind: String,
-        /// The actor name: agent:<name>, ci:<name> or plugin:<name> in the audit log
+        /// The actor name: agent:<name>, ci:<name>, plugin:<name> or capture:<name> in the audit log
         #[arg(long)]
         name: String,
         /// The role ceiling (never owner); the token acts with the lower of this and its owner's role
@@ -1610,6 +1621,18 @@ enum ServerProjectAction {
         /// The largest project file an import accepts, in bytes (default 2 GiB).
         #[arg(long)]
         max_import_bytes: Option<u64>,
+        /// The most bytes one capture upload request may carry unless it holds one record (default 32 MiB).
+        #[arg(long)]
+        max_capture_batch: Option<u64>,
+        /// The most bytes one captured record may have; larger ones are refused whole (default 64 MiB).
+        #[arg(long)]
+        max_capture_record: Option<u64>,
+        /// Records one capture token may upload per minute (default 60,000).
+        #[arg(long)]
+        capture_records_per_min: Option<u64>,
+        /// Bytes one capture token may upload per minute (default 1 GiB).
+        #[arg(long)]
+        capture_bytes_per_min: Option<u64>,
         #[command(flatten)]
         home: ServerHomeArg,
     },
@@ -1621,6 +1644,59 @@ struct ServerHomeArg {
     /// The server home that holds server.db and server.key. Default: <home>/server
     #[arg(long = "server-home", env = "PROXYMIND_SERVER_HOME")]
     server_home: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum CaptureAction {
+    /// Save where captured traffic goes (written to `<home>/capture.json`, owner-only) and check the token.
+    ///
+    /// `--project ID` (the global option, here the project's id on the server: 24 hex digits, not a file) names the
+    /// server project the capture token was made for.
+    Set {
+        /// The server's address, e.g. https://pm.example.com:7777
+        #[arg(long)]
+        server: String,
+        /// Pin a self-signed certificate: sha256:<base64 or hex of its public key>, as the server printed at start.
+        #[arg(long)]
+        pin: Option<String>,
+        /// The capture token. It shows in the process list while this runs: prefer --token-env, or leave both out to be
+        /// asked (hidden) or to pipe it on stdin.
+        #[arg(long)]
+        token: Option<String>,
+        /// Read the token from this environment variable.
+        #[arg(long)]
+        token_env: Option<String>,
+        /// Send everything this machine recorded, not only what its own rules of engagement call in scope (the server
+        /// still applies the project's own `in_scope_only` setting).
+        #[arg(long)]
+        all_traffic: bool,
+        /// Save without asking the server first (for a server that is not reachable yet).
+        #[arg(long)]
+        no_check: bool,
+    },
+    /// Send what is waiting now (new rows past the cursor) and report; `--project FILE` is the local project.
+    Push {
+        /// Most requests in this round
+        #[arg(long, default_value_t = 100)]
+        max_batches: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show where the sync stands: what waits, the last answer and error, and the server's own cursor.
+    Status {
+        /// Do not ask the server for its cursor
+        #[arg(long)]
+        local: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop syncing without forgetting the setup (or `--on` to start again).
+    Off {
+        #[arg(long)]
+        on: bool,
+    },
+    /// Forget the server, project and token (the local project and what was uploaded are untouched).
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -2597,6 +2673,10 @@ fn server_project_lifecycle(cli: &Cli, action: &ServerProjectAction) -> Result<(
             max_projects,
             default_max_bytes,
             max_import_bytes,
+            max_capture_batch,
+            max_capture_record,
+            capture_records_per_min,
+            capture_bytes_per_min,
             home,
         } => {
             let (_, acc) = console_lifecycle(cli, home)?;
@@ -2629,6 +2709,18 @@ fn server_project_lifecycle(cli: &Cli, action: &ServerProjectAction) -> Result<(
             if let Some(n) = max_import_bytes.filter(|n| *n > 0) {
                 l.max_import_bytes = n;
             }
+            if let Some(n) = max_capture_batch.filter(|n| *n > 0) {
+                l.max_capture_batch = n;
+            }
+            if let Some(n) = max_capture_record.filter(|n| *n > 0) {
+                l.max_capture_record = n;
+            }
+            if let Some(n) = capture_records_per_min.filter(|n| *n > 0) {
+                l.capture_records_per_min = n;
+            }
+            if let Some(n) = capture_bytes_per_min.filter(|n| *n > 0) {
+                l.capture_bytes_per_min = n;
+            }
             if l != before {
                 acc.set_host_limits(CONSOLE, &l)?;
                 out!("Saved. They apply the next time the server starts.");
@@ -2658,6 +2750,13 @@ fn server_project_lifecycle(cli: &Cli, action: &ServerProjectAction) -> Result<(
                 l.max_projects,
                 l.default_max_bytes,
                 l.max_import_bytes
+            );
+            out!(
+                "max_capture_batch {}  max_capture_record {}  capture_records_per_min {}  capture_bytes_per_min {}",
+                l.max_capture_batch,
+                l.max_capture_record,
+                l.capture_records_per_min,
+                l.capture_bytes_per_min
             );
         }
         ServerProjectAction::Create { .. } | ServerProjectAction::List { .. } | ServerProjectAction::Import { .. } => {
@@ -2748,6 +2847,8 @@ async fn start_runtime(
             open_browser_as: rt.open_browser_as.cloned(),
         }),
         audit_checkpoint_every: rt.audit_checkpoints.then_some(std::time::Duration::from_secs(3600)),
+        // New local rows go to the project server in `capture.json`, if one was set up (never on a server).
+        capture_home: Some(home.to_path_buf()),
     };
     let running = service.start_background(opts).await?;
     Ok(match running.proxy() {
@@ -2861,6 +2962,191 @@ fn main() -> std::process::ExitCode {
 /// not given on the command line, and also when what was given is a file (a path, or something that exists): these commands
 /// never read a project file, and `proxymind -p file.pmproj mcp --server URL` has always been accepted. Anything else that
 /// is not an id is an error rather than a guess.
+/// `proxymind capture set | push | status | off | clear` (ADR-0023 step 7).
+async fn capture_command(cli: &Cli, action: &CaptureAction, project_given: bool) -> Result<()> {
+    use pm_service::capture_sync as cs;
+    let home = home_dir(cli)?;
+    match action {
+        CaptureAction::Set { server, pin, token, token_env, all_traffic, no_check } => {
+            let project = server_project(cli, project_given)?.context(
+                "name the server project with --project ID (24 hex digits: the project the capture token was made for)",
+            )?;
+            let origin = cs::normalise_origin(server)?.origin;
+            let token = match (token, token_env) {
+                (Some(t), None) => {
+                    eprintln!(
+                        "note: a token on the command line is visible to other users of this machine; --token-env is safer"
+                    );
+                    t.trim().to_string()
+                }
+                (Some(_), Some(_)) => anyhow::bail!("give --token or --token-env, not both"),
+                (None, env) => remote::read_token(env.as_deref())?,
+            };
+            anyhow::ensure!(
+                pm_accounts::token_shape(&token) == Some(pm_accounts::TokenKind::Capture),
+                "that is not a capture token: they look like pm3_capture_… (a project owner makes one under Account,                  Tokens, with kind capture)"
+            );
+            let previous_pin = cs::load_config(&home).ok().flatten().filter(|c| c.server == origin).and_then(|c| c.pin);
+            let pin = pin.clone().or(previous_pin);
+            let pin = pin
+                .as_deref()
+                .map(|p| p.parse::<pm_tls::server::Pin>().map(|p| p.to_string()))
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("--pin: {e}"))?;
+            let cfg = cs::CaptureConfig {
+                server: origin,
+                project,
+                token,
+                pin,
+                in_scope_only: !*all_traffic,
+                enabled: true,
+                saved_at: now_ms() / 1000,
+            };
+            if !*no_check {
+                // Asks without a local project (here `--project` is the server's id): it proves the address, the pin, the
+                // token and the project, and nothing else.
+                cs::check_server(&cfg, None).await?;
+                out!("The server accepts the token for project {}.", cfg.project);
+            }
+            cs::save_config(&home, &cfg)?;
+            out!(
+                "Saved {} (owner-only). New rows go up while `proxymind ui`, `proxymind proxy` or the desktop app run;",
+                cs::config_path(&home).display()
+            );
+            out!(
+                "`proxymind capture push` sends what is waiting now, `proxymind capture status` shows where it stands."
+            );
+            if cfg.in_scope_only {
+                out!(
+                    "Only traffic in scope by this project's rules of engagement is sent (--all-traffic changes that)."
+                );
+            }
+        }
+        CaptureAction::Push { max_batches, json } => {
+            let cfg = cs::load_config(&home)?.context("no capture setup: run `proxymind capture set` first")?;
+            anyhow::ensure!(cfg.enabled, "the capture sync is switched off (`proxymind capture off --on` to start it)");
+            let service = Arc::new(open_service(&cli.project, None)?);
+            let opts = cs::PushOptions { max_batches: *max_batches, ..Default::default() };
+            let o = service.capture_push(&cfg, &opts).await?;
+            if *json {
+                out!("{}", serde_json::to_string_pretty(&o)?);
+            } else {
+                out!(
+                    "{} request(s): {} stored, {} already there, {} dropped by the server as out of its scope, {} refused, {} stored under values worked out from the bytes; {} left out here as out of this machine's scope.",
+                    o.batches,
+                    o.stored,
+                    o.duplicates,
+                    o.server_dropped,
+                    o.rejected,
+                    o.corrected,
+                    o.skipped_out_of_scope
+                );
+                out!(
+                    "Still waiting: {} exchange(s), {} WebSocket message(s), {} stream(s).",
+                    o.queue.exchanges,
+                    o.queue.ws_messages,
+                    o.queue.streams
+                );
+            }
+            if let Some(e) = &o.error {
+                anyhow::bail!(
+                    "stopped early: {e}{}",
+                    o.retry_after_secs.map(|s| format!(" (retry in {s} s)")).unwrap_or_default()
+                );
+            }
+        }
+        CaptureAction::Status { local, json } => {
+            let service = Arc::new(open_service(&cli.project, None)?);
+            let s = service.capture_sync_status_in(Some(&home));
+            let remote_marks = match (cs::load_config(&home).ok().flatten(), *local) {
+                (Some(cfg), false) => Some(service.capture_check(&cfg).await.map_err(|e| format!("{e:#}"))),
+                _ => None,
+            };
+            if *json {
+                let mut v = serde_json::to_value(&s)?;
+                match &remote_marks {
+                    Some(Ok(m)) => v["server_cursor"] = serde_json::to_value(m)?,
+                    Some(Err(e)) => v["server_error"] = serde_json::json!(e),
+                    None => {}
+                }
+                out!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            if let Some(p) = &s.problem {
+                anyhow::bail!("{p}");
+            }
+            if !s.configured {
+                out!("Not set up. {}", s.setup_command);
+                return Ok(());
+            }
+            out!(
+                "Server {} project {} ({}{})",
+                s.server.as_deref().unwrap_or("?"),
+                s.project.as_deref().unwrap_or("?"),
+                if s.enabled { "on" } else { "switched off" },
+                if s.in_scope_only { ", in scope only" } else { ", all traffic" }
+            );
+            out!("Instance {}", s.instance.as_deref().unwrap_or("(made at the first push)"));
+            out!(
+                "Waiting: {} exchange(s), {} WebSocket message(s), {} stream(s)",
+                s.queue.exchanges,
+                s.queue.ws_messages,
+                s.queue.streams
+            );
+            out!(
+                "Cursors: exchange {}, WebSocket message {}, stream {}",
+                s.state.exchange,
+                s.state.ws_message,
+                s.state.stream
+            );
+            out!(
+                "Sent: {} stored, {} dropped by the server (out of its scope), {} refused; {} left out here (out of this machine's scope)",
+                s.state.uploaded,
+                s.state.server_dropped,
+                s.state.rejected,
+                s.state.skipped_out_of_scope
+            );
+            match s.state.last_ok_ms {
+                Some(t) => out!("Last answer from the server: {}", when_ms(t)),
+                None => out!("The server has not answered a push yet."),
+            }
+            if let (Some(e), Some(t)) = (&s.state.last_error, s.state.last_error_ms) {
+                out!("Last error ({}): {e}", when_ms(t));
+            }
+            match remote_marks {
+                Some(Ok(m)) => out!(
+                    "The server has handled up to: exchange {}, WebSocket message {}, stream {}",
+                    m.get("exchange").copied().unwrap_or(0),
+                    m.get("ws_message").copied().unwrap_or(0),
+                    m.get("stream").copied().unwrap_or(0)
+                ),
+                Some(Err(e)) => out!("The server could not be asked: {e}"),
+                None => {}
+            }
+        }
+        CaptureAction::Off { on } => {
+            let mut cfg = cs::load_config(&home)?.context("no capture setup: run `proxymind capture set` first")?;
+            cfg.enabled = *on;
+            cs::save_config(&home, &cfg)?;
+            out!("The capture sync is {}.", if *on { "on" } else { "off" });
+        }
+        CaptureAction::Clear => {
+            if cs::clear_config(&home)? {
+                out!("Forgot the capture setup. (The token still works until a project owner revokes it.)");
+            } else {
+                out!("No capture setup.");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn when_ms(t: i64) -> String {
+    jiff::Timestamp::from_millisecond(t)
+        .map(|t| t.strftime("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|_| t.to_string())
+}
+
 fn server_project(cli: &Cli, given: bool) -> Result<Option<String>> {
     if !given {
         return Ok(None);
@@ -2952,6 +3238,7 @@ async fn run() -> Result<()> {
                 service.attach_rewriter(rewriter.clone())?;
                 service.attach_recorder(&recorder)?;
                 // `proxymind proxy` lives until the process ends, so its watchers are never cancelled.
+                service.spawn_capture_sync(home_dir(&cli)?, never.clone());
                 pm_service::watch_roe(service, never.clone());
             }
             let network = pm_service::pm_replay::Network::new();
@@ -3703,6 +3990,7 @@ async fn run() -> Result<()> {
             }
         }
         Command::Token { action } => token_command(&cli, action)?,
+        Command::Capture { action } => capture_command(&cli, action, project_given).await?,
         Command::Login { url, pin, token_env } => {
             let project = server_project(&cli, project_given)?;
             let home = home_dir(&cli)?;

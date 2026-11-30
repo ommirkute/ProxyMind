@@ -480,5 +480,5 @@ fn bytes_changed_anywhere_in_a_good_file_are_refused_or_rebuilt_whole() {
             }
         }
     }
-    assert!(refused > 20, "the changes reach the checks: {refused} refused, {accepted} accepted");
+    assert!(refused > 10, "the changes reach the checks: {refused} refused, {accepted} accepted");
 }

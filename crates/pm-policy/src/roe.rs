@@ -231,6 +231,8 @@ impl Roe {
             ActorKind::Agent => self.tiers.agent,
             ActorKind::Plugin | ActorKind::Scanner => self.tiers.plugin,
             ActorKind::Ci => self.tiers.ci,
+            // A capture token never reaches the gate; nothing the rules say can allow it anything.
+            ActorKind::Capture => return Decision::Deny,
         };
         configured.and_then(|p| p.get(tier)).unwrap_or_else(|| default_decision(actor, tier))
     }
@@ -240,6 +242,7 @@ impl Roe {
 pub fn default_decision(actor: ActorKind, tier: Tier) -> Decision {
     use Decision::*;
     match (actor, tier) {
+        (ActorKind::Capture, _) => Deny,
         (_, Tier::Read | Tier::Passive) => Allow,
         (ActorKind::Human, Tier::Destructive) => Approve,
         (ActorKind::Human, _) => Allow,

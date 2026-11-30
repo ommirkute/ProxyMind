@@ -241,6 +241,36 @@ ALTER TABLE projects ADD COLUMN last_backup_at INTEGER;
 ALTER TABLE projects ADD COLUMN quota_level INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE projects ADD COLUMN chain_notes TEXT;
 "#,
+    // The `capture` token kind (ADR-0023 step 7). SQLite cannot change a CHECK, so the table is rebuilt: the same
+    // columns and indexes, the kind list one longer. Nothing references `tokens`, so the swap needs no foreign-key
+    // pragma; the rows are copied as they are.
+    r#"
+CREATE TABLE tokens_new (
+    id             TEXT PRIMARY KEY,
+    token_hash     BLOB NOT NULL UNIQUE,
+    kind           TEXT NOT NULL CHECK (kind IN ('agent', 'ci', 'plugin', 'capture')),
+    name           TEXT NOT NULL,
+    user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    project_id     TEXT NOT NULL,
+    role           TEXT NOT NULL CHECK (role IN ('tester', 'viewer')),
+    tier_cap       TEXT,
+    created_at     INTEGER NOT NULL,
+    created_by     TEXT NOT NULL,
+    expires_at     INTEGER NOT NULL,
+    last_used_at   INTEGER,
+    use_count      INTEGER NOT NULL DEFAULT 0,
+    revoked_at     INTEGER,
+    revoked_reason TEXT
+);
+INSERT INTO tokens_new (id, token_hash, kind, name, user_id, project_id, role, tier_cap, created_at, created_by,
+                        expires_at, last_used_at, use_count, revoked_at, revoked_reason)
+    SELECT id, token_hash, kind, name, user_id, project_id, role, tier_cap, created_at, created_by,
+           expires_at, last_used_at, use_count, revoked_at, revoked_reason FROM tokens;
+DROP TABLE tokens;
+ALTER TABLE tokens_new RENAME TO tokens;
+CREATE INDEX tokens_user ON tokens(user_id);
+CREATE INDEX tokens_project ON tokens(project_id);
+"#,
 ];
 
 pub(crate) fn apply(conn: &mut rusqlite::Connection) -> crate::error::Result<()> {
@@ -256,4 +286,64 @@ pub(crate) fn apply(conn: &mut rusqlite::Connection) -> crate::error::Result<()>
         tx.commit()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn insert(conn: &Connection, id: &str, hash: &str, kind: &str) -> rusqlite::Result<usize> {
+        conn.execute(
+            &format!(
+                "INSERT INTO tokens (id, token_hash, kind, name, user_id, project_id, role, created_at, created_by, \
+                 expires_at) VALUES ('{id}', x'{hash}', '{kind}', 'n{id}', 'u_1', 'p', 'tester', 1, 'u_1', 99)"
+            ),
+            [],
+        )
+    }
+
+    /// The `capture` token kind needs the `tokens` table rebuilt (SQLite cannot change a CHECK): the rows, the unique hash,
+    /// the indexes and the foreign key survive, and the new kind is accepted while other kinds still are not.
+    #[test]
+    fn the_tokens_table_is_rebuilt_for_the_capture_kind_without_losing_a_row() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        // A server.db as the release before this step left it: the first six migrations.
+        for (i, sql) in MIGRATIONS[..6].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, status, created_at) VALUES ('u_1', 'a', 'A', 'active', 1)",
+            [],
+        )
+        .unwrap();
+        insert(&conn, "t_1", "0102", "agent").unwrap();
+        conn.execute("UPDATE tokens SET use_count = 7, name = 'claude' WHERE id = 't_1'", []).unwrap();
+        assert!(insert(&conn, "t_x", "09", "capture").is_err(), "the old table does not know the kind");
+        apply(&mut conn).unwrap();
+        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v as usize, MIGRATIONS.len());
+        let (kind, name, uses): (String, String, i64) = conn
+            .query_row("SELECT kind, name, use_count FROM tokens WHERE id = 't_1' AND token_hash = x'0102'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((kind.as_str(), name.as_str(), uses), ("agent", "claude", 7));
+        insert(&conn, "t_2", "0304", "capture").unwrap();
+        assert!(insert(&conn, "t_3", "05", "root").is_err(), "other kinds are still refused");
+        assert!(insert(&conn, "t_4", "0102", "ci").is_err(), "the hash stays unique");
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'tokens' AND name LIKE 'tokens_%'",
+            )
+            .unwrap();
+        let indexes: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(indexes.len(), 2, "{indexes:?}");
+        // The owner's removal still takes the tokens with it (the foreign key survived the rebuild).
+        conn.execute("DELETE FROM users WHERE id = 'u_1'", []).unwrap();
+        let left: i64 = conn.query_row("SELECT count(*) FROM tokens", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
 }

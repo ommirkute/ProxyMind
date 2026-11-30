@@ -849,6 +849,53 @@ Each step ships alone with tests and keeps single-user mode and every existing c
    messages, raw streams) reads back **byte for byte** from the server; a killed upload resumes without duplicates; a
    capture token cannot read, send or change anything; a record whose claimed path differs from its bytes is stored under
    the derived one; out-of-scope rows are dropped and counted; offline for an hour, then catch-up.
+   *Done 2026-11-30.* What was built, and where it differs from the text above:
+   - **Token kind and permission.** `TokenKind::Capture` (`pm3_capture_<64 hex>`; pm-accounts migration 7 rebuilds `tokens` for the CHECK, tested with rows
+     kept; the single-user file store refuses the kind, a tier cap is dropped) acts as `ActorKind::Capture` (`capture:<name>`, every tier denied by the gate). Its
+     only permission is the new `Perm::TrafficCapture` (owner and tester roles, so a viewer's capture token stores nothing): `Principal::allows` gives a capture
+     actor that perm and nothing else, and gives the perm to no agent, plugin, scanner or CI actor; a person with a working role may also take it. The guard's
+     allow-list (`server_mode::capture_route`) lets a capture token reach exactly `POST /capture` and `GET /capture/cursor`, before anything is opened (so not
+     the project list, events or MCP either). The access table, route_perms, contract table, SDK types, access matrix (a capture-token section: every route
+     and tool driven with one, only those two allowed) and the isolation matrix (token B is now a capture token; `tok_b_agent` serves the checks that need to
+     read) are updated.
+   - **Frame format** (`pm-service/src/capture_frame.rs`, pure): the 8-byte magic `PMCAP\x01\0\0`, then frames of a big-endian u32 header length (1 to 256 KiB), a JSON
+     header and raw byte parts. Every header has `kind` (`exchange`, `ws_message`, `stream`) and `parts`, the length of each part (`null` for an absent one), so
+     framing is independent of meaning: a record the server refuses (over `max_capture_record`, unknown kind, bad fields) is skipped without buffering or losing
+     the next. Exchange parts: request, response, request as sent, response as delivered; a WebSocket message refers to its exchange by `exchange_local_id`; a
+     stream goes whole, once ended (one part: every chunk's kept bytes). Not used: HTTP-level gzip. `instance` and `local_id` are in each header.
+   - **Endpoint and resumption.** `POST /capture` reads the body as a stream and commits every 100 records, after one second of quiet, or at the end, one
+     transaction per batch (`Store::capture_commit`). The origin table (project migration 30: `capture_origins`, keyed by the token's actor, the local project's
+     `instance`, the kind and the local id, mapping to the row or to NULL for a dropped record; `capture_marks`, the high-water mark and counters per kind)
+     makes a repeat a duplicate. The answer is a report (`stored`, `duplicates`, `dropped_out_of_scope`, `rejected`, `corrected`, `clamped_times`, the first
+     rejections with reasons, `acked_through` per instance, `complete`, `stopped`). `GET /capture/cursor` gives the marks. Two tokens never share an origin.
+   - **Derived, not claimed** (`pm_http::summary`, read-only, lenient about folded or odd headers because a replayed edit is recorded as sent): method and path from
+     the request line (an absolute-form target is reduced to its path), host and port from the `Host` header (default port of the claimed scheme), status from
+     the status line. A request that does not parse is stored with method `?` and an error note (host: the claimed one if plausible). The host of a stream and of
+     a request with no `Host` header can only be the claim. A mismatch with the claim is counted in `corrected`; `source` is `capture`, `actor_id` the token's,
+     `client_addr` the uploader's connection, the time clamped to 90 days back and 5 minutes ahead, `changes` bounded, identity and hypothesis dropped.
+   - **Scope, quota, rate.** `capture_in_scope_only` (project setting `capture`, default on; `GET/PUT /capture`, owners, `Perm::NetworkWrite`) is checked on the
+     derived values with `Policy::roe_scope_check` (the rules alone: the egress floor guards sends, and nothing here sends); a dropped record is remembered, so a
+     resend is a duplicate, and a WebSocket message of a dropped exchange is dropped. Host limits `max_capture_batch` (32 MiB, several records only up to it, else `413`),
+     `max_capture_record` (64 MiB), `capture_records_per_min` (60,000) and `capture_bytes_per_min` (1 GiB) per token (`429` + `Retry-After`, what came before stays);
+     the project's quota ends the upload with `507 storage_quota`. Every upload writes one `capture_upload` audit record, and committed rows publish the usual
+     events after each batch.
+   - **Client** (`pm-service/src/capture_sync.rs`): `<home>/capture.json` (0600, refused if others can read it; `http://` for loopback only; a pin for a self-signed
+     server); cursors and the instance id are settings of the local project; the cursor moves only when the server answered (or by its `acked_through` after a partial
+     answer); WebSocket messages wait for their exchange, an open stream waits to end (24 h grace after a crash); with `in_scope_only` (default) the client leaves out
+     what its own rules call out of scope. `Service::start_background` runs the task (`BackgroundOptions.capture_home`; `ui` and the desktop app set it, `proxymind proxy`
+     spawns it): every 2 s, debounce of 1 s of quiet (5 s at most), 2 s doubling to 5 minutes after an error, 5 minutes at once for an error waiting will not mend
+     (refused token, wrong project, full project). `proxymind capture set | push | status | off | clear`; `set` takes the server's `--project ID` (the global option, as with `login`)
+     and asks the server first. A hosted `Service` never runs it. UI: the Setup page's capture section (status on a machine, setting and uploaders on a server) and the
+     `capture` token kind; `GET /capture/sync` feeds it.
+   - **Tests.** `pm-api/tests/capture.rs` (14: the corpus of invalid UTF-8, folded and duplicate headers, bare LF, HTTP/2 text form, chunked, a 40 MB body, a change by a
+     rule, no response, WebSocket messages and streams read back byte for byte with no row corrected; a connection cut mid-upload resumes without duplicates; a
+     claimed summary that differs from the bytes; scope drops and the owner's setting; client-side scope; a capture token reads, sends and changes nothing, an agent
+     token and a viewer's capture token cannot upload, a revoked one stops; offline for an hour, then catch-up with the recorded times, across a restart; the background
+     sync's backoff and recovery; record, batch, rate and quota limits; damaged bodies; events), `pm-store/tests/capture.rs`, `pm-cli/tests/capture.rs` (the binary against a running
+     `serve`), the matrix and isolation tests, `pm-accounts` (the kind, the migration), `pm-http` and `capture_frame` unit tests, the access table test, the UI e2e (both
+     scripts), fuzz target `capture_frames` (checked, not run under libFuzzer).
+   - **Not done here:** gzip of the body, a "sync now" button, noticing two copies of one project file (they share an instance id; documented), the desktop app was changed
+     (`capture_home`) but could not be compiled here.
 8. **UI.** Project switcher and Projects pages (members, lifecycle, quotas, import, export), capture status, the
    unprefixed UI routes keep working for the default project. Test: the server browser test (`e2e-server.mjs`) with two
    projects and three accounts (owner of A and viewer of B, owner of B, a stranger).

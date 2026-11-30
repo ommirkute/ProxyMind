@@ -34,6 +34,7 @@ pub(crate) enum TokenKindName {
     Agent,
     Ci,
     Plugin,
+    Capture,
 }
 
 impl From<TokenKindName> for TokenKind {
@@ -42,6 +43,7 @@ impl From<TokenKindName> for TokenKind {
             TokenKindName::Agent => TokenKind::Agent,
             TokenKindName::Ci => TokenKind::Ci,
             TokenKindName::Plugin => TokenKind::Plugin,
+            TokenKindName::Capture => TokenKind::Capture,
         }
     }
 }
@@ -80,7 +82,9 @@ impl TierName {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TokenCreateBody {
-    /// What the token acts as: `agent`, `ci` or `plugin` (`agent:<name>`, `ci:<name>`, `plugin:<name>`).
+    /// What the token acts as: `agent`, `ci`, `plugin` or `capture` (`agent:<name>`, `ci:<name>`, `plugin:<name>`,
+    /// `capture:<name>`). A `capture` token (server mode) may upload recorded traffic to this project and nothing else:
+    /// it cannot read, send or change anything.
     kind: TokenKindName,
     /// The actor name: 1 to 64 characters of letters, digits and `- _ . @`. Unique among live tokens of its kind.
     name: String,
@@ -112,7 +116,7 @@ pub(crate) struct TokensQuery {
 pub(crate) struct TokenView {
     /// `t_…`: what `DELETE /tokens/{id}` takes, and what the audit log records.
     id: String,
-    /// `agent`, `ci` or `plugin`.
+    /// `agent`, `ci`, `plugin` or `capture`.
     kind: String,
     name: String,
     /// What requests with this token act as, e.g. `agent:claude`.

@@ -1980,6 +1980,338 @@
         ],
         "type": "object"
       },
+      "CaptureCursor": {
+        "description": "`GET /capture/cursor`: where this token's uploads stand.",
+        "properties": {
+          "actor": {
+            "description": "The token's actor.",
+            "type": "string"
+          },
+          "instances": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CaptureMarks"
+            },
+            "description": "Per instance (one when the query names it).",
+            "type": "object"
+          }
+        },
+        "required": [
+          "actor",
+          "instances"
+        ],
+        "type": "object"
+      },
+      "CaptureInfo": {
+        "description": "`GET /capture`: the settings and who has uploaded.",
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/CaptureSettings"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/CaptureSource"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "settings",
+          "sources"
+        ],
+        "type": "object"
+      },
+      "CaptureMarks": {
+        "description": "The highest local id the server has handled, per kind, for one uploader's instance.",
+        "properties": {
+          "exchange": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stream": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ws_message": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "exchange",
+          "ws_message",
+          "stream"
+        ],
+        "type": "object"
+      },
+      "CaptureRejection": {
+        "description": "One refused record (the first ones are listed, all are counted).",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "local_id": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "local_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "CaptureReport": {
+        "description": "What an upload did. Counts are of this request.",
+        "properties": {
+          "acked_through": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CaptureMarks"
+            },
+            "description": "Per instance: the highest local id the server has handled for each kind (all uploads together).",
+            "type": "object"
+          },
+          "clamped_times": {
+            "description": "Records whose time was moved into the window.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "complete": {
+            "description": "Whether every record of the body was handled (false when the upload stopped: see `stopped`).",
+            "type": "boolean"
+          },
+          "corrected": {
+            "description": "Records stored under values worked out from their bytes that differ from what the client claimed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped_out_of_scope": {
+            "description": "Records whose target is not in scope (or whose exchange was dropped): not stored, never retried.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duplicates": {
+            "description": "Records an earlier upload had handled: nothing inserted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected": {
+            "description": "Records refused: malformed, over the record limit, or a message of an exchange never uploaded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejections": {
+            "description": "The first refusals, with their reasons.",
+            "items": {
+              "$ref": "#/components/schemas/CaptureRejection"
+            },
+            "type": "array"
+          },
+          "retry_after_secs": {
+            "description": "When it stopped for the rate: seconds until a retry is worth making.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stopped": {
+            "description": "Why it stopped, when it did.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stored": {
+            "description": "Records stored as new rows.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "stored",
+          "duplicates",
+          "dropped_out_of_scope",
+          "rejected",
+          "corrected",
+          "clamped_times",
+          "rejections",
+          "acked_through",
+          "complete",
+          "stopped",
+          "retry_after_secs"
+        ],
+        "type": "object"
+      },
+      "CaptureSettings": {
+        "description": "The project's capture settings.",
+        "properties": {
+          "in_scope_only": {
+            "description": "Drop uploaded records whose target is not in scope (default true).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "in_scope_only"
+        ],
+        "type": "object"
+      },
+      "CaptureSource": {
+        "description": "One uploader instance as the project's owners and testers see it.",
+        "properties": {
+          "acked_through": {
+            "$ref": "#/components/schemas/CaptureMarks"
+          },
+          "actor": {
+            "description": "The token's actor (`capture:laptop`).",
+            "type": "string"
+          },
+          "corrected": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped_out_of_scope": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duplicates": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "first_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "last_addr": {
+            "description": "The address of the last upload.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rejected": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stored": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actor",
+          "instance",
+          "acked_through",
+          "stored",
+          "duplicates",
+          "dropped_out_of_scope",
+          "rejected",
+          "corrected",
+          "first_at",
+          "last_at",
+          "last_addr"
+        ],
+        "type": "object"
+      },
+      "CaptureSyncStatus": {
+        "description": "What `GET /capture/sync` and `proxymind capture status` show.",
+        "properties": {
+          "available": {
+            "description": "False on a project server (it receives captures, it does not send them) and where this process has no home folder.",
+            "type": "boolean"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "hosted": {
+            "description": "This process is a project server: the Setup page shows its side of capture, not a sync.",
+            "type": "boolean"
+          },
+          "in_scope_only": {
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "This local project's id as the server knows it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "problem": {
+            "description": "Why the status cannot be read, when it cannot (a damaged or world-readable config file).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queue": {
+            "$ref": "#/components/schemas/SyncQueue"
+          },
+          "server": {
+            "description": "The server's address and the project, as saved (never the token).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_command": {
+            "description": "The command that sets it up.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SyncState"
+          }
+        },
+        "required": [
+          "available",
+          "hosted",
+          "configured",
+          "enabled",
+          "server",
+          "project",
+          "in_scope_only",
+          "instance",
+          "queue",
+          "state",
+          "problem",
+          "setup_command"
+        ],
+        "type": "object"
+      },
       "Change": {
         "description": "One change made to an exchange's traffic in flight.",
         "properties": {
@@ -2914,6 +3246,20 @@
           "raw",
           "warnings"
         ],
+        "type": "object"
+      },
+      "CursorQuery": {
+        "description": "Query of `GET /capture/cursor`.",
+        "properties": {
+          "instance": {
+            "default": null,
+            "description": "The local project's instance id (8 to 64 characters of letters, digits, `-` and `_`); every instance this token\nhas used when left out.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "CustomCheck": {
@@ -15629,6 +15975,108 @@
         ],
         "type": "object"
       },
+      "SyncQueue": {
+        "description": "What is waiting to go.",
+        "properties": {
+          "exchanges": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "streams": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ws_messages": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "exchanges",
+          "ws_messages",
+          "streams"
+        ],
+        "type": "object"
+      },
+      "SyncState": {
+        "description": "Where the sync stands for one target (server and project), kept in the local project's settings.",
+        "properties": {
+          "exchange": {
+            "description": "The newest local exchange id handled (sent, or left out as out of scope).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_ok_ms": {
+            "description": "When the server last answered a push.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rejected": {
+            "description": "Records the server refused.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "server_dropped": {
+            "description": "Records the server dropped as out of its scope.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped_out_of_scope": {
+            "description": "Records left out here because they were out of this machine's scope.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stream": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "uploaded": {
+            "description": "Records the server stored (counts since the sync was set up for this target).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ws_message": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "exchange",
+          "ws_message",
+          "stream",
+          "last_ok_ms",
+          "last_error",
+          "last_error_ms",
+          "uploaded",
+          "skipped_out_of_scope",
+          "server_dropped",
+          "rejected"
+        ],
+        "type": "object"
+      },
       "TargetAnalysis": {
         "properties": {
           "content_types": {
@@ -15904,7 +16352,7 @@
           },
           "kind": {
             "$ref": "#/components/schemas/TokenKindName",
-            "description": "What the token acts as: `agent`, `ci` or `plugin` (`agent:<name>`, `ci:<name>`, `plugin:<name>`)."
+            "description": "What the token acts as: `agent`, `ci`, `plugin` or `capture` (`agent:<name>`, `ci:<name>`, `plugin:<name>`,\n`capture:<name>`). A `capture` token (server mode) may upload recorded traffic to this project and nothing else:\nit cannot read, send or change anything."
           },
           "name": {
             "description": "The actor name: 1 to 64 characters of letters, digits and `- _ . @`. Unique among live tokens of its kind.",
@@ -15959,7 +16407,7 @@
             "type": "string"
           },
           "kind": {
-            "description": "`agent`, `ci` or `plugin`.",
+            "description": "`agent`, `ci`, `plugin` or `capture`.",
             "type": "string"
           },
           "last_used_at": {
@@ -16050,7 +16498,8 @@
         "enum": [
           "agent",
           "ci",
-          "plugin"
+          "plugin",
+          "capture"
         ],
         "type": "string"
       },
@@ -16082,7 +16531,7 @@
             "type": "string"
           },
           "kind": {
-            "description": "`agent`, `ci` or `plugin`.",
+            "description": "`agent`, `ci`, `plugin` or `capture`.",
             "type": "string"
           },
           "last_used_at": {
@@ -21338,6 +21787,189 @@
           }
         },
         "summary": "The proxy's CA certificate (PEM) as a download."
+      }
+    },
+    "/api/v1/capture": {
+      "get": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/capture`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "capture_info_legacy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureInfo"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode: the project's capture settings and the uploaders that have used it (actor, instance, what was stored, dropped, refused and corrected, the last address and time). Owners and testers."
+      },
+      "post": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/capture`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "capture_upload_legacy",
+        "requestBody": {
+          "content": {
+            "application/vnd.proxymind.capture": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "description": "The upload frames.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, capture tokens (`pm3_capture_`): replicate a tester's local project to this one (ADR-0023 step 7). The body is a stream of length-prefixed frames (`application/vnd.proxymind.capture`: the 8-byte magic `PMCAP\\x01\\0\\0`, then per record a big-endian u32 header length, a JSON header with `kind` (`exchange`, `ws_message`, `stream`), `instance`, `local_id` and `parts` (the byte lengths that follow, `null` for an absent part), and the raw bytes of the parts: request, response, request as sent, response as delivered). Raw bytes never pass through JSON: they are stored exactly as sent. The server works the method, path, host, port and status out of the bytes (what the client claimed is compared and ignored, a correction is counted), stamps `source` capture, the token's actor and the uploader's address, clamps the time, and with the project's `in_scope_only` setting (default on) drops records out of scope and counts them. A record is identified by the token, `instance` and `local_id`: one handled before inserts nothing (a retry after a cut connection is safe). Records are committed in batches as they arrive. A request carries at most `max_capture_batch` bytes (32 MiB) unless it holds one record; a record over `max_capture_record` (64 MiB) is refused whole and reported. A token has a rate (`429` with `Retry-After`); a project at its quota answers `507`. The answer is a report with `acked_through` per instance: where the uploader's cursor goes. A capture token can call this and `GET /capture/cursor` and nothing else."
+      },
+      "put": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/capture`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "capture_settings_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptureSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureSettings"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, owners: set whether captured records out of scope are dropped (`in_scope_only`, default true). Audited."
+      }
+    },
+    "/api/v1/capture/cursor": {
+      "get": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/capture/cursor`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "capture_cursor_legacy",
+        "parameters": [
+          {
+            "description": "The local project's instance id (8 to 64 characters of letters, digits, `-` and `_`); every instance this token\nhas used when left out.",
+            "in": "query",
+            "name": "instance",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureCursor"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, capture tokens: the highest local id of each kind (`exchange`, `ws_message`, `stream`) this token's uploads have had handled, per instance (or for the instance in the query). The token reads its own cursor and nothing else."
+      }
+    },
+    "/api/v1/capture/sync": {
+      "get": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/capture/sync`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "capture_sync_legacy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureSyncStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "On a tester's machine: where the capture sync to a project server stands: whether it is set up (`proxymind capture set`), what waits (exchanges, WebSocket messages, streams past the cursors), when the server last answered and the last error. A project server answers `available: false`."
       }
     },
     "/api/v1/collaborator": {
@@ -27749,6 +28381,237 @@
           }
         },
         "summary": "The proxy's CA certificate (PEM) as a download."
+      }
+    },
+    "/api/v1/projects/{project_id}/capture": {
+      "get": {
+        "operationId": "capture_info",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureInfo"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode: the project's capture settings and the uploaders that have used it (actor, instance, what was stored, dropped, refused and corrected, the last address and time). Owners and testers."
+      },
+      "post": {
+        "operationId": "capture_upload",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/vnd.proxymind.capture": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "description": "The upload frames.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, capture tokens (`pm3_capture_`): replicate a tester's local project to this one (ADR-0023 step 7). The body is a stream of length-prefixed frames (`application/vnd.proxymind.capture`: the 8-byte magic `PMCAP\\x01\\0\\0`, then per record a big-endian u32 header length, a JSON header with `kind` (`exchange`, `ws_message`, `stream`), `instance`, `local_id` and `parts` (the byte lengths that follow, `null` for an absent part), and the raw bytes of the parts: request, response, request as sent, response as delivered). Raw bytes never pass through JSON: they are stored exactly as sent. The server works the method, path, host, port and status out of the bytes (what the client claimed is compared and ignored, a correction is counted), stamps `source` capture, the token's actor and the uploader's address, clamps the time, and with the project's `in_scope_only` setting (default on) drops records out of scope and counts them. A record is identified by the token, `instance` and `local_id`: one handled before inserts nothing (a retry after a cut connection is safe). Records are committed in batches as they arrive. A request carries at most `max_capture_batch` bytes (32 MiB) unless it holds one record; a record over `max_capture_record` (64 MiB) is refused whole and reported. A token has a rate (`429` with `Retry-After`); a project at its quota answers `507`. The answer is a report with `acked_through` per instance: where the uploader's cursor goes. A capture token can call this and `GET /capture/cursor` and nothing else."
+      },
+      "put": {
+        "operationId": "capture_settings",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptureSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureSettings"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, owners: set whether captured records out of scope are dropped (`in_scope_only`, default true). Audited."
+      }
+    },
+    "/api/v1/projects/{project_id}/capture/cursor": {
+      "get": {
+        "operationId": "capture_cursor",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The local project's instance id (8 to 64 characters of letters, digits, `-` and `_`); every instance this token\nhas used when left out.",
+            "in": "query",
+            "name": "instance",
+            "required": false,
+            "schema": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureCursor"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode, capture tokens: the highest local id of each kind (`exchange`, `ws_message`, `stream`) this token's uploads have had handled, per instance (or for the instance in the query). The token reads its own cursor and nothing else."
+      }
+    },
+    "/api/v1/projects/{project_id}/capture/sync": {
+      "get": {
+        "operationId": "capture_sync",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureSyncStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "On a tester's machine: where the capture sync to a project server stands: whether it is set up (`proxymind capture set`), what waits (exchanges, WebSocket messages, streams past the cursors), when the server last answered and the last error. A project server answers `available: false`."
       }
     },
     "/api/v1/projects/{project_id}/collaborator": {

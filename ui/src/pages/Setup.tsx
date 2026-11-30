@@ -4,6 +4,7 @@ import { Icon } from "../icons";
 import { Empty, ErrorBox, Panel, useAction, useLoad, useNav } from "../components";
 import type { DeviceView, DevicesView, MobileSetup, RecordingSettings } from "../api-types.gen";
 import Listeners from "./Listeners";
+import { CapturePanel } from "../capturepanel";
 
 const MOBILE_GUIDE = "https://github.com/ommirkute/ProxyMind/blob/main/docs/mobile.md";
 
@@ -114,6 +115,7 @@ export default function Setup() {
       <Phone />
       <div id="listeners"><Listeners /></div>
       <Recording />
+      <CapturePanel />
     </div>
   );
 }

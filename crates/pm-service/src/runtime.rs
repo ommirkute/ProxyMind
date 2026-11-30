@@ -102,6 +102,10 @@ pub struct BackgroundOptions {
     pub proxy: Option<ProxyOptions>,
     /// Sign an audit checkpoint this often while the log grows (server mode; needs a signing key).
     pub audit_checkpoint_every: Option<Duration>,
+    /// Run the capture sync (ADR-0023 step 7) with the configuration in `capture.json` in this folder: new local rows
+    /// are pushed to the project server named there, with debounce and backoff. Ignored on a project server. `None`
+    /// runs no sync (the Setup page then says it is not available).
+    pub capture_home: Option<PathBuf>,
 }
 
 /// The proxy that is running.
@@ -265,6 +269,12 @@ impl Service {
         inner.spawn_until("integration notifier", self.clone().run_integration_notifier());
         if let Some(every) = opts.audit_checkpoint_every {
             inner.spawn_until("audit checkpoints", self.clone().run_audit_checkpoints(every));
+        }
+        // A tester's machine replicates its local project to a project server (a server itself never does).
+        if let Some(home) = opts.capture_home.clone().filter(|_| !self.hosted()) {
+            let _ = self.capture_home.set(home.clone());
+            let cancel = inner.cancel.clone();
+            inner.spawn_until("capture sync", self.clone().run_capture_sync(home, cancel));
         }
         Ok(())
     }

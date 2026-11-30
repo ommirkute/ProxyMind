@@ -90,6 +90,7 @@ fn files() -> Vec<(&'static str, String)> {
         "lifecycle_api.rs",
         "export_api.rs",
         "import_api.rs",
+        "capture_api.rs",
     ]
     .into_iter()
     .map(|f| (f, src(f)))

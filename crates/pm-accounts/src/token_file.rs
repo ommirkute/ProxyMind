@@ -197,6 +197,11 @@ impl TokenFile {
     /// refused.
     pub fn create(&self, spec: &NewTokenSpec) -> Result<NewToken> {
         let spec = spec.checked()?;
+        if spec.kind == TokenKind::Capture {
+            return Err(AccountError::InvalidArgument(
+                "a capture token uploads to a project server; this install has no server to capture into",
+            ));
+        }
         let now = self.clock.now();
         self.update(|doc| {
             let live = doc.tokens.iter().filter(|r| r.revoked_at.is_none() && r.expires_at > now);

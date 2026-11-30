@@ -22,7 +22,8 @@ export type LiveTopic =
   | "ai_scan"
   | "plugins"
   | "streams"
-  | "workflows";
+  | "workflows"
+  | "project";
 
 const TOPICS: LiveTopic[] = [
   "exchanges",
@@ -39,6 +40,7 @@ const TOPICS: LiveTopic[] = [
   "plugins",
   "streams",
   "workflows",
+  "project",
 ];
 
 /** What a subscriber gets: a typed event with its parsed JSON, or `resync` (refetch everything you show). */

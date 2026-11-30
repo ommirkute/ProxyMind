@@ -36,6 +36,7 @@ use crate::auth_api::{
     auth_sessions_revoke_all, auth_setup, auth_state, auth_totp_begin, auth_totp_confirm, auth_totp_disable,
     auth_user_disable, auth_user_enable, auth_user_reset_second_factor, auth_users,
 };
+use crate::capture_api::{capture_cursor, capture_info, capture_settings, capture_sync, capture_upload};
 use crate::egress_api::{egress_get, egress_set};
 use crate::export_api::{project_export, project_seal, project_unseal};
 use crate::import_api::projects_import;
@@ -108,9 +109,9 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult = Result<Json<Value>, ApiError>;
+pub(crate) type ApiResult = Result<Json<Value>, ApiError>;
 
-fn ok<T: serde::Serialize>(v: T) -> ApiResult {
+pub(crate) fn ok<T: serde::Serialize>(v: T) -> ApiResult {
     Ok(Json(serde_json::to_value(v).unwrap_or(Value::Null)))
 }
 
@@ -312,6 +313,10 @@ pub fn project_api() -> Router<AppState> {
         .route("/project/archive", post(project_archive))
         .route("/project/unarchive", post(project_unarchive))
         // Whole-file export, seal and unseal (ADR-0023 step 5). Seal and unseal work on a project that is not open.
+        // Capture (ADR-0023 step 7): the upload body is read as a stream (its own limits), the rest is small JSON.
+        .route("/capture", post(capture_upload).get(capture_info).put(capture_settings))
+        .route("/capture/cursor", get(capture_cursor))
+        .route("/capture/sync", get(capture_sync))
         .route("/project/export", post(project_export))
         .route("/project/seal", post(project_seal))
         .route("/project/unseal", post(project_unseal))

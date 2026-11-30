@@ -130,6 +130,9 @@ pub enum ActorKind {
     /// `ci:<name>`: an unattended pipeline run (`proxymind ci`). Nobody is there to approve anything, so what the
     /// rules leave at `approve` is skipped and reported, never granted.
     Ci,
+    /// `capture:<name>`: a capture token's uploader (ADR-0023 step 7). It stores recorded traffic and does nothing else:
+    /// it never reaches the gate, so every tier is refused for it.
+    Capture,
 }
 
 /// Who is acting, e.g. `agent:claude-1` or `ci:pipeline`. Set by the client adapter from its
@@ -149,6 +152,7 @@ impl Actor {
             "plugin" => ActorKind::Plugin,
             "scanner" => ActorKind::Scanner,
             "ci" => ActorKind::Ci,
+            "capture" => ActorKind::Capture,
             _ => return Err(PolicyError::Actor(id.into())),
         };
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c)) {
@@ -164,6 +168,7 @@ impl Actor {
             ActorKind::Plugin => "plugin",
             ActorKind::Scanner => "scanner",
             ActorKind::Ci => "ci",
+            ActorKind::Capture => "capture",
         };
         format!("{kind}:{}", self.name)
     }
@@ -268,6 +273,14 @@ impl Policy {
         if let Some(ip) = t.ip {
             floor.check_addrs(&[ip])?;
         }
+        self.roe_scope_check(t)
+    }
+
+    /// Whether a target is in scope **by the rules of engagement alone**: the include and exclude patterns and the
+    /// denied networks, without the server's egress floor. For deciding what a project may *store* (a capture upload
+    /// sends nothing, so the floor, which guards where the server connects, does not apply); anything that sends goes
+    /// through [`Policy::scope_check`].
+    pub fn roe_scope_check(&self, t: &Target) -> Result<(), String> {
         if let Some(ip) = t.ip
             && let Some(net) = self.denied_network(ip)
         {

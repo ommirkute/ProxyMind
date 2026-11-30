@@ -2843,6 +2843,7 @@ dependencies = [
  "anyhow",
  "axum",
  "futures-util",
+ "parking_lot",
  "pm-accounts",
  "pm-assistant",
  "pm-core",
@@ -2851,11 +2852,13 @@ dependencies = [
  "pm-replay",
  "pm-service",
  "pm-tls",
+ "pm-vault",
  "ring",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "tokio",
+ "tower-layer",
  "tracing",
  "url",
 ]
@@ -3202,6 +3205,15 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "pm-vault"
+version = "0.2.0"
+dependencies = [
+ "argon2",
+ "ring",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

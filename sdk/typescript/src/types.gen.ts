@@ -575,6 +575,107 @@ export interface CaptureBody {
   role?: string | null;
 }
 
+/** `GET /capture/cursor`: where this token's uploads stand. */
+export interface CaptureCursor {
+  /** The token's actor. */
+  actor: string;
+  /** Per instance (one when the query names it). */
+  instances: { [key: string]: CaptureMarks };
+}
+
+/** `GET /capture`: the settings and who has uploaded. */
+export interface CaptureInfo {
+  settings: CaptureSettings;
+  sources: CaptureSource[];
+}
+
+/** The highest local id the server has handled, per kind, for one uploader's instance. */
+export interface CaptureMarks {
+  exchange: number;
+  stream: number;
+  ws_message: number;
+}
+
+/** One refused record (the first ones are listed, all are counted). */
+export interface CaptureRejection {
+  kind: string;
+  local_id: number | null;
+  reason: string;
+}
+
+/** What an upload did. Counts are of this request. */
+export interface CaptureReport {
+  /** Per instance: the highest local id the server has handled for each kind (all uploads together). */
+  acked_through: { [key: string]: CaptureMarks };
+  /** Records whose time was moved into the window. */
+  clamped_times: number;
+  /** Whether every record of the body was handled (false when the upload stopped: see `stopped`). */
+  complete: boolean;
+  /** Records stored under values worked out from their bytes that differ from what the client claimed. */
+  corrected: number;
+  /** Records whose target is not in scope (or whose exchange was dropped): not stored, never retried. */
+  dropped_out_of_scope: number;
+  /** Records an earlier upload had handled: nothing inserted. */
+  duplicates: number;
+  /** Records refused: malformed, over the record limit, or a message of an exchange never uploaded. */
+  rejected: number;
+  /** The first refusals, with their reasons. */
+  rejections: CaptureRejection[];
+  /** When it stopped for the rate: seconds until a retry is worth making. */
+  retry_after_secs: number | null;
+  /** Why it stopped, when it did. */
+  stopped: string | null;
+  /** Records stored as new rows. */
+  stored: number;
+}
+
+/** The project's capture settings. */
+export interface CaptureSettings {
+  /** Drop uploaded records whose target is not in scope (default true). */
+  in_scope_only: boolean;
+}
+
+/** One uploader instance as the project's owners and testers see it. */
+export interface CaptureSource {
+  acked_through: CaptureMarks;
+  /** The token's actor (`capture:laptop`). */
+  actor: string;
+  corrected: number;
+  dropped_out_of_scope: number;
+  duplicates: number;
+  first_at: number;
+  instance: string;
+  /** The address of the last upload. */
+  last_addr: string | null;
+  last_at: number;
+  rejected: number;
+  stored: number;
+}
+
+/** What `GET /capture/sync` and `proxymind capture status` show. */
+export interface CaptureSyncStatus {
+  /**
+   * False on a project server (it receives captures, it does not send them) and where this process has no home folder.
+   */
+  available: boolean;
+  configured: boolean;
+  enabled: boolean;
+  /** This process is a project server: the Setup page shows its side of capture, not a sync. */
+  hosted: boolean;
+  in_scope_only: boolean;
+  /** This local project's id as the server knows it. */
+  instance: string | null;
+  /** Why the status cannot be read, when it cannot (a damaged or world-readable config file). */
+  problem: string | null;
+  project: string | null;
+  queue: SyncQueue;
+  /** The server's address and the project, as saved (never the token). */
+  server: string | null;
+  /** The command that sets it up. */
+  setup_command: string;
+  state: SyncState;
+}
+
 /** One change made to an exchange's traffic in flight. */
 export interface Change {
   /**
@@ -876,6 +977,15 @@ export interface CurlParsed {
   /** Where to send it (scheme://host[:port]). */
   url: string;
   warnings: string[];
+}
+
+/** Query of `GET /capture/cursor`. */
+export interface CursorQuery {
+  /**
+   * The local project's instance id (8 to 64 characters of letters, digits, `-` and `_`); every instance this token
+   * has used when left out.
+   */
+  instance?: string | null;
 }
 
 export interface CustomCheck {
@@ -4936,6 +5046,33 @@ export interface StreamRow {
   truncated: boolean;
 }
 
+/** What is waiting to go. */
+export interface SyncQueue {
+  exchanges: number;
+  streams: number;
+  ws_messages: number;
+}
+
+/** Where the sync stands for one target (server and project), kept in the local project's settings. */
+export interface SyncState {
+  /** The newest local exchange id handled (sent, or left out as out of scope). */
+  exchange: number;
+  last_error: string | null;
+  last_error_ms: number | null;
+  /** When the server last answered a push. */
+  last_ok_ms: number | null;
+  /** Records the server refused. */
+  rejected: number;
+  /** Records the server dropped as out of its scope. */
+  server_dropped: number;
+  /** Records left out here because they were out of this machine's scope. */
+  skipped_out_of_scope: number;
+  stream: number;
+  /** Records the server stored (counts since the sync was set up for this target). */
+  uploaded: number;
+  ws_message: number;
+}
+
 export interface TargetAnalysis {
   content_types: { [key: string]: number };
   /** URLs that take input (with a query or a body), up to 300. */
@@ -4999,7 +5136,11 @@ export interface TokenCreateBody {
   expires_days?: number | null;
   /** Server mode, owners only (and a fresh sign-in): make the token for this other user (their username). */
   for_user?: string | null;
-  /** What the token acts as: `agent`, `ci` or `plugin` (`agent:<name>`, `ci:<name>`, `plugin:<name>`). */
+  /**
+   * What the token acts as: `agent`, `ci`, `plugin` or `capture` (`agent:<name>`, `ci:<name>`, `plugin:<name>`,
+   * `capture:<name>`). A `capture` token (server mode) may upload recorded traffic to this project and nothing else:
+   * it cannot read, send or change anything.
+   */
   kind: TokenKindName;
   /** The actor name: 1 to 64 characters of letters, digits and `- _ . @`. Unique among live tokens of its kind. */
   name: string;
@@ -5020,7 +5161,7 @@ export interface TokenCreated {
   expires_at: number;
   /** `t_…`: what `DELETE /tokens/{id}` takes, and what the audit log records. */
   id: string;
-  /** `agent`, `ci` or `plugin`. */
+  /** `agent`, `ci`, `plugin` or `capture`. */
   kind: string;
   last_used_at: number | null;
   name: string;
@@ -5043,7 +5184,7 @@ export interface TokenCreated {
 }
 
 /** What a token acts as. */
-export type TokenKindName = "agent" | "ci" | "plugin";
+export type TokenKindName = "agent" | "ci" | "plugin" | "capture";
 
 /** A token's role ceiling. Never `owner`. */
 export type TokenRoleName = "tester" | "viewer";
@@ -5056,7 +5197,7 @@ export interface TokenView {
   expires_at: number;
   /** `t_…`: what `DELETE /tokens/{id}` takes, and what the audit log records. */
   id: string;
-  /** `agent`, `ci` or `plugin`. */
+  /** `agent`, `ci`, `plugin` or `capture`. */
   kind: string;
   last_used_at: number | null;
   name: string;

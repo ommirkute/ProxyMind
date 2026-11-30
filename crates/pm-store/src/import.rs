@@ -578,6 +578,11 @@ pub const SKIPPED: &[(&str, &str)] = &[
     ("exchange_text", "the full-text index is derived data and is rebuilt by the indexer"),
     ("text_index_state", "state of the derived full-text index"),
     ("text_index_truncated", "state of the derived full-text index"),
+    (
+        "capture_origins",
+        "per-uploader resume state of a capture upload: an import is a new project that nobody has uploaded to",
+    ),
+    ("capture_marks", "per-uploader high-water marks and counters of a capture upload: the same reason"),
     ("sqlite_sequence", "SQLite's own counters; rebuilt by the inserts"),
 ];
 

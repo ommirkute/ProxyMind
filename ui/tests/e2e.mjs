@@ -1701,6 +1701,36 @@ match:
     check(await page.getByTestId("setup-proxy").textContent() === `127.0.0.1:${proxy}`, "the proxy address is shown");
   });
 
+  await section("Capture sync: the Setup page says it is not set up, then shows where it stands and why it cannot send", async () => {
+    await open("setup");
+    await page.getByTestId("capture-unconfigured").waitFor();
+    check((await page.getByTestId("capture-command").textContent()).includes("proxymind capture set"), "not set up: the page shows the command that sets it up");
+    // Set it up from the command line, as a tester would, against a server that is not there.
+    const dead = await freePort();
+    const captureHome = join(dir, "home");
+    const token = `pm3_capture_${"ab".repeat(32)}`;
+    execFileSync(BIN, ["--home", captureHome, "capture", "set", "--project", "0123456789abcdef01234567", "--server", `http://127.0.0.1:${dead}`, "--token", token, "--no-check"], { encoding: "utf8" });
+    const saved = readFileSync(join(captureHome, "capture.json"), "utf8");
+    check(saved.includes(token) && !(await page.content()).includes(token), "the token is in the owner-only file and never in the page");
+    await page.getByTestId("capture-status").waitFor({ timeout: 15000 });
+    check((await page.getByTestId("capture-state").textContent()).startsWith("on"), "the page shows it is on");
+    // The rows already recorded wait; the background task tries, fails and says why (and keeps them).
+    await page.getByTestId("capture-error").waitFor({ timeout: 40000 });
+    const err = await page.getByTestId("capture-error").textContent();
+    check(/cannot reach/.test(err) && /nothing is lost/.test(err), `the last error is shown with what it means (${err.slice(0, 60)}...)`);
+    check(!/nothing: up to date/.test(await page.getByTestId("capture-queue").textContent()), "and the rows are still waiting");
+    await page.screenshot({ path: join(SHOTS, "7g-capture-sync.png") });
+    const status = JSON.parse(pm("capture", "status", "--local", "--json"));
+    check(status.configured && status.queue.exchanges > 0 && status.state.last_error, "`proxymind capture status --json` agrees");
+    check(!JSON.stringify(status).includes(token), "and never prints the token");
+    pm("capture", "off");
+    await page.waitForFunction(() => document.querySelector('[data-testid="capture-state"]')?.textContent.includes("switched off"), null, { timeout: 15000 });
+    check(true, "switching it off shows on the page");
+    pm("capture", "clear");
+    await page.getByTestId("capture-unconfigured").waitFor({ timeout: 15000 });
+    check(true, "forgetting the setup returns the page to its first state");
+  });
+
   await section("Built-in browser", async () => {
     await page.getByLabel("Start page").fill(`http://127.0.0.1:${shop}/search?q=from-pm-browser`);
     await page.screenshot({ path: join(SHOTS, "7a-builtin-browser.png") });

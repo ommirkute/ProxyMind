@@ -125,6 +125,8 @@ async fn start(project: &Path, home: &Path) -> Result<Started> {
                 client_filter: Default::default(),
             }),
             audit_checkpoint_every: None,
+            // New rows of the open project go to the project server set up with `proxymind capture set`, if any.
+            capture_home: Some(home.to_path_buf()),
         })
         .await?;
     let proxy = running.proxy().map(|p| p.addr);
