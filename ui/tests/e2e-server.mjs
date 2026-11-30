@@ -11,7 +11,10 @@
 // (ADR-0022 step 8) against a small fake provider written in this file (node:http, ES256 with node:crypto): the
 // administrator configures it, an invite is redeemed through it, a linked person signs in with it, an unknown identity
 // is refused, and an owner links and unlinks an identity. TOTP codes are computed here (RFC 6238); the server refuses a code for a step it has already
-// seen, so `nextCode` never repeats a step for one secret and waits for the clock when it has to.
+// seen, so `nextCode` never repeats a step for one secret and waits for the clock when it has to. The "Projects: a switcher"
+// section (ADR-0023 step 8) makes two projects and three accounts (alice: owner of one and viewer of the other; bob: owner of
+// the other; carol: none) and checks the switcher, the per-project role, the address, the event streams and that nothing of
+// one project is on the other's screen.
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -885,17 +888,271 @@ try {
     pages.splice(pages.indexOf(pv), 1);
   });
 
-  await section("Not a member", async () => {
-    // The server never answers this for the project's own members; the screen is checked with a faked /me.
-    await page.route("**/api/v1/auth/me", async (route) => {
-      const res = await route.fetch();
-      const j = await res.json();
-      await route.fulfill({ response: res, json: { ...j, role: null } });
+  // ---- several projects on one server (ADR-0023 step 8) -----------------------------------------------------------------
+  // Two projects, Atlas and Borax, each with a canary host in its history, and three accounts: alice (owner of Atlas,
+  // viewer of Borax), bob (owner of Borax) and carol (a member of nothing). The role is per project, the selected project
+  // is in the address (?project=<id>), switching closes the old event stream and leaves nothing of the old project on
+  // screen, and the unprefixed address keeps meaning the default project.
+  await section("Projects: a switcher, a role per project, nothing of one project on another's screen", async () => {
+    const hdrs = { "X-ProxyMind": "1", "Content-Type": "application/json" };
+    const callApi = (p, method, path, body) =>
+      p.evaluate(
+        async ([method, path, body, hdrs]) => {
+          const r = await fetch(`/api/v1${path}`, { method, headers: hdrs, body: body === undefined ? undefined : JSON.stringify(body) });
+          const text = await r.text();
+          let json = null;
+          try { json = JSON.parse(text); } catch { /* not JSON */ }
+          return { status: r.status, json, text };
+        },
+        [method, path, body, hdrs],
+      );
+    // A fresh sign-in for the administrator: creating projects and invites needs one.
+    await callApi(page, "POST", "/auth/logout", {});
+    await page.reload();
+    await page.getByRole("heading", { name: "Sign in" }).waitFor();
+    await typePassword(page, "owner", PW3);
+    await verifyRecovery(page, owner.codes[rc++]);
+    await appLoaded(page);
+
+    const mk = async (name, host) => {
+      const r = await callApi(page, "POST", "/projects", { name, roe: `version: 1\nscope:\n  include: ["http://${host}/"]\n` });
+      if (r.status !== 201 && r.status !== 200) throw new Error(`creating ${name}: ${r.status} ${r.text}`);
+      const id = r.json.id;
+      const har = { log: { version: "1.2", entries: [{
+        startedDateTime: new Date().toISOString(), time: 5,
+        request: { method: "GET", url: `http://${host}/canary`, httpVersion: "HTTP/1.1", headers: [{ name: "Host", value: host }], queryString: [], cookies: [], headersSize: -1, bodySize: 0 },
+        response: { status: 200, statusText: "OK", httpVersion: "HTTP/1.1", headers: [{ name: "Content-Type", value: "text/plain" }], cookies: [], content: { size: 2, mimeType: "text/plain", text: "hi" }, redirectURL: "", headersSize: -1, bodySize: 2 },
+        cache: {}, timings: { send: 0, wait: 5, receive: 0 },
+      }] } };
+      const imp = await callApi(page, "POST", `/projects/${id}/import/har`, { har: JSON.stringify(har) });
+      if (imp.status !== 200) throw new Error(`importing into ${name}: ${imp.status} ${imp.text}`);
+      return id;
+    };
+    const A = await mk("Atlas", "canary-a.example");
+    const B = await mk("Borax", "canary-b.example");
+    const invite = async (project, role) => {
+      const r = await callApi(page, "POST", "/auth/invites", { role, project_id: project, ttl_hours: 2 });
+      if (r.status !== 200) throw new Error(`invite: ${r.status} ${r.text}`);
+      return r.json.url;
+    };
+    // A browser that records every event stream the page opens and whether it was closed.
+    const esSpy = () => {
+      const Native = window.EventSource;
+      window.__es = [];
+      window.EventSource = class extends Native {
+        constructor(u, o) {
+          super(u, o);
+          const rec = { url: String(u), closed: false };
+          window.__es.push(rec);
+          const close = this.close.bind(this);
+          this.close = () => {
+            rec.closed = true;
+            close();
+          };
+        }
+      };
+    };
+    const joinWith = async (url, username) => {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      await ctx.addInitScript(esSpy);
+      const p = await newPage(ctx);
+      await p.goto(url);
+      await p.getByLabel("Username", { exact: true }).fill(username);
+      await p.getByLabel("Password", { exact: true }).fill(PW2);
+      await p.getByLabel("Confirm password").fill(PW2);
+      await buttonNamed(p, "Create account").click();
+      const creds = await enrolAndSave(p);
+      return { ctx, page: p, ...creds };
+    };
+    const alice = await joinWith(await invite(A, "owner"), "alice");
+    const bob = await joinWith(await invite(B, "owner"), "bob");
+    const carol = await joinWith(await invite(A, "viewer"), "carol");
+    await appLoaded(alice.page);
+    await appLoaded(bob.page);
+
+    // Alice is also a viewer of Borax; carol is taken out of Atlas, so she belongs to nothing.
+    const membersOfA = (await callApi(page, "GET", `/projects/${A}/auth/members`)).json;
+    const idOf = (name) => membersOfA.find((m) => m.username === name)?.user_id;
+    const put = await callApi(page, "PUT", `/projects/${B}/auth/members/${idOf("alice")}`, { role: "viewer" });
+    check(put.status === 200, `an owner of Borax adds alice as a viewer (${put.status})`);
+    const del = await callApi(page, "DELETE", `/projects/${A}/auth/members/${idOf("carol")}`);
+    check(del.status === 200, `and removes carol from Atlas (${del.status})`);
+
+    // ---- alice: two projects, two roles
+    const pa = alice.page;
+    await pa.reload();
+    await appLoaded(pa);
+    await pa.getByTestId("project-switcher").waitFor();
+    const names = (await pa.locator('[data-testid="project-switcher"] option').allTextContents()).sort();
+    check(JSON.stringify(names) === JSON.stringify(["Atlas", "Borax"]), `alice's switcher lists her two projects and no other (${names.join(", ")})`);
+    await pa.waitForFunction(() => new URLSearchParams(window.location.search).get("project"));
+    check(true, "with no project in the address, the shell picks one she may open and keeps it in the address");
+    const projectParam = (p) => p.evaluate(() => new URLSearchParams(window.location.search).get("project"));
+    const asProject = async (p, id) => {
+      await p.getByTestId("project-switcher").selectOption(id);
+      await p.waitForFunction((x) => new URLSearchParams(window.location.search).get("project") === x, id);
+    };
+    const canaries = async (p) => ({
+      a: (await p.getByText("canary-a.example").count()) > 0,
+      b: (await p.getByText("canary-b.example").count()) > 0,
+    });
+
+    await asProject(pa, A);
+    await go(pa, "history");
+    await pa.getByText("canary-a.example").first().waitFor();
+    let seen = await canaries(pa);
+    check(seen.a && !seen.b, "Atlas selected: its traffic shows and Borax's does not");
+    check(!(await pa.evaluate(() => document.body.classList.contains("viewer"))), "alice is an owner in Atlas: write controls are there");
+    check((await pa.getByTestId("tab-replay").count()) === 1, "Atlas: her sidebar has Replay");
+    check((await projectParam(pa)) === A && new URL(pa.url()).hash === "#/history", "the project is in the address beside the page");
+    await go(pa, "findings");
+    check((await projectParam(pa)) === A, "going to another page keeps the project in the address");
+    const streamsA = await pa.evaluate(() => window.__es.map((s) => ({ url: s.url, closed: s.closed })));
+    check(streamsA.some((s) => s.url.includes(`/api/v1/projects/${A}/events`) && !s.closed), "the event stream is Atlas's own");
+
+    // Switch to Borax: the old stream is closed, the new one is Borax's, and Atlas's data is gone from the page.
+    await go(pa, "history");
+    await pa.getByText("canary-a.example").first().waitFor();
+    await asProject(pa, B);
+    await pa.getByText("canary-b.example").first().waitFor();
+    seen = await canaries(pa);
+    check(seen.b && !seen.a, "Borax selected: its traffic shows and Atlas's is gone");
+    check(!(await pa.content()).includes("canary-a.example"), "nothing of Atlas is left anywhere in the page");
+    const streamsB = await pa.evaluate(() => window.__es.map((s) => ({ url: s.url, closed: s.closed })));
+    check(streamsB.filter((s) => s.url.includes(`/projects/${A}/events`)).every((s) => s.closed), "switching closed Atlas's event stream");
+    check(streamsB.some((s) => s.url.includes(`/api/v1/projects/${B}/events`) && !s.closed), "and opened Borax's");
+    check(streamsB.filter((s) => !s.closed).length === 1, "exactly one stream is open");
+    // The back button goes back to the other project, with its own data (the address says which), and forward returns.
+    await pa.goBack();
+    await pa.waitForFunction((x) => new URLSearchParams(window.location.search).get("project") === x, A);
+    await pa.getByText("canary-a.example").first().waitFor();
+    check(!(await pa.content()).includes("canary-b.example"), "the back button returns to the other project and shows only its data");
+    await pa.goForward();
+    await pa.waitForFunction((x) => new URLSearchParams(window.location.search).get("project") === x, B);
+    await pa.getByText("canary-b.example").first().waitFor();
+    check(!(await pa.content()).includes("canary-a.example"), "and forward returns to Borax with nothing of Atlas");
+    check(await pa.evaluate(() => document.body.classList.contains("viewer")), "alice is a viewer in Borax: the page switches to the viewer's controls");
+    check((await pa.getByTestId("tab-replay").count()) === 0 && (await pa.getByTestId("tab-fuzzer").count()) === 0, "Borax: no Replay or Fuzzer in her sidebar");
+    await go(pa, "account");
+    await pa.getByTestId("account-page").waitFor();
+    check((await pa.getByTestId("account-role").textContent()) === "viewer", "the account page shows the role in the selected project");
+    check((await pa.getByRole("button", { name: "Users & invites" }).count()) === 0, "Borax: a viewer has no users and invites page");
+    const replayBody = { url: "http://127.0.0.1:9", raw: "GET / HTTP/1.1\r\nHost: x\r\n\r\n" };
+    check((await callApi(pa, "POST", `/projects/${B}/replay`, replayBody)).status === 403, "the server refuses her replay in Borax (403)");
+    check((await callApi(pa, "POST", `/projects/${A}/replay`, replayBody)).status !== 403, "and does not in Atlas");
+
+    // A reload keeps the project; the back button returns to the other one.
+    await go(pa, "history");
+    await pa.reload();
+    await pa.getByText("canary-b.example").first().waitFor();
+    check((await projectParam(pa)) === B && (await pa.getByTestId("project-switcher").inputValue()) === B, "a reload keeps the selected project");
+    check(!(await pa.content()).includes("canary-a.example"), "and still shows nothing of the other");
+    await asProject(pa, A);
+
+    // The Projects page: members of a project she owns, no way to manage the one she only views.
+    await go(pa, "projects");
+    await pa.getByTestId("projects-table").waitFor();
+    check((await pa.getByRole("button", { name: "Users & invites" }).count()) === 1, "Atlas: an owner has the users and invites page");
+    check((await pa.getByTestId("project-current-Atlas").count()) === 1 && (await pa.getByTestId("project-open-Borax").count()) === 1, "the Projects page marks the current project and offers to open the other");
+    check((await pa.getByTestId("project-members-Atlas").count()) === 1 && (await pa.getByTestId("project-members-Borax").count()) === 0, "Members are offered for the project she owns, not the one she views");
+    await pa.getByTestId("project-members-Atlas").click();
+    await pa.getByTestId("member-alice").waitFor();
+    check((await pa.getByTestId("member-carol").count()) === 0 && (await pa.getByTestId("member-bob").count()) === 0, "Atlas's members are Atlas's: not bob, not the removed carol");
+    await pa.screenshot({ path: join(SHOTS, "server-11-projects-switcher.png"), fullPage: true });
+    await pa.getByTestId("project-open-Borax").click();
+    await pa.waitForFunction((x) => new URLSearchParams(window.location.search).get("project") === x, B);
+    await pa.getByTestId("project-current-Borax").waitFor();
+    check((await pa.getByTestId("project-manage").count()) === 0, "opening another project from the page closes the members panel");
+
+    // ---- bob: only Borax
+    const pb = bob.page;
+    await pb.reload();
+    await appLoaded(pb);
+    const bobNames = await pb.locator('[data-testid="project-switcher"] option').allTextContents();
+    check(JSON.stringify(bobNames) === JSON.stringify(["Borax"]), `bob's switcher lists only Borax (${bobNames.join(", ")})`);
+    await go(pb, "history");
+    await pb.getByText("canary-b.example").first().waitFor();
+    check(!(await pb.content()).includes("canary-a.example"), "bob never sees Atlas's traffic");
+    check((await callApi(pb, "GET", "/projects")).json.map((p) => p.name).join() === "Borax", "GET /projects gives bob only his membership");
+    // Atlas's address: the same answer as for a project that does not exist.
+    const gone = "0".repeat(24);
+    const rA = await callApi(pb, "GET", `/projects/${A}/status`);
+    const rG = await callApi(pb, "GET", `/projects/${gone}/status`);
+    check(rA.status === 404 && rA.text === rG.text && rA.json.code === "project_not_found", `Atlas's API address answers bob 404 project_not_found, as one that does not exist does (${rA.status})`);
+    check((await callApi(pb, "GET", `/projects/${A}/exchanges`)).status === 404, "and so does its traffic");
+    await pb.goto(`${base}/?project=${A}#/history`);
+    await pb.getByTestId("project-not-found").waitFor();
+    check(!(await pb.content()).includes("canary-a.example"), "Atlas's address in the browser shows 'project not found' and nothing of Atlas");
+    await pb.getByTestId("open-project-Borax").click();
+    await pb.getByText("canary-b.example").first().waitFor();
+    check((await projectParam(pb)) === B, "which offers the project he may open");
+
+    // ---- carol: no project at all
+    const pc = carol.page;
+    await pc.reload();
+    await pc.getByRole("heading", { name: "Sign in" }).waitFor(); // removing her from Atlas ended her session
+    await typePassword(pc, "carol", PW2);
+    await pc.getByRole("heading", { name: "Two-step verification" }).waitFor();
+    await verifyRecovery(pc, carol.codes[0]);
+    await pc.getByTestId("no-projects").waitFor();
+    check(/not a member of any project/.test(await pc.getByTestId("no-projects").textContent()), "carol sees an empty state that says she belongs to no project");
+    check(/administrator/.test(await pc.getByTestId("no-projects").textContent()) && /invite/.test(await pc.getByTestId("no-projects").textContent()), "and how to get one (an administrator, an invite)");
+    check((await pc.getByTestId("tab-dashboard").count()) === 0 && (await pc.getByTestId("project-switcher").count()) === 0, "with no sidebar and no switcher");
+    await pc.screenshot({ path: join(SHOTS, "server-12-no-projects.png") });
+    for (const id of [A, B]) {
+      const r = await callApi(pc, "GET", `/projects/${id}/status`);
+      check(r.status === 404 && r.json.code === "project_not_found", `carol gets 404 for a project's API address (${r.status})`);
+    }
+    check((await callApi(pc, "GET", "/projects")).json.length === 0, "and GET /projects is empty for her");
+    await pc.goto(`${base}/?project=${A}#/history`);
+    await pc.getByTestId("no-projects").waitFor();
+    check(!(await pc.content()).includes("canary-a.example"), "a project's address in her browser shows the same empty state");
+
+    // ---- the administrator: the default project's unprefixed address still works
+    const seenRequests = [];
+    const onRequest = (r) => seenRequests.push(r.url());
+    page.on("request", onRequest);
+    await page.goto(`${base}/#/overview`);
+    await page.reload();
+    await appLoaded(page);
+    await page.getByTestId("project-switcher").waitFor();
+    page.off("request", onRequest);
+    check(new URLSearchParams(new URL(page.url()).search).get("project") === null, "with no project in the address the default project is meant");
+    check(seenRequests.some((u) => u.endsWith("/api/v1/status")) && !seenRequests.some((u) => /\/api\/v1\/projects\/[0-9a-f]{24}\//.test(u)), "and the page uses the unprefixed routes");
+    const def = (await callApi(page, "GET", "/projects")).json.find((p) => p.default);
+    check(!!def && (await page.getByTestId("project-switcher").inputValue()) === def.id, "the switcher shows the default project as selected");
+    await go(page, "history");
+    seen = await canaries(page);
+    check(!seen.a && !seen.b, "the default project holds neither canary");
+    await asProject(page, A);
+    await page.getByText("canary-a.example").first().waitFor();
+    await asProject(page, def.id);
+    await go(page, "history");
+    await page.waitForFunction(() => !document.body.textContent.includes("canary-a.example"));
+    check(!(await page.content()).includes("canary-a.example"), "switching back to the default project leaves Atlas's data behind");
+    // The unprefixed form is still there for scripts.
+    check((await callApi(page, "GET", "/status")).status === 200, "the unprefixed API route still answers");
+    await page.goto(`${base}/#/overview`);
+    await appLoaded(page);
+
+    for (const x of [alice, bob, carol]) {
+      await x.ctx.close();
+      pages.splice(pages.indexOf(x.page), 1);
+    }
+  });
+
+  await section("No projects", async () => {
+    // A signed-in account that belongs to no project gets an empty state, not a broken app (checked with the list faked
+    // empty: the administrator here is a member of several).
+    await page.route("**/api/v1/projects", async (route) => {
+      if (route.request().method() === "GET") await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+      else await route.continue();
     });
     await page.reload();
-    await page.getByTestId("not-member").waitFor();
-    check((await page.getByTestId("not-member").textContent()).includes("not a member"), "a signed-in account without a membership gets a clear screen");
-    await page.unroute("**/api/v1/auth/me");
+    await page.getByTestId("no-projects").waitFor();
+    check((await page.getByTestId("no-projects").textContent()).includes("not a member of any project"), "a signed-in account without a membership gets a clear screen");
+    check((await page.getByTestId("no-projects-admin").count()) === 1, "which tells an administrator that they can create one");
+    await page.unroute("**/api/v1/projects");
     await page.getByTestId("sign-out").click();
     await page.getByRole("heading", { name: "Sign in" }).waitFor();
     check(true, "with a way to sign out");

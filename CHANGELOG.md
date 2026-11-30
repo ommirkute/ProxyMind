@@ -7,6 +7,13 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Project switcher and per-project UI** (ADR-0023 step 8). In server mode the web UI addresses the selected project: a switcher in the header lists the projects
+  you are a member of, the choice is in the address as `?project=<id>` (links, reloads and the back button keep it; with none, the default project and the unprefixed
+  routes are used), and the app talks to `/api/v1/projects/{id}/…` for it. Switching closes the old event stream, opens the new project's and starts the app again, so
+  nothing of the old project stays on screen. Your role, and so the sidebar and the viewer's read-only controls, is per project. The Projects page gains Open, a
+  project's members and invites (for any project you own) and the selected project's capture section; a person with no usable project gets an empty state that says how to
+  get one. Single-user mode is unchanged. No new dependency, no server change.
+
 - **Capture upload** (ADR-0023 step 7; threat model F-27 closed). A tester's machine keeps its proxy, CA, rules and intercept queue and replicates its **local project**
   to a server project: `proxymind capture set --server URL --project ID --token-env VAR` (written to `<home>/capture.json`, 0600), `capture push`, `capture status`,
   `capture off` and `capture clear`, and a background sync in `ui`, `proxy` and the desktop app (debounced, with a growing pause after an error; the local project is the

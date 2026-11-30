@@ -298,7 +298,7 @@ and the audit writer; `Service::project_id` is now a cached field. `docs/api/ope
 `/api/v1/projects/ID/mcp`; `servers.json` entries have an optional `project`. SDKs: `client.project(id)`, `client.projects()`. The access matrix has
 a project axis (`docs/access-matrix.md`, `tests/matrix.rs` drives every route and tool under both forms, as a non-member and at a foreign id).
 The `api` and `tokens` suites in `crates/pm-api/tests/*/suite.rs` run twice (`api.rs`/`api_project.rs`, `tokens.rs`/`tokens_project.rs`: the files
-`include!` the suite with `PROJECT_PREFIX` false or true). Not done: the UI and the SDKs' default clients still use the legacy paths (step 8);
+`include!` the suite with `PROJECT_PREFIX` false or true). Not done: the SDKs' default clients still use the legacy paths (the UI uses the prefixed ones since step 8);
 the host, catalogue and several projects are step 3.
 
 ### Egress floor and hosted-mode refusals (ADR-0023 step 2, done; threat model F-23 closed)
@@ -332,7 +332,7 @@ Catalogue state machine `pm-accounts/src/lifecycle.rs` (migration 6; chain notes
 `recover`, storage and watermark), routes in `pm-api/src/lifecycle_api.rs` (unarchive and delete are `project::CLOSED_ROUTES`, taking `ProjectRef`), quotas via
 `Store::set_max_bytes` (SQLite `max_page_count`; `ServiceError::StorageFull`, 507), caps via `SlotPool` in `pm-service/src/hosted.rs`, UI `ui/src/pages/Projects.tsx`.
 Pitfalls: scripts that call `maintenance`/`recover` with a manual accounts clock in the past will see the trash as expired; `Sender::new`'s egress handle is now its
-network's. Not done (later steps): export and seal (5), import (6), capture upload (7), project switcher (8), `project_creation` modes other than admins.
+network's. Not done (later steps): `project_creation` modes other than admins (export and seal, import, capture upload and the project switcher are done: steps 5 to 8).
 Next: ADR-0023 step 5 (below).
 
 ### Export, sealed export and seal at rest (ADR-0023 step 5, done 2026-11-29)
@@ -366,6 +366,17 @@ How to use it: `docs/server-mode.md` ("Capture"), `docs/capture.md`; the design 
 actor and people with a working role take it; `Principal::allows`); the guard's allow-list for capture tokens is `server_mode::capture_route`; `BackgroundOptions.capture_home` (the desktop crate sets it;
 it cannot be compiled here); the access matrix has a capture-token section and the isolation test's token B is a capture token (`tok_b_agent` is for reads); the server's scope check for capture is
 `Policy::roe_scope_check` (no egress floor). Not done: gzip of the body, a sync-now button in the UI, deduplicating copies of one project file.
+
+### Project switcher and per-project UI (ADR-0023 step 8, done 2026-11-30)
+How it behaves: `docs/server-mode.md` ("The web UI"); the design notes are in ADR-0023's step 8 note. Code: `ui/src/api.ts` (`setApiProject`, `apiUrl`, `isServerRoute`: the client prefixes every project
+route with `/projects/{id}` for the selected project and never a server route; this must agree with `project::is_server_path` in `pm-api`), `ui/src/projectparts.tsx` (`pickProject`,
+`ProjectSwitcher`, `NoProject`), `ui/src/Root.tsx` (the selected project from `?project=`, `popstate`, `<App key={project id}>` so a switch remounts everything, the project list in the stage, `AuthCtx.me.role`
+and `project_id` replaced by the selected project's), `ui/src/live.ts` (the stream URL), `pages/Projects.tsx`, `pages/Account.tsx` (`Members` and `Invites` take a project). **Rules for new UI code**: call
+`api.*` (never `fetch("/api/v1/…")`), build links and downloads with `apiUrl(path)`, never keep project data in module state or browser storage (a switch only remounts React state; `pm_replay_draft` is cleared by hand).
+Pitfalls: the project is a query parameter, not part of the hash, so plain `#/page` links keep it; the list in `Root` is read again on a role event, on a stream error, when the tab becomes visible and when
+the switcher gets focus (no timers, ADR-0018); a 404 `project_not_found` on the selected project reads the list again. The `e2e-server.mjs` section "Projects: a switcher..." makes the two projects and three
+accounts (it needs a fresh sign-in of the administrator first). Not done: a per-project default page, a switcher that shows other projects' unread counters.
+Next: ADR-0023 step 9 (the gate's security review).
 
 ### Tokens (ADR-0022 step 5, done)
 `pm3_<kind>_<64 hex>` tokens for agents, CI jobs and plugins, both modes; how to use them is `docs/server-mode.md` ("Tokens, login and the MCP bridge") and `docs/agents.md`. Code: `pm-accounts/src/token.rs` (the rules both modes share: format, HMAC, name, ceiling, tier-cap names, lifetime, `UseTracker`), `tokens.rs` (server: table `tokens`, migration 2, `create_token`/`authenticate_token`/`list_tokens`/`revoke_token`, `CONSOLE` for the CLI on the host, cascade on disable and membership removal), `token_file.rs` (single-user `<home>/tokens.json` + `tokens.key`, 0600, lock file, atomic replace); `pm-api/src/tokens_api.rs` (`/api/v1/tokens`, people only, `Perm::TokensManage[Others]`), `mcp_api.rs` (`POST /api/v1/mcp`), `server_mode.rs` (`authenticate_bearer`, `TokenContext`, `Me::role`, `token_restrictions`; bearer without a session cookie skips the browser CSRF layers) and `lib.rs` (single-user guard: `AppState::with_tokens`); `pm-policy` (`Policy::set_tier_cap`, checked first in `evaluate`, by actor id; one live token per actor id makes that sound); `pm-cli/src/{token_cmd,remote}.rs` (`token`, `login`, `logout`, `mcp --server`, `servers.json`); `ui/src/pages/Tokens.tsx` (Account in server mode, About in single-user mode). Tests: `pm-accounts` tokens module, `pm-api/tests/{tokens,server_mode}.rs`, `pm-policy/tests/tier_cap.rs`, `pm-service/tests/tier_cap.rs`, `pm-cli/tests/tokens.rs`, both browser tests. Next (step 6): roles per route and tool for tokens (only the viewer rule and the tier cap are enforced), token id and owner on every project audit record, events filtered by membership. The desktop app (`desktop/`) does not call `AppState::with_tokens` yet, so it refuses `pm3_` bearers.

@@ -899,6 +899,27 @@ Each step ships alone with tests and keeps single-user mode and every existing c
 8. **UI.** Project switcher and Projects pages (members, lifecycle, quotas, import, export), capture status, the
    unprefixed UI routes keep working for the default project. Test: the server browser test (`e2e-server.mjs`) with two
    projects and three accounts (owner of A and viewer of B, owner of B, a stranger).
+
+   *Done 2026-11-30.* What was built, and where it differs from the text above:
+   - **The project in the address.** `?project=<id>` (a query parameter, so the app's `#/page` links keep it and a reload or a shared link carries it). With none, the default
+     project and the unprefixed routes are used (every address that worked keeps working); when the default is not one of the person's, the first project they may open is
+     picked and written to the address. A project that is not in `GET /projects` is "Project not found" (the same words whether it exists or not, like the API's uniform 404),
+     or, for a person with no project at all, the empty state; one that is archived, suspended or being deleted gives a screen with the Projects page (an owner unarchives).
+   - **API client.** `setApiProject` / `apiUrl` / `isServerRoute` in `ui/src/api.ts`: every call and link (`api.*`, the event stream, report, evidence and CA downloads) goes to
+     `/api/v1/projects/{id}/<route>` for the selected project, except the server routes (`/projects…`, `/admin/projects…`, `/auth/…` other than the members), which is the server's
+     own `is_server_path` rule. Single-user mode and the unprefixed form set no project. A 404 `project_not_found` on the selected project makes the shell read its list again.
+   - **Switching.** The shell renders `<App key={project id}>`: a switch unmounts the whole app (every page's state and fetched data), its cleanup closes the old `EventSource`,
+     and the new app opens the new project's stream; the replay draft in `sessionStorage` is cleared. Nothing is cached in module state.
+   - **Role per project.** `GET /projects` carries the role; the `AuthCtx` the pages read has `role` and `project_id` of the selected project (the server's `/auth/me` role is
+     the default project's), so the sidebar, the viewer class and the Account page follow it; a `role` event, a stream error, the tab becoming visible, the switcher getting focus
+     and a change on the Projects page read the list again (no timers).
+   - **Pages.** Header switcher; Projects page (Open, members and invites of any project the person owns, the selected project's capture section; lifecycle, export, seal, quotas and
+     import were there); the no-project screen. No Rust change: the routes were all there (`/projects/{id}/auth/members` and `/auth/invites` with `project_id` included).
+   - **Test.** `ui/tests/e2e-server.mjs`, section "Projects: a switcher...": Atlas and Borax with a canary host each, alice (owner of Atlas, viewer of Borax), bob (owner of Borax), carol
+     (removed from Atlas, so a member of nothing); the switcher lists exactly a person's projects, a canary of one project is never on the other's screen, the event stream of the old project is closed
+     and exactly one is open, viewer controls in Borax, the 404 body for Atlas is bob's 404 for a project that does not exist, carol's empty state, the back button keeps the project,
+     a reload keeps it, and the administrator's unprefixed address uses the unprefixed routes.
+   - **Not done:** a per-project default page, unread counters for the other projects, SDK default clients on the prefixed form.
 9. **Security review for 3.3.** Review against this ADR, add F-23 to F-28 to the threat model with closed or accepted
    status and the owner's name, extend `docs/security-review-phase3.md` or a sibling, update the Phase 3 gate status.
 

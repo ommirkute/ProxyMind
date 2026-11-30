@@ -10,14 +10,14 @@ const when = (ms: number | null | undefined) => (ms ? new Date(ms).toLocaleStrin
  * project server stands (what waits, the last answer, the last error) and the command that sets it up. On a project
  * server: the project's capture setting and who has uploaded. The server never sends captures, so it is one or the other.
  */
-export function CapturePanel() {
+export function CapturePanel({ title = "5. Send what you record to a project server" }: { title?: string } = {}) {
   // The sync works in the background and says so with a `project` event (ADR-0018: no polling): the status is read again
   // after each answer of the server, each error and each change of the setup.
   const tick = useLiveTick(["project"]);
   const sync = useLoad(() => api.get<CaptureSyncStatus>("/capture/sync"), [tick]);
   const s = sync.data;
   return (
-    <Panel title="5. Send what you record to a project server">
+    <Panel title={title}>
       <ErrorBox error={sync.error} />
       {s?.available && <Local s={s} />}
       {s?.hosted && <Server />}

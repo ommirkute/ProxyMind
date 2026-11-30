@@ -25,8 +25,38 @@ export const authHooks: {
   onNotMember?: () => void;
   /** A 403 `forbidden`: the role may have changed since the page last read it. */
   onForbidden?: () => void;
+  /** A 404 `project_not_found` on the selected project: it was archived, deleted or this account was removed from it. */
+  onProjectGone?: () => void;
   reauthenticate?: () => Promise<boolean>;
 } = { serverMode: false };
+
+// ---- the selected project (ADR-0023 step 8) ------------------------------------------------------------------------
+// In server mode the UI addresses the selected project by `/api/v1/projects/{id}/<route>`; with none selected (single-user
+// mode, or no `?project=` in the address of a server) the unprefixed legacy form is used, which the server resolves to the
+// default project. Routes with no project of their own (sign-in and accounts, the project list, the administrator's
+// views) are never prefixed. This must agree with the server's `is_server_path`.
+
+let currentProject: string | null = null;
+
+/** Sets the project every later call addresses (null: the legacy unprefixed form). Called by the shell before it renders. */
+export function setApiProject(id: string | null) {
+  currentProject = id;
+}
+
+/** The project the API client addresses now (null: the legacy form). */
+export const apiProject = () => currentProject;
+
+/** True for a route that belongs to the server rather than a project (`/projects…`, `/admin/projects…`, `/auth…` but not the members). */
+export function isServerRoute(path: string): boolean {
+  const p = path.split("?")[0];
+  if (p === "/projects" || p.startsWith("/projects/") || p === "/admin/projects" || p.startsWith("/admin/projects/")) return true;
+  return (p === "/auth" || p.startsWith("/auth/")) && p !== "/auth/members" && !p.startsWith("/auth/members/");
+}
+
+/** The URL of an API route for the selected project (use it for links and `fetch` that do not go through `api`). */
+export function apiUrl(path: string): string {
+  return currentProject && !isServerRoute(path) ? `/api/v1/projects/${currentProject}${path}` : `/api/v1${path}`;
+}
 
 function parseError(res: Response, text: string): ApiError {
   let msg = text;
@@ -48,13 +78,14 @@ function noteAuthFailure(e: ApiError) {
   if (e.status === 401 && e.code === "unauthenticated") authHooks.onUnauthenticated?.();
   else if (e.status === 403 && e.code === "not_a_member") authHooks.onNotMember?.();
   else if (e.status === 403 && e.code === "forbidden") authHooks.onForbidden?.();
+  else if (e.status === 404 && e.code === "project_not_found") authHooks.onProjectGone?.();
 }
 
 async function call<T>(method: string, path: string, body?: unknown, retried = false): Promise<T> {
   const headers: Record<string, string> = {};
   if (method !== "GET") headers["X-ProxyMind"] = "1";
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(`/api/v1${path}`, {
+  const res = await fetch(apiUrl(path), {
     method,
     headers,
     credentials: "same-origin",
@@ -90,7 +121,7 @@ export interface Downloaded {
 
 /** A POST whose answer is a file (the whole-project export). Asks for a sign-in once, like `call`. */
 async function download(path: string, body: unknown, retried = false): Promise<Downloaded> {
-  const res = await fetch(`/api/v1${path}`, {
+  const res = await fetch(apiUrl(path), {
     method: "POST",
     headers: { "X-ProxyMind": "1", "Content-Type": "application/json" },
     credentials: "same-origin",
@@ -128,7 +159,7 @@ async function download(path: string, body: unknown, retried = false): Promise<D
 async function upload<T>(path: string, file: Blob, passphrase?: string, retried = false): Promise<T> {
   const headers: Record<string, string> = { "X-ProxyMind": "1", "Content-Type": "application/octet-stream" };
   if (passphrase) headers["X-ProxyMind-Passphrase"] = passphrase;
-  const res = await fetch(`/api/v1${path}`, { method: "POST", headers, credentials: "same-origin", body: file });
+  const res = await fetch(apiUrl(path), { method: "POST", headers, credentials: "same-origin", body: file });
   const text = await res.text();
   if (!res.ok) {
     const err = parseError(res, text);
@@ -155,7 +186,7 @@ export const api = {
   del: <T>(path: string, body?: unknown) => call<T>("DELETE", path, body),
   /** A GET whose body is text (not JSON), e.g. a rendered report. */
   text: async (path: string): Promise<string> => {
-    const res = await fetch(`/api/v1${path}`, { credentials: "same-origin" });
+    const res = await fetch(apiUrl(path), { credentials: "same-origin" });
     const text = await res.text();
     if (!res.ok) {
       const err = parseError(res, text);

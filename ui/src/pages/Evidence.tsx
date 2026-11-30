@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, toast } from "../api";
+import { api, apiUrl, toast } from "../api";
 import { Chip, Empty, ErrorBox, Panel, copyText, useAction } from "../components";
 import type { RegressionTest, Check } from "../api-types.gen";
 
@@ -34,7 +34,7 @@ function Export() {
       title="Evidence pack"
       actions={<>
         <label className="small"><input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> include all in-scope traffic</label>
-        <a className="btn primary" href={`/api/v1/evidence/pack${all ? "?all=true" : ""}`} download="proxymind-evidence.zip" data-testid="evidence-download">Download pack</a>
+        <a className="btn primary" href={apiUrl(`/evidence/pack${all ? "?all=true" : ""}`)} download="proxymind-evidence.zip" data-testid="evidence-download">Download pack</a>
       </>}
     >
       <p className="small muted">
@@ -61,7 +61,7 @@ function Verify() {
   const action = useAction();
   const verify = (file: File) =>
     action.run(async () => {
-      const res = await fetch("/api/v1/evidence/verify", { method: "POST", body: await file.arrayBuffer(), headers: { "content-type": "application/zip", "X-ProxyMind": "1" }, credentials: "same-origin" });
+      const res = await fetch(apiUrl("/evidence/verify"), { method: "POST", body: await file.arrayBuffer(), headers: { "content-type": "application/zip", "X-ProxyMind": "1" }, credentials: "same-origin" });
       if (!res.ok) throw new Error(`verify failed: ${res.status} ${await res.text()}`);
       setV(await res.json());
     });
@@ -160,7 +160,7 @@ function Regressions() {
   return (
     <Panel
       title="Regression tests for CI"
-      actions={<a className="btn primary" href="/api/v1/regress/export" download="proxymind-regressions.zip" data-testid="regress-download">Download tests</a>}
+      actions={<a className="btn primary" href={apiUrl("/regress/export")} download="proxymind-regressions.zip" data-testid="regress-download">Download tests</a>}
     >
       <p className="small muted">
         Every proven finding as a small test the development team runs in CI against a test environment:

@@ -5,8 +5,8 @@
 //    signed-in member of the served project.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import App from "./App";
-import { api, authHooks, toast } from "./api";
-import type { EnrolLinkInfo, LoginResponse, MeResponse, OidcProviderPublic, StateResponse } from "./api-types.gen";
+import { api, authHooks, setApiProject, toast } from "./api";
+import type { EnrolLinkInfo, LoginResponse, MeResponse, OidcProviderPublic, ProjectView, StateResponse } from "./api-types.gen";
 import {
   AuthContext,
   AuthScreen,
@@ -21,6 +21,7 @@ import {
 } from "./authparts";
 import { ErrorBox, useAction } from "./components";
 import { oidcErrorText, splitOidcNotice } from "./oidc";
+import { NoProject, pickProject, readProjectParam } from "./projectparts";
 import { OidcButtons, OidcContext } from "./oidcparts";
 import {
   CredentialChoice,
@@ -40,10 +41,13 @@ type Stage =
   | { k: "invite"; token: string }
   | { k: "enrol"; token: string }
   | { k: "signin"; next: string; notice?: string }
-  | { k: "notmember"; me: MeResponse }
   /** The server requires a passkey and this account has none: the session may only add one. */
   | { k: "passkeygate"; me: MeResponse }
-  | { k: "app"; me: MeResponse };
+  /** Signed in, with the projects this account belongs to (`GET /projects`); which one shows is picked from the address. */
+  | { k: "app"; me: MeResponse; projects: ProjectView[] };
+
+/** What of a project list decides what the page shows (sizes and activity change all the time and do not). */
+const slim = (l: ProjectView[]) => JSON.stringify(l.map((p) => [p.id, p.name, p.state, p.role, p.default]));
 
 /** Reads the one-time tokens from the URL fragment (`#setup=…`, `#invite=…`, `#enrol=…`). Nothing is stored. */
 function readFragmentTokens(): { setup: string | null; invite: string | null; enrol: string | null } {
@@ -87,17 +91,18 @@ export default function Root() {
   const loadMe = useCallback(async (): Promise<void> => {
     try {
       const me = await api.get<MeResponse>("/auth/me");
+      // The projects this account is a member of: the role is per project (ADR-0023). A session that may only add a
+      // passkey gets no list (nothing else is open to it).
+      const projects = me.passkey_enrolment_required ? [] : await api.get<ProjectView[]>("/projects");
       // What the server says about passkeys can change under an open page (an administrator turns the rule on).
       api.get<StateResponse>("/auth/state").then((s) => { setEnv(envOf(s)); setProviders(s.oidc_providers ?? []); }, () => {});
       // Unchanged answers keep the same object, so the periodic read below does not re-render the app.
       setStage((prev) =>
-        prev.k === "app" && me.role != null && !me.passkey_enrolment_required && JSON.stringify(prev.me) === JSON.stringify(me)
+        prev.k === "app" && !me.passkey_enrolment_required && JSON.stringify(prev.me) === JSON.stringify(me) && slim(prev.projects) === slim(projects)
           ? prev
           : me.passkey_enrolment_required
             ? { k: "passkeygate", me }
-            : me.role == null
-              ? { k: "notmember", me }
-              : { k: "app", me },
+            : { k: "app", me, projects },
       );
     } catch (e) {
       const status = (e as { status?: number }).status;
@@ -120,7 +125,7 @@ export default function Root() {
   const sessionEnded = useCallback(() => {
     reauthDone.current?.(false);
     setStage((s) =>
-      s.k === "app" || s.k === "notmember" || s.k === "passkeygate"
+      s.k === "app" || s.k === "passkeygate"
         ? { k: "signin", next: currentLocation(), notice: "Your session ended. Sign in again to continue." }
         : s,
     );
@@ -130,6 +135,7 @@ export default function Root() {
     authHooks.onUnauthenticated = sessionEnded;
     authHooks.onNotMember = () => void loadMe();
     authHooks.onForbidden = () => void loadMe();
+    authHooks.onProjectGone = () => void loadMe();
     authHooks.reauthenticate = () => {
       reauthPromise.current ??= new Promise<boolean>((resolve) => {
         reauthDone.current = (ok) => {
@@ -205,10 +211,46 @@ export default function Root() {
     setStage({ k: "signin", next: "/" });
   }, []);
 
-  const ctx = useMemo<AuthCtx | null>(
-    () => (stage.k === "app" ? { me: stage.me, refresh: loadMe, logout, sessionEnded } : null),
-    [stage, loadMe, logout, sessionEnded],
-  );
+  // The selected project lives in the address (`?project=<id>`), so a link or a reload keeps it; without it the server's
+  // default project is meant (the unprefixed routes). `popstate` covers the back button.
+  const [asked, setAsked] = useState<string | null>(readProjectParam);
+  useEffect(() => {
+    const onPop = () => setAsked(readProjectParam());
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  const selectProject = useCallback((id: string) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("project", id);
+    // Stay on the same page, without its argument (an id on it belongs to the project being left).
+    const page = url.hash.replace(/^#\/?/, "").split("/")[0];
+    url.hash = page ? `#/${page}` : "";
+    window.history.pushState(null, "", url);
+    try {
+      sessionStorage.removeItem("pm_replay_draft"); // a request copied from the old project's model
+    } catch {
+      // storage may be unavailable: nothing to clear then
+    }
+    setAsked(id);
+  }, []);
+  const picked = useMemo(() => (stage.k === "app" ? pickProject(stage.projects, asked) : null), [stage, asked]);
+  const pickedId = picked?.k === "ok" ? picked.project.id : null;
+  const pickedLegacy = picked?.k === "ok" && picked.legacy;
+  // No project named and the default is not usable: the first one the person may open, kept in the address.
+  useEffect(() => {
+    if (pickedId && !pickedLegacy && !asked) {
+      const url = new URL(window.location.href);
+      url.searchParams.set("project", pickedId);
+      window.history.replaceState(null, "", url);
+    }
+  }, [pickedId, pickedLegacy, asked]);
+  const ctx = useMemo<AuthCtx | null>(() => {
+    if (stage.k !== "app" || !picked) return null;
+    const project = picked.k === "ok" ? picked.project : null;
+    // The role and project of the selected project, not the server's default one.
+    const me = project ? { ...stage.me, role: project.role, project_id: project.id } : { ...stage.me, role: null };
+    return { me, projects: stage.projects, project, selectProject, refresh: loadMe, logout, sessionEnded };
+  }, [stage, picked, selectProject, loadMe, logout, sessionEnded]);
 
   // A provider's answer shows up where the person is: refused on the sign-in screen (above), or as a note in the app.
   const inAppNow = stage.k === "app";
@@ -227,6 +269,9 @@ export default function Root() {
   );
 
   function screen() {
+  // Everything below addresses the selected project (null: the unprefixed form, which is the default project, and in
+  // single-user mode the only one). Set before the tree renders, so its first requests already use it.
+  setApiProject(stage.k === "app" && picked?.k === "ok" && !picked.legacy ? picked.project.id : null);
   switch (stage.k) {
     case "loading":
       return null;
@@ -250,22 +295,6 @@ export default function Root() {
       return <EnrolLinkScreen token={stage.token} onDone={enter} />;
     case "signin":
       return <SignInScreen key={stage.notice ?? "plain"} next={stage.next} notice={stage.notice} onDone={enter} />;
-    case "notmember":
-      return (
-        <AuthScreen>
-          <h2>Not a member of this project</h2>
-          <p data-testid="not-member">
-            You're signed in as <b>{stage.me.user.display_name || stage.me.user.username}</b> ({stage.me.user.username}), but
-            you are not a member of the project this server serves. Ask a project owner for an invite or to add you.
-          </p>
-          {stage.me.user.server_admin && (
-            <p className="small muted">Being a server administrator manages accounts; it gives no access to the project's data.</p>
-          )}
-          <div className="auth-actions">
-            <button className="btn primary" data-testid="sign-out" onClick={() => void logout()}>Sign out</button>
-          </div>
-        </AuthScreen>
-      );
     case "passkeygate":
       return (
         <>
@@ -286,7 +315,7 @@ export default function Root() {
     case "app":
       return (
         <AuthContext.Provider value={ctx}>
-          <App />
+          {picked?.k === "ok" ? <App key={picked.project.id} /> : <NoProject why={picked?.k === "gate" ? picked.why : "none"} asked={asked} />}
           {reauth && <ReauthDialog me={stage.me} onResult={(ok) => reauthDone.current?.(ok)} refresh={loadMe} />}
         </AuthContext.Provider>
       );

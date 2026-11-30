@@ -3,12 +3,16 @@
 // the API client asks for), exports its file (without credentials, with them after a second sign-in, or sealed under a
 // passphrase; ADR-0023 step 5) and seals it at rest; a server administrator also creates projects (naming the first
 // owner), imports a project file (rebuilt, never opened as it is: ADR-0023 step 6) and sees every project's name,
-// state, size and owners — metadata, never content. The full project switcher is a later step.
+// state, size and owners — metadata, never content. Step 8 adds the project switcher (header; see projectparts.tsx): each
+// row can be opened, an owner manages a project's members and invites from here, and the selected project's capture
+// status and uploaders are shown. This page is also what a person with no usable project sees (embedded).
 import { useState, type FormEvent } from "react";
 import { api, fmtDateTime, toast } from "../api";
 import type { AdminProjectView, ProjectImportedView, ProjectView } from "../api-types.gen";
 import { Field, useAuth } from "../authparts";
 import { Empty, ErrorBox, Panel, useAction, useLoad } from "../components";
+import { CapturePanel } from "../capturepanel";
+import { Invites, Members } from "./Account";
 
 const when = (secs: number | null | undefined) => (secs ? fmtDateTime(secs * 1000) : "never");
 
@@ -37,7 +41,21 @@ scope:
 /** `PATCH`, `POST` and `DELETE` on a project the person owns: the canonical prefixed form, so any project works. */
 const at = (id: string, tail: string) => `/projects/${encodeURIComponent(id)}/project${tail}`;
 
-function Mine({ rows, reload }: { rows: ProjectView[]; reload: () => void }) {
+function Mine({
+  rows,
+  reload,
+  current,
+  onOpen,
+  managing,
+  onManage,
+}: {
+  rows: ProjectView[];
+  reload: () => void;
+  current: string | null;
+  onOpen: (id: string) => void;
+  managing: string | null;
+  onManage: (id: string | null) => void;
+}) {
   const { busy, error, run } = useAction();
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const [deleting, setDeleting] = useState<{ id: string; name: string; typed: string } | null>(null);
@@ -147,6 +165,7 @@ function Mine({ rows, reload }: { rows: ProjectView[]; reload: () => void }) {
               <td>
                 {p.name}
                 {p.default && <span className="chip info" title="the legacy /api/v1 paths mean this project"> default</span>}
+                {p.id === current && <span className="chip ok" data-testid={`project-current-${p.name}`}> current</span>}
                 <div className="small muted mono">{p.id}</div>
               </td>
               <td><span className={`chip ${STATE[p.state] ?? ""}`}>{p.state}</span></td>
@@ -155,6 +174,14 @@ function Mine({ rows, reload }: { rows: ProjectView[]; reload: () => void }) {
               <td>{p.exchange_count}</td>
               <td>{when(p.last_activity)}</td>
               <td>
+                {p.state === "active" && p.id !== current && (
+                  <button className="btn sm primary" disabled={busy} onClick={() => onOpen(p.id)} data-testid={`project-open-${p.name}`}>Open</button>
+                )}
+                {p.role === "owner" && p.state === "active" && (
+                  <button className="btn sm" onClick={() => onManage(managing === p.id ? null : p.id)} data-testid={`project-members-${p.name}`}>
+                    {managing === p.id ? "Hide members" : "Members…"}
+                  </button>
+                )}
                 {p.role === "owner" && p.state === "sealed" && (
                   <button className="btn sm" disabled={busy} onClick={() => setUnsealing({ id: p.id, name: p.name, pass: "" })} data-testid={`project-unseal-${p.name}`}>Unseal</button>
                 )}
@@ -465,23 +492,44 @@ function Administration({ reloadMine }: { reloadMine: () => void }) {
   );
 }
 
-export default function Projects() {
+export default function Projects({ embedded = false }: { embedded?: boolean }) {
   const auth = useAuth();
   const mine = useLoad(() => api.get<ProjectView[]>("/projects"), []);
+  const [managing, setManaging] = useState<string | null>(null);
   if (!auth) return <Empty>Projects are listed when ProxyMind runs as a project server (proxymind serve).</Empty>;
+  const { project } = auth;
+  // A change here (a name, a state, a new project) changes the header's switcher and what the shell may open.
+  const reload = () => {
+    mine.reload();
+    void auth.refresh();
+  };
+  const managed = (mine.data ?? []).find((p) => p.id === managing && p.role === "owner" && p.state === "active");
   return (
-    <div className="content" data-testid="projects-page">
-      <div className="page-head">
-        <div>
-          <h1>Projects</h1>
-          <p>The projects you are a member of on this server, and what you may do with them.</p>
+    <div className={embedded ? undefined : "content"} data-testid="projects-page">
+      {!embedded && (
+        <div className="page-head">
+          <div>
+            <h1>Projects</h1>
+            <p>The projects you are a member of on this server, and what you may do with them.</p>
+          </div>
         </div>
-      </div>
+      )}
       <Panel title="My projects">
         <ErrorBox error={mine.error} />
-        <Mine rows={mine.data ?? []} reload={mine.reload} />
+        <Mine rows={mine.data ?? []} reload={reload} current={project?.id ?? null} onOpen={auth.selectProject} managing={managing} onManage={setManaging} />
       </Panel>
-      {auth.me.user.server_admin && <Administration reloadMine={mine.reload} />}
+      {managed && (
+        <div data-testid="project-manage">
+          <Members selfId={auth.me.user.id} project={managed.id} title={`Members of ${managed.name}`} />
+          <Invites project={managed.id} title={`Invites to ${managed.name}`} />
+        </div>
+      )}
+      {project && !embedded && project.role !== "viewer" && (
+        <div data-testid="project-capture">
+          <CapturePanel title={`Capture into ${project.name}`} />
+        </div>
+      )}
+      {auth.me.user.server_admin && <Administration reloadMine={reload} />}
     </div>
   );
 }

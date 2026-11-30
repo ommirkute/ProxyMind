@@ -418,10 +418,27 @@ single-user mode that does not answer 200 and nothing changes (no extra screen, 
   replaced by the sign-in with "Your session ended", and after signing in you are back on the page you were on.
 - **Fresh sign-in:** actions that need one (invites, users, password, authenticator, recovery codes) open a "Confirm it's
   you" dialog (password, then code); the action is then repeated once. Cancelling leaves it undone.
-- **Not a member:** a signed-in account with no role in the served project gets a screen saying so, with a sign-out button.
+- **No projects:** a signed-in account that is a member of no project (or whose projects are all archived or suspended) gets a screen that says
+  so and how to get one: a server administrator creates a project and names its first owner, and a project owner adds people or sends an invite.
+  Administrators and owners get the Projects page on that screen (to create a project, or unarchive one); everyone gets a sign-out button.
+- **The project switcher** (the header, server mode only): a list of the projects you are a member of (`GET /projects`, so only memberships;
+  a project that cannot be opened is shown with its state and cannot be picked). Choosing one starts the app again on it: the old
+  project's event stream is closed, the new one opens, and no page, cache or draft of the old project stays. **The selected project is in the
+  address as `?project=<id>`** (for example `https://pm.example.com/?project=ID#/history`), so a link, a reload and the back button keep
+  it, and the app's own `#/page` links keep it too. With no `?project=` the server's default project is meant and the UI uses the unprefixed
+  routes, so every address that worked before still works; if the default project is not one of yours, the first project you may open is
+  picked and written to the address. A `?project=` that is not one of yours (or does not exist: the same words, as the API's uniform 404) shows
+  "Project not found" with the projects you can open. The app talks to `/api/v1/projects/{id}/<route>` for the selected project; sign-in and
+  account routes, the project list and the administrator's views have no project and are never prefixed. **Your role is per project**: the
+  sidebar, the viewer's read-only controls and the Account page follow your role in the selected project (read from the project list,
+  and again whenever the server says the role changed). Single-user mode has no switcher and still uses the unprefixed routes.
 - **Account** (navigation entry "Account", server mode only): who you are (user, actor, role, project), your sessions
   (this one is marked; sign one out, or sign out everywhere else), passkeys (add, rename, remove), linked identity-provider accounts (link, unlink), change password, set up a new authenticator or turn it
   off (some accounts must keep one), new recovery codes, sign out.
+- **Projects** (Account group): your projects with state, role, size and quota, each with **Open**; for an owner **Members…** (the project's members,
+  roles and recovery links, and invites to it: shown for any project you own, not only the selected one), Rename, Export…, Seal…, Archive, Delete; for a server
+  administrator creating a project, importing a project file, every project's metadata, Suspend and Quota; and, for the selected project, the capture
+  section (the setting and who has uploaded).
 - **Users & invites** (server administrators and project owners): "Passkeys on this server" (the require rule; administrators), "Identity providers"
   (add, edit, test, delete; the secret shown masked; the redirect URI to register; administrators), members
   with roles and a recovery link (owners), users with disable, enable, reset second factor and a recovery link (administrators);
@@ -485,7 +502,7 @@ curl -H "Authorization: Bearer $PROXYMIND_TOKEN" https://pm.example.com/api/v1/p
 - **The legacy paths keep working** and answer exactly as before: a session means the server's project, a token means its own,
   and a signed-in person who is not a member still gets `403 not_a_member`. Every answer to a legacy project path now carries
   `Deprecation: true` and `Link: </api/v1/projects/ID/<route>>; rel="successor-version"`; they are removed only by a later
-  major version. The web UI still uses them (it moves in a later step). Account and sign-in routes (`/api/v1/auth/...`) and the
+  major version. The web UI uses the prefixed form for the selected project (see "The web UI") and the legacy form only when none is named. Account and sign-in routes (`/api/v1/auth/...`) and the
   project list have no prefixed form. In single-user mode (`proxymind ui`, the desktop app) the prefixed paths work too, with the
   project's own id and no deprecation headers.
 - **One answer for a project you cannot address.** A malformed id, an id that names nothing, a project this server does not
