@@ -189,6 +189,9 @@ fn organizer_hypothesis_and_finding_tools() {
     accepts::<OrganizerAddArgs>(json!({"exchange_id": 5, "note": "look again"}));
     accepts::<OrganizerListArgs>(json!({"status": "done"}));
     accepts::<OrganizerUpdateArgs>(json!({"id": 1, "status": "postponed", "note": "later"}));
+    accepts::<CommentListArgs>(json!({"kind": "exchange", "id": 5}));
+    accepts::<CommentListArgs>(json!({"kind": "issue", "issue_key": "0123456789abcdef"}));
+    accepts::<CommentAddArgs>(json!({"kind": "finding", "id": 2, "body": "looks real to me"}));
     accepts::<NewHypothesis>(json!({"operation": "GET /a", "param": "id", "vuln_class": "idor", "rationale": "r"}));
     accepts::<HypothesisUpdate>(json!({"id": 1, "status": "confirmed", "note": "n"}));
     accepts::<HypothesisListArgs>(json!({"status": "open"}));

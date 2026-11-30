@@ -48,10 +48,12 @@ pub enum Topic {
     Workflows,
     /// The project itself on a project server: a storage warning, a skipped scheduled run, being archived.
     Project,
+    /// Comments on exchanges, findings and scanner leads (ADR-0025): ids, handles and state words, never the text.
+    Comments,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 15] = [
+    pub const ALL: [Topic; 16] = [
         Topic::Exchanges,
         Topic::Findings,
         Topic::Scans,
@@ -67,6 +69,7 @@ impl Topic {
         Topic::Streams,
         Topic::Workflows,
         Topic::Project,
+        Topic::Comments,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -86,6 +89,7 @@ impl Topic {
             Topic::Streams => "streams",
             Topic::Workflows => "workflows",
             Topic::Project => "project",
+            Topic::Comments => "comments",
         }
     }
 
@@ -211,6 +215,24 @@ pub enum Event {
         what: String,
         message: String,
     },
+    /// A comment was added, edited, deleted, purged or had its audience changed (ADR-0025): `what` is `added`, `edited`,
+    /// `deleted`, `purged` or `audience_changed`. `target_kind` is `exchange`, `finding` or `issue`; `target_id` is the id
+    /// (0 for an issue, which is named by `issue_key`). `author` is the author's handle (or an agent's token name) and
+    /// `author_kind` `human` or `agent`; `audience` is `working` or `all` as the comment is now; `mentions` are the handles
+    /// it names. Carries no comment text: the page refetches the thread through the actor-checked call. A viewer only gets
+    /// the events of comments for everyone; an agent only those of targets in its scope.
+    CommentChanged {
+        id: i64,
+        target_kind: String,
+        target_id: i64,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        issue_key: String,
+        what: String,
+        author: String,
+        author_kind: String,
+        audience: String,
+        mentions: Vec<String>,
+    },
 }
 
 impl Event {
@@ -232,6 +254,7 @@ impl Event {
             Event::StreamChanged { .. } => Topic::Streams,
             Event::WorkflowChanged { .. } | Event::WorkflowRunChanged { .. } => Topic::Workflows,
             Event::ProjectNotice { .. } => Topic::Project,
+            Event::CommentChanged { .. } => Topic::Comments,
         }
     }
 }
@@ -390,6 +413,9 @@ pub struct Subscription {
 }
 
 /// What a subscriber gets next.
+// An event is a few short strings and ids, and every delivery is one: boxing it would cost an allocation per event for
+// every consumer, to save space in the rare `Resync`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Delivery {
     Event(Published),
@@ -465,19 +491,27 @@ impl Service {
             Topic::Scans | Topic::Fuzzer | Topic::AiScan | Topic::Workflows => Perm::RunsRead,
             Topic::Exchanges | Topic::Websockets | Topic::Streams => Perm::HistoryRead,
             Topic::Project => Perm::Info,
+            Topic::Comments => Perm::CommentsRead,
         }
     }
 
     /// What `actor` may see of a published event, as JSON (`seq`, `topic`, `type` and the event's fields), or
     /// `None` when the event must not reach them. The single place for these rules (ADR-0018):
     /// - a topic the actor may not read is dropped;
-    /// - for an agent, an event about a request target (`ExchangeRecorded`, `FindingChanged`, `WsMessageRecorded`, `StreamChanged`) is dropped when the
-    ///   target is out of scope, or when its scope could not be determined;
+    /// - for an agent, an event about a request target (`ExchangeRecorded`, `FindingChanged`, `WsMessageRecorded`,
+    ///   `StreamChanged`, `CommentChanged`) is dropped when the target is out of scope, or when its scope could not be
+    ///   determined;
+    /// - a comment event whose comment is for the working roles only (`audience: working`) never reaches a viewer;
     /// - for an agent, strings pass through the redactor when the ROE asks for it (`json_for`), so a host
     ///   containing a secret is replaced by a placeholder. Humans see events as published;
     /// - for an agent or plugin, an event of a run someone else started (scan tasks, fuzzer attacks) is dropped.
     pub fn event_for(&self, actor: &Actor, p: &Published) -> Option<Value> {
         if !self.may_read_topic(actor, p.topic) {
+            return None;
+        }
+        if matches!(&p.event, Event::CommentChanged { audience, .. } if audience != "all")
+            && !self.sees_working_comments(actor)
+        {
             return None;
         }
         if actor.kind != ActorKind::Human {
@@ -490,6 +524,7 @@ impl Service {
                     | Event::FindingChanged { .. }
                     | Event::WsMessageRecorded { .. }
                     | Event::StreamChanged { .. }
+                    | Event::CommentChanged { .. }
             );
             match &p.scope {
                 Some(t) if self.policy.scope_check(t).is_err() => return None,

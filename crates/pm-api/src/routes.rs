@@ -22,7 +22,8 @@ use pm_service::api_types::{
 use pm_service::pm_ai::View;
 use pm_service::pm_store::HistoryFilter;
 use pm_service::{
-    AuthzCheckRequest, DeliveriesQuery, FindingUpdate, IntegrationEnabledBody, IntegrationInput, ModelFilter,
+    AuthzCheckRequest, CommentCheckRequest, CommentCountsQuery, CommentDeleteQuery, CommentEdit, CommentsQuery,
+    DeliveriesQuery, FindingUpdate, IntegrationEnabledBody, IntegrationInput, ModelFilter, NewCommentRequest,
     NewFinding, ProofRequest, ReplayRequest, SendFindingBody, ServiceError, TrustConfirmRequest,
 };
 use serde::Deserialize;
@@ -63,6 +64,14 @@ use pm_service::access::Role;
 pub enum ApiError {
     Service(ServiceError),
     Assistant(pm_assistant::AssistantError),
+    /// An account-side refusal with its own code (a sign-in that is not recent enough).
+    Auth(crate::auth_api::AuthError),
+}
+
+impl From<crate::auth_api::AuthError> for ApiError {
+    fn from(e: crate::auth_api::AuthError) -> Self {
+        Self::Auth(e)
+    }
 }
 
 impl From<ServiceError> for ApiError {
@@ -84,6 +93,8 @@ fn service_status(e: &ServiceError) -> StatusCode {
     match e {
         ServiceError::NotFound(_) => StatusCode::NOT_FOUND,
         ServiceError::Invalid(_) => StatusCode::BAD_REQUEST,
+        ServiceError::Unprocessable { code: "comment_rate", .. } => StatusCode::TOO_MANY_REQUESTS,
+        ServiceError::Unprocessable { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         ServiceError::Forbidden(_) => StatusCode::FORBIDDEN,
         ServiceError::Approval(_) | ServiceError::ApprovalMismatch(_) => StatusCode::CONFLICT,
         ServiceError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
@@ -95,17 +106,33 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         use pm_assistant::AssistantError as A;
         let (status, msg) = match &self {
+            Self::Auth(_) => return self.into_auth_response(),
             Self::Service(e) => (service_status(e), e.to_string()),
             Self::Assistant(e @ A::Refused(_)) => (StatusCode::FORBIDDEN, e.to_string()),
             Self::Assistant(e @ A::Setup(_)) => (StatusCode::BAD_REQUEST, e.to_string()),
             Self::Assistant(e) => (StatusCode::BAD_GATEWAY, e.to_string()),
         };
-        let body = if status == StatusCode::INSUFFICIENT_STORAGE {
-            json!({ "error": msg, "code": "storage_quota" })
-        } else {
-            json!({ "error": msg })
+        let body = match &self {
+            _ if status == StatusCode::INSUFFICIENT_STORAGE => json!({ "error": msg, "code": "storage_quota" }),
+            Self::Service(ServiceError::Unprocessable { code, preview, .. }) => {
+                let mut b = json!({ "error": msg, "code": code });
+                if let Some(p) = preview {
+                    b["preview"] = json!(p);
+                }
+                b
+            }
+            _ => json!({ "error": msg }),
         };
         (status, Json(body)).into_response()
+    }
+}
+
+impl ApiError {
+    fn into_auth_response(self) -> Response {
+        match self {
+            Self::Auth(e) => e.into_response(),
+            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
     }
 }
 
@@ -225,6 +252,11 @@ pub fn project_api() -> Router<AppState> {
         .route("/collaborator/probes", get(collaborator_probes))
         .route("/organizer", get(organizer_list).post(organizer_add))
         .route("/organizer/{id}", axum::routing::patch(organizer_update).delete(organizer_delete))
+        .route("/comments", get(comments_list).post(comment_add))
+        .route("/comments/counts", get(comment_counts))
+        .route("/comments/check", post(comment_check))
+        .route("/comments/{id}", axum::routing::patch(comment_edit).delete(comment_delete))
+        .route("/comments/{id}/history", get(comment_history))
         .route("/engage/comments", post(engage_comments))
         .route("/engage/scripts", post(engage_scripts))
         .route("/engage/js-endpoints", post(engage_js_endpoints))
@@ -1031,6 +1063,48 @@ async fn organizer_update(
 async fn organizer_delete(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
     p.service.organizer_delete(&me.actor, id)?;
     ok(json!({ "deleted": id }))
+}
+
+async fn comments_list(p: ProjectCtx, me: Me, Query(q): Query<CommentsQuery>) -> ApiResult {
+    ok(p.service.comment_list(&me.actor, &q)?)
+}
+
+async fn comment_counts(p: ProjectCtx, me: Me, Query(q): Query<CommentCountsQuery>) -> ApiResult {
+    ok(p.service.comment_counts(&me.actor, &q)?)
+}
+
+async fn comment_add(p: ProjectCtx, me: Me, Json(b): Json<NewCommentRequest>) -> ApiResult {
+    ok(p.service.comment_add(&me.actor, &b)?)
+}
+
+async fn comment_check(p: ProjectCtx, me: Me, Json(b): Json<CommentCheckRequest>) -> ApiResult {
+    ok(p.service.comment_check(&me.actor, &b)?)
+}
+
+async fn comment_edit(p: ProjectCtx, me: Me, Path(id): Path<i64>, Json(b): Json<CommentEdit>) -> ApiResult {
+    ok(p.service.comment_edit(&me.actor, id, &b)?)
+}
+
+/// A purge needs a recent sign-in on a project server (it destroys text for good); a plain delete does not.
+async fn comment_delete(
+    State(st): State<AppState>,
+    p: ProjectCtx,
+    me: Me,
+    Path(id): Path<i64>,
+    Query(q): Query<CommentDeleteQuery>,
+) -> ApiResult {
+    if q.purge
+        && let Some(sm) = st.server.clone()
+        && let Some(auth) = me.auth.as_deref()
+    {
+        crate::auth_api::fresh(&sm, auth)?;
+    }
+    p.service.comment_delete(&me.actor, id, q.purge)?;
+    ok(json!({ "deleted": id, "purged": q.purge }))
+}
+
+async fn comment_history(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
+    ok(p.service.comment_history(&me.actor, id)?)
 }
 
 async fn collaborator_payloads(p: ProjectCtx, Query(q): Query<CollabQuery>) -> ApiResult {

@@ -370,6 +370,7 @@ A member has one role on the project. The whole table is `docs/access.md`; the e
 | Read history, findings, reports, model, coverage | yes | yes | yes, **with secrets replaced by placeholders**, as agents see them |
 | Send traffic (replay, fuzz, scan, crawl, workflows, proofs) through the gate | yes | yes | no |
 | Write findings, hypotheses, notes, identities, workflows, schedules, checks | yes | yes | no |
+| Comment on what they can read (see "Comments") | yes | yes | yes, always for everyone, 20 an hour |
 | Decide approvals | any | only what their own tokens (or they) asked; with `approvals.testers_decide_team: true` also other testers' tokens | none |
 | ROE, scope, network, listeners, integrations, model keys and settings, trust, updates | yes | no | no |
 | Members and roles, other people's tokens | yes | no | no |
@@ -395,6 +396,42 @@ A member has one role on the project. The whole table is `docs/access.md`; the e
   account and token, and the session and address last seen for that actor.
 - **The web UI** hides what a viewer cannot do (sidebar entries and buttons) and reads its role again when the event stream says it changed (or the tab is shown again), so a
   promotion shows without signing in again; the server is the authority.
+
+## Comments
+
+ADR-0025 step 1. A thread of plain-text comments on an **exchange**, a **finding** or a **passive-scan lead** (the Issues page's leads, named by their `issue_key`), for the
+people on the project and the agents they run. It is a better notebook than the single `notes` string, and it is how a viewer asks "is this fixed?" without leaving the product.
+(The web UI for it comes with ADR-0025 step 4; the API and the agent tools are there now.)
+
+| | owner | tester | viewer | agent token |
+| --- | --- | --- | --- | --- |
+| Read the thread | everything | everything | **only comments for everyone**, secrets replaced by placeholders | everything in scope, wrapped as untrusted content |
+| Add a comment | internal by default, or for everyone | internal by default, or for everyone | always for everyone, 4 KiB, 20 an hour | always internal, 2 KiB, 30 an hour per token |
+| Edit | their own | their own | their own | never |
+| Delete | any (a tombstone) | their own | their own | never |
+| Purge the text for good | yes (fresh sign-in) | no | no | no |
+
+- **Audience.** `working` (owners, testers and agents) or `all` (viewers too). A comment is internal unless its author shares it; changing the audience is an edit with a revision, and
+  narrowing hides the comment from viewers at once. A viewer is never sent an internal comment: not in a list, a count, a history or the event stream.
+- **A secret never reaches a viewer or an agent, in two places.** A comment for everyone goes through the project's comment redactor when it is written: if it holds what looks like a token,
+  cookie, key or password the request is refused with `422 secret_in_shared_comment` and the **redacted text as a `preview`**; send it again with `"accept_redacted": true` to store the redacted text, or keep it
+  internal. The same check runs when an internal comment is shared or a shared one is edited (`POST /comments/check` tells you first and stores nothing). And every comment is redacted again when it is read
+  for a viewer (always) or an agent (when the rules of engagement ask), with that reader's own placeholders. Placeholders are never expanded: `{{secret:..}}` in a comment is text. The check is the same
+  pattern redactor as everywhere (threat model F-6): it is not a promise, and a secret it does not recognise (a header in the middle of a sentence, say) stays; an owner can purge a comment.
+- **Limits.** 8 KiB a comment, 200 live comments per target and 20,000 per project (`422 comment_limit`), at most 100 revisions of one comment; 20 comments an hour per viewer and 30 per agent token (`429 comment_rate`).
+- **Edit, delete, purge.** Only the author edits (a new revision; the author and the owners read the history with `GET /comments/{id}/history`). The author or an owner deletes to a **tombstone**: the text is
+  hidden from everyone and the revisions stay for the owners. `DELETE /comments/{id}?purge=true` (an owner, a person, a recent sign-in) blanks the text of every revision and keeps who wrote what and when,
+  for the day a real secret was posted. Nobody rewrites another person's words.
+- **Mentions.** `@handle` names a member (an owner or tester; a viewer only in a comment for everyone); the handles are in the event and in the comment's `mentions`. An unknown handle is text.
+- **Routes** (also under `/projects/{id}/…`): `GET /comments?kind=exchange|finding&id=N` or `?kind=issue&issue_key=…`, `GET /comments/counts?kind=…&ids=…` (at most 500; ids, or issue keys for leads),
+  `POST /comments`, `POST /comments/check`, `PATCH /comments/{id}`, `DELETE /comments/{id}[?purge=true]`, `GET /comments/{id}/history`. A viewer token may read and add comments (as an agent: internal, limited)
+  and nothing else; a capture token has none of these.
+- **Events.** The `comments` topic (`CommentChanged`: id, target, `added | edited | deleted | purged | audience_changed`, author handle and kind, audience, mentioned handles; never the text) goes to owners, testers
+  and agents in scope, and to viewers only for comments for everyone.
+- **Audit and export.** `comment_added`, `comment_edited`, `comment_audience_changed`, `comment_deleted` and `comment_purged` name the account, session or token and the target, with the **byte length** and
+  never the text (not even a hash). An export without secrets replaces every comment's text with a marker and drops the revisions (who wrote what, when and for whom stays, so counts survive); an export with
+  secrets keeps it all. Importing a file keeps the comments with the accounts cleared: authors become `alice (imported)`, nobody is notified.
+- **Single-user mode** keeps comments as notes on an exchange, finding or lead, for you and your agents (an agent's comment is how it leaves a reasoned note on a finding); there are no viewers, so the audience means nothing.
 
 ## The web UI
 

@@ -9,11 +9,11 @@ use std::collections::BTreeSet;
 use pm_service::api_types::ProtobufDecodeRequest;
 use pm_service::mcp_args::{
     ApprovalStatusArgs, AttackPathListArgs, AuthzResultsArgs, CollaboratorInteractionsArgs, CollaboratorPayloadArgs,
-    CompareExchangesArgs, CoverageArgs, CsrfPocArgs, CurlParseArgs, ExchangeGetArgs, ExchangeIdArgs, ExchangeRefArgs,
-    FindingIdArgs, FindingListArgs, HypothesisListArgs, IdentityCaptureArgs, IdentityNameArgs, IssueLibraryArgs,
-    MemoryListArgs, MemorySaveArgs, ModelChangesArgs, NoArgs, OrganizerAddArgs, OrganizerListArgs, OrganizerUpdateArgs,
-    ProofGetArgs, ReconDnsArgs, ReconWaybackArgs, SiteMapArgs, SkillGetArgs, StreamGetArgs, TaskIdArgs,
-    TrafficTriageArgs, WorkflowRefArgs, WsMessagesArgs,
+    CommentAddArgs, CommentListArgs, CompareExchangesArgs, CoverageArgs, CsrfPocArgs, CurlParseArgs, ExchangeGetArgs,
+    ExchangeIdArgs, ExchangeRefArgs, FindingIdArgs, FindingListArgs, HypothesisListArgs, IdentityCaptureArgs,
+    IdentityNameArgs, IssueLibraryArgs, MemoryListArgs, MemorySaveArgs, ModelChangesArgs, NoArgs, OrganizerAddArgs,
+    OrganizerListArgs, OrganizerUpdateArgs, ProofGetArgs, ReconDnsArgs, ReconWaybackArgs, SiteMapArgs, SkillGetArgs,
+    StreamGetArgs, TaskIdArgs, TrafficTriageArgs, WorkflowRefArgs, WsMessagesArgs,
 };
 use pm_service::pm_store::{HistoryFilter, StreamFilter};
 use pm_service::{
@@ -112,6 +112,8 @@ fn tool_types() -> Vec<(&'static str, Value)> {
         ("organizer_add", generated::<OrganizerAddArgs>()),
         ("organizer_list", generated::<OrganizerListArgs>()),
         ("organizer_update", generated::<OrganizerUpdateArgs>()),
+        ("comment_list", generated::<CommentListArgs>()),
+        ("comment_add", generated::<CommentAddArgs>()),
         ("engage_csrf_poc", generated::<CsrfPocArgs>()),
         ("engage_clickjacking", generated::<ExchangeRefArgs>()),
         ("plugin_list", generated::<NoArgs>()),
@@ -183,7 +185,7 @@ fn generated_input_schemas_list_the_same_fields_as_the_rust_types() {
 #[test]
 fn no_tool_input_schema_needs_ref_resolution() {
     let tools = pm_mcp::tool_definitions();
-    assert_eq!(tools.len(), 88);
+    assert_eq!(tools.len(), 90);
     for t in &tools {
         if let Some(key) = contains_ref(&t["inputSchema"]) {
             panic!("{}: inputSchema contains `{key}`; subschemas must be inlined", t["name"]);
@@ -275,6 +277,8 @@ fn arguments_the_hand_written_schemas_required_are_still_required() {
         ("engage_references", &["exchange_id"]),
         ("organizer_add", &["exchange_id"]),
         ("organizer_update", &["id"]),
+        ("comment_list", &["kind"]),
+        ("comment_add", &["kind", "body"]),
         ("engage_csrf_poc", &["exchange_id"]),
         ("engage_clickjacking", &["exchange_id"]),
         ("plugin_check", &["plugin", "exchange_id"]),

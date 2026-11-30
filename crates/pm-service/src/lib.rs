@@ -21,6 +21,7 @@ pub mod capture_sync;
 mod changes;
 mod ci;
 mod collaborator;
+mod comments;
 mod crawl;
 mod custom_checks;
 mod devices;
@@ -103,6 +104,10 @@ pub use browser::{BrowserOpenRequest, BrowserOpened, ProxyInfo};
 pub use changes::{ModelChanges, OpChange, OpShape, RetestItem, SnapshotInfo};
 pub use ci::{CiOptions, CiRun};
 pub use collaborator::{CollaboratorInteraction, CollaboratorPayload, CollaboratorProbe, CollaboratorStatus};
+pub use comments::{
+    CommentCheck, CommentCheckRequest, CommentCounts, CommentCountsQuery, CommentDeleteQuery, CommentEdit,
+    CommentRevisionView, CommentView, CommentsQuery, Member, MemberDirectory, NewCommentRequest, issue_key_of,
+};
 pub use crawl::{CrawlRequest, CrawlResult};
 pub use custom_checks::{CustomFinding, CustomScanRequest, CustomScanResult, SavedCustomCheck};
 pub use discover::{DiscoverRequest, DiscoverResult, Found};
@@ -213,6 +218,10 @@ pub enum ServiceError {
     ApprovalMismatch(String),
     #[error("{0}")]
     Invalid(String),
+    /// A well-formed request the project's rules refuse (a limit, a secret in a shared comment): the API answers `422`
+    /// (`429` for `comment_rate`) with this `code`, and with `preview` when there is a safe text to show.
+    #[error("{message}")]
+    Unprocessable { code: &'static str, message: String, preview: Option<String> },
     /// The principal's role does not allow this (server mode; single-user mode reports the same refusal as
     /// `Invalid`, as it always has).
     #[error("access denied: {0}")]
@@ -317,6 +326,8 @@ pub struct Service {
     runtime: parking_lot::Mutex<Option<std::sync::Arc<runtime::RuntimeInner>>>,
     /// Set by the first [`Service::shutdown`]; later calls return at once.
     closed: std::sync::atomic::AtomicBool,
+    /// Comments (ADR-0025): the member directory, rate windows and the scanner leads seen (`comments.rs`).
+    comments: comments::CommentState,
     /// Capture upload (ADR-0023 step 7): the rate buckets per uploader.
     capture: capture::CaptureState,
     /// The folder `capture.json` is in, once the background capture sync was started with one (for the Setup page).
@@ -560,6 +571,7 @@ impl Service {
             access: parking_lot::RwLock::default(),
             project_id,
             key_hosts_mem: parking_lot::Mutex::default(),
+            comments: comments::CommentState::default(),
         };
         svc.load_scan_tasks();
         Ok(svc)

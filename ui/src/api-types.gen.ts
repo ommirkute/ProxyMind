@@ -840,6 +840,114 @@ export interface CollaboratorStatus {
   smtp: string | null;
 }
 
+/** What `POST /comments/check` found; nothing is stored. */
+export interface CommentCheck {
+  /**
+   * Whether the text holds what looks like a secret (a token, cookie, key or password): a comment for everyone with
+   * this text would be refused.
+   */
+  holds_secret: boolean;
+  /** The text with the secrets replaced by placeholders (empty when there is none). */
+  redacted: string;
+}
+
+/** Body of `POST /comments/check`. */
+export interface CommentCheckRequest {
+  /** The text to check, as it would be sent in a comment for everyone. */
+  body?: string;
+}
+
+/** Live comments per target, as one reader may see them. */
+export interface CommentCounts {
+  /** Target id (or issue key) to its number of live comments; a target with none is absent. */
+  counts: { [key: string]: number };
+  kind: string;
+}
+
+/** Query of `GET /comments/counts`. */
+export interface CommentCountsQuery {
+  /** Comma-separated ids (for `exchange` and `finding`) or issue keys (for `issue`): at most 500. */
+  ids?: string;
+  /** `exchange`, `finding` or `issue`. */
+  kind?: "exchange" | "finding" | "issue";
+}
+
+/** Query of `DELETE /comments/{id}`. */
+export interface CommentDeleteQuery {
+  /**
+   * An owner's purge: blank the text of every revision (for the day a real secret was posted). Needs a fresh sign-in
+   * on a project server.
+   */
+  purge?: boolean;
+}
+
+/** Body of `PATCH /comments/{id}`; unset fields stay as they are. */
+export interface CommentEdit {
+  /** As for a new comment: store the redacted text instead of refusing. */
+  accept_redacted?: boolean;
+  /** The new audience: `working` or `all`. Widening runs the secret check again. */
+  audience?: "working" | "all";
+  /** The new text (replaces the old; a revision is kept). */
+  body?: string | null;
+}
+
+/** One text a comment had. */
+export interface CommentRevisionView {
+  /** Who wrote this revision. */
+  actor: string;
+  audience: string;
+  /** As this reader may see it (see [`CommentView::body`]); empty once purged. */
+  body: string;
+  revision: number;
+  ts_ms: number;
+}
+
+/** A comment as one reader may see it. */
+export interface CommentView {
+  /** `working` or `all`. */
+  audience: string;
+  /** The author's handle; for an agent, its token's name. */
+  author: string;
+  /** `human` or `agent` (the UI shows an agent badge). */
+  author_kind: string;
+  /** The author's role when they wrote it. */
+  author_role: string;
+  /**
+   * The text as this reader may see it: secrets replaced by placeholders for a viewer (and for an agent when the
+   * rules ask), wrapped as untrusted content for an agent. Empty for a deleted comment. Plain text: show it as text.
+   */
+  body: string;
+  created_ms: number;
+  /** Deleted: only a tombstone is left, with no text. */
+  deleted: boolean;
+  deleted_by: string | null;
+  deleted_ms: number | null;
+  /** When it was last edited (the UI shows "edited"). */
+  edited_ms: number | null;
+  id: number;
+  /** The lead's key (empty for an exchange or finding). */
+  issue_key: string;
+  /** The handles the comment names. */
+  mentions: string[];
+  /** Whether the reader is the author. */
+  mine: boolean;
+  revision: number;
+  /** The exchange's or finding's id; 0 for an issue. */
+  target_id: number;
+  /** `exchange`, `finding` or `issue`. */
+  target_kind: string;
+}
+
+/** Query of `GET /comments`. */
+export interface CommentsQuery {
+  /** The exchange's or finding's id (for `kind` `exchange` or `finding`). */
+  id?: number | null;
+  /** The lead's `issue_key`, as `GET /scan/issues` lists it (for `kind` `issue`). */
+  issue_key?: string | null;
+  /** What the thread is on: `exchange`, `finding` or `issue` (a passive-scan lead). */
+  kind?: "exchange" | "finding" | "issue";
+}
+
 /** Body of `POST /tools/compare`. */
 export interface CompareBody {
   /** First exchange id. */
@@ -2880,6 +2988,28 @@ export interface NewAttackPath {
   title: string;
 }
 
+/** Body of `POST /comments`. */
+export interface NewCommentRequest {
+  /**
+   * For a comment for everyone that holds what looks like a secret: store the redacted text instead of refusing
+   * (`422 secret_in_shared_comment`).
+   */
+  accept_redacted?: boolean;
+  /**
+   * Who may read it: `working` (owners, testers and agents) or `all` (viewers too). Default: `working` for an owner
+   * or tester, `all` for a viewer; an agent's is always `working`.
+   */
+  audience?: "working" | "all";
+  /** The text, as plain text: at most 8192 bytes (a viewer 4096, an agent 2048). */
+  body?: string;
+  /** The exchange's or finding's id (for `kind` `exchange` or `finding`). */
+  id?: number | null;
+  /** The lead's `issue_key` (for `kind` `issue`). */
+  issue_key?: string | null;
+  /** What the comment is on: `exchange`, `finding` or `issue` (a passive-scan lead). */
+  kind?: "exchange" | "finding" | "issue";
+}
+
 export interface NewFinding {
   /** What is wrong, impact, and how to reproduce. */
   description: string;
@@ -4265,6 +4395,11 @@ export interface ScanIssue {
   evidence: string;
   /** First few exchanges showing it. */
   exchange_ids: number[];
+  /**
+   * The lead's key: the first 16 hex characters of blake3 over `check | origin | path`. The same lead has the same
+   * key after a re-scan, so it names the thread of comments on it (`kind: "issue"`, ADR-0025).
+   */
+  issue_key: string;
   /** scheme://host[:port] */
   origin: string;
   /** Path template, or "*" for host-wide issues such as missing headers. */

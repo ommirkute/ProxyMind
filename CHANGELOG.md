@@ -7,6 +7,15 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Comments on exchanges, findings and scanner leads** (ADR-0025 step 1; roadmap 3.4). A flat plain-text thread per target, for people and agents: owners and testers write internal comments
+  (shared per comment), **viewers may now comment** on what they can read (always for everyone, 4 KiB, 20 an hour), agents add internal notes (`comment_list` and `comment_add` MCP tools, 2 KiB, 30 an
+  hour, wrapped as untrusted content when read). A comment for everyone that holds a secret is refused with `422 secret_in_shared_comment` and a redacted preview (`accept_redacted` stores the redacted
+  text), and every comment is redacted again at read for viewers and agents; placeholders are never expanded. Edits keep revisions, deletes leave tombstones, an owner can purge a comment's text, `@handle`
+  mentions resolve against the members. New `Perm`s `CommentsRead`, `CommentsWrite`, `CommentsModerate`; seven routes (`GET/POST /comments`, `/comments/counts`, `/comments/check`, `PATCH/DELETE
+  /comments/{id}`, `/comments/{id}/history`); the `comments` event topic (ids, handles and state words, filtered by role, audience and scope); `ScanIssue.issue_key`; audit records with the byte length and
+  never the text. An export without secrets replaces comment text with a marker and drops revisions; an import clears authors. Store migration 31 (`comments`, append-only `comment_revisions`). The web UI
+  for comments is ADR-0025 step 4. A viewer token may now `POST /comments`.
+
 - **Security review of the project server** (ADR-0023 step 9; `docs/security-review-3.3.md`). Fixes: an abandoned request no longer leaks a project slot (F-30), a stalled request
   body no longer holds a request slot (F-31, `request_body_idle`), request-changing match-and-replace rules and session rule values are no longer written into the audit chain
   and are hidden (and the rules switched off) in an export without secrets (F-32), the import has a time limit (F-33), and `/exchanges`, HAR export, audit verify, the evidence

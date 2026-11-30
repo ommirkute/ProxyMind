@@ -39,6 +39,9 @@ pub struct ScanIssue {
     pub count: usize,
     /// First few exchanges showing it.
     pub exchange_ids: Vec<i64>,
+    /// The lead's key: the first 16 hex characters of blake3 over `check | origin | path`. The same lead has the same
+    /// key after a re-scan, so it names the thread of comments on it (`kind: "issue"`, ADR-0025).
+    pub issue_key: String,
 }
 
 fn severity(s: &str) -> Option<Severity> {
@@ -123,6 +126,7 @@ impl Service {
                         evidence: i.evidence.clone(),
                         count: 0,
                         exchange_ids: Vec::new(),
+                        issue_key: String::new(),
                     },
                 );
                 g.count += 1;
@@ -148,6 +152,7 @@ impl Service {
                             evidence: e.to_string(),
                             count: 1,
                             exchange_ids: vec![],
+                            issue_key: String::new(),
                         },
                     );
                     continue;
@@ -167,6 +172,7 @@ impl Service {
                         evidence: i.evidence.clone(),
                         count: 0,
                         exchange_ids: Vec::new(),
+                        issue_key: String::new(),
                     },
                 );
                 g.count += 1;
@@ -176,6 +182,10 @@ impl Service {
             }
         }
         let mut out: Vec<ScanIssue> = groups.into_values().collect();
+        for i in &mut out {
+            i.issue_key = crate::comments::issue_key_of(&i.check, &i.origin, &i.path);
+        }
+        self.note_issue_leads(&out);
         out.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.check.cmp(&b.check)).then(a.origin.cmp(&b.origin)));
         if let Some(r) = self.redactor_for(actor) {
             for i in &mut out {

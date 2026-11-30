@@ -106,6 +106,26 @@ fn a_capture_actor_may_do_one_thing_and_only_it_may() {
     assert_eq!(actor(ActorKind::Capture).id(), "capture:t");
 }
 
+/// ADR-0025: comments are a conversation of people and the agents they run. A plugin, a scanner and a pipeline have no
+/// voice, a capture token none either, an agent reads and adds (the service refuses it edits and deletes), moderation is
+/// an owner's and a person's.
+#[test]
+fn comments_belong_to_people_and_agents_and_moderation_to_owners() {
+    for kind in KINDS {
+        for role in ROLES {
+            let p = Principal::new(actor(kind), role);
+            let voice = matches!(kind, ActorKind::Human | ActorKind::Agent);
+            assert_eq!(p.allows(Perm::CommentsRead), voice, "{kind:?} {role:?}");
+            assert_eq!(p.allows(Perm::CommentsWrite), voice, "{kind:?} {role:?}");
+            let moderates = kind == ActorKind::Human && role == Role::Owner;
+            assert_eq!(p.allows(Perm::CommentsModerate), moderates, "{kind:?} {role:?}");
+        }
+    }
+    assert!(Principal::new(actor(ActorKind::Human), Role::Viewer).is_person());
+    assert!(Principal::new(actor(ActorKind::Agent), Role::Tester).is_agent());
+    assert!(!Principal::new(actor(ActorKind::Agent), Role::Tester).is_person());
+}
+
 #[test]
 fn single_user_mode_maps_actors_to_roles() {
     for kind in KINDS {
@@ -150,7 +170,10 @@ fn roles_narrow_and_never_widen() {
             "ModelRead",
             "RunsRead",
             "RoeRead",
-            "Info"
+            "Info",
+            // ADR-0025: a viewer may comment on what they can read (and read the comments for everyone).
+            "CommentsRead",
+            "CommentsWrite"
         ]
     );
     let owner_only: Vec<&str> = owner.iter().copied().filter(|n| !tester.contains(n)).collect();
@@ -175,6 +198,7 @@ fn roles_narrow_and_never_widen() {
             "ProjectDelete",
             "ProjectExport",
             "ProjectSeal",
+            "CommentsModerate",
         ]
     );
 }

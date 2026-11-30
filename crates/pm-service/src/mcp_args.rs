@@ -231,6 +231,36 @@ pub struct ReconWaybackArgs {
     pub limit: Option<usize>,
 }
 
+/// `comment_list`
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommentListArgs {
+    /// What the thread is on: exchange, finding or issue (a passive-scan lead).
+    #[schemars(extend("enum" = ["exchange", "finding", "issue"]))]
+    pub kind: String,
+    /// The exchange's or finding's id (for kind exchange or finding).
+    pub id: Option<i64>,
+    /// The lead's issue_key, as scan_issues lists it (for kind issue).
+    pub issue_key: Option<String>,
+}
+
+/// `comment_add`
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommentAddArgs {
+    /// What the comment is on: exchange, finding or issue (a passive-scan lead).
+    #[schemars(extend("enum" = ["exchange", "finding", "issue"]))]
+    pub kind: String,
+    /// The exchange's or finding's id (for kind exchange or finding).
+    pub id: Option<i64>,
+    /// The lead's issue_key, as scan_issues lists it (for kind issue).
+    pub issue_key: Option<String>,
+    /// Your note, as plain text (at most 2048 bytes). It is internal: owners and testers read it, labelled as an agent's;
+    /// a person may share it. It changes no verdict or status.
+    #[schemars(length(max = 2048))]
+    pub body: String,
+}
+
 /// `organizer_add`
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
