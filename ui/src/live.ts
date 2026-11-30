@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Counters } from "./api";
+import { apiUrl, type Counters } from "./api";
 
 /**
  * The UI's one server-event connection (ADR-0018). `connectLive` opens a single EventSource for every topic the
@@ -71,7 +71,7 @@ function dispatch(e: LiveEvent) {
  * counts as a resync, since events published while it was down are not replayed.
  */
 export function connectLive(onCounters: (c: Counters) => void, onState: (up: boolean) => void): () => void {
-  const es = new EventSource("/api/v1/events?topics=counters,all");
+  const es = new EventSource(apiUrl("/events?topics=counters,all"));
   let opened = false;
   es.addEventListener("counters", (e) => onCounters(JSON.parse((e as MessageEvent).data)));
   for (const topic of TOPICS) {

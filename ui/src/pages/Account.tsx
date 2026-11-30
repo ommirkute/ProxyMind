@@ -459,8 +459,10 @@ function RecoveryLink({ created, onHide }: { created: EnrolmentLinkCreated; onHi
 }
 
 /** The project's members and their roles (owners). The server refuses to demote or remove the last owner. */
-function Members({ selfId }: { selfId: string }) {
-  const list = useLoad(() => api.get<MemberView[]>("/auth/members"), []);
+export function Members({ selfId, project, title = "Members" }: { selfId: string; project?: string; title?: string }) {
+  // The project's members: the selected project's, or the one named (the Projects page lists any project the person owns).
+  const at = (tail: string) => (project ? `/projects/${encodeURIComponent(project)}/auth/members${tail}` : `/auth/members${tail}`);
+  const list = useLoad(() => api.get<MemberView[]>(at("")), [project]);
   const auth = useAuth();
   const { busy, error, run } = useAction();
   const [link, setLink] = useState<EnrolmentLinkCreated | null>(null);
@@ -472,7 +474,7 @@ function Members({ selfId }: { selfId: string }) {
   const setRole = (m: MemberView, role: RoleName) =>
     void run(async () => {
       if (role === m.role) return;
-      await api.put<OkResponse>(`/auth/members/${encodeURIComponent(m.user_id)}`, { role });
+      await api.put<OkResponse>(at(`/${encodeURIComponent(m.user_id)}`), { role });
       toast(`${m.username} is now ${role}`);
       list.reload();
       // Changing your own role changes what this page may show.
@@ -481,12 +483,12 @@ function Members({ selfId }: { selfId: string }) {
   const remove = (m: MemberView) =>
     void run(async () => {
       if (!window.confirm(`Remove ${m.username} from the project? Their sessions end and their tokens stop working.`)) return;
-      await api.del<OkResponse>(`/auth/members/${encodeURIComponent(m.user_id)}`);
+      await api.del<OkResponse>(at(`/${encodeURIComponent(m.user_id)}`));
       toast(`${m.username} removed`);
       list.reload();
     });
   return (
-    <Panel title="Members">
+    <Panel title={title}>
       <p className="small muted">
         What each role may do is in <code>docs/access.md</code>: owners manage the project, testers send traffic and write
         findings, viewers read the traffic with secrets hidden. A demotion ends the person's sessions at once; a promotion
@@ -627,8 +629,12 @@ function inviteStatus(i: InviteView): { text: string; cls: string } {
   return { text: "active", cls: "ok" };
 }
 
-function Invites() {
-  const list = useLoad(() => api.get<InviteView[]>("/auth/invites"), []);
+export function Invites({ project, title = "Invites" }: { project?: string; title?: string }) {
+  // Invites are for one project: the one named, else the selected project (never the server's default by accident).
+  const auth = useAuth();
+  const target = project ?? auth?.project?.id;
+  const all = useLoad(() => api.get<InviteView[]>("/auth/invites"), []);
+  const list = { ...all, data: (all.data ?? []).filter((i) => !i.project_id || !target || i.project_id === target) };
   const [role, setRole] = useState<RoleName>("tester");
   const [hours, setHours] = useState("72");
   const [created, setCreated] = useState<InviteCreated | null>(null);
@@ -637,12 +643,12 @@ function Invites() {
     e.preventDefault();
     void run(async () => {
       const n = Math.max(1, Math.min(720, Math.round(Number(hours)) || 72));
-      setCreated(await api.post<InviteCreated>("/auth/invites", { role, ttl_hours: n }));
+      setCreated(await api.post<InviteCreated>("/auth/invites", { role, ttl_hours: n, ...(target ? { project_id: target } : {}) }));
       list.reload();
     });
   };
   return (
-    <Panel title="Invites">
+    <Panel title={title}>
       <form onSubmit={create} className="row" style={{ alignItems: "flex-end", marginBottom: 12 }}>
         <div className="field" style={{ margin: 0 }}>
           <label>

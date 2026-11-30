@@ -229,6 +229,9 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
   background: var(--panel); color: var(--text-2); font-size: 12px; max-width: 340px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
 .pill svg { flex: none; color: var(--muted); }
+.project-switch { padding: 0 4px 0 10px; }
+.project-switch select { height: 24px; max-width: 220px; border: 0; background: transparent; color: var(--text); font-size: 12px; font-weight: 600; padding: 0 4px; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .pill .ellipsis-text { overflow: hidden; text-overflow: ellipsis; }
 .topnav .meta { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge {

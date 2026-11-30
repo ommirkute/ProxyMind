@@ -3,14 +3,20 @@
 // component state: never in storage, never in the console.
 import { createContext, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError } from "./api";
-import type { LoginResponse, MeResponse, TotpEnrolmentResponse } from "./api-types.gen";
+import type { LoginResponse, MeResponse, ProjectView, TotpEnrolmentResponse } from "./api-types.gen";
 import { copyText, ErrorBox, useAction } from "./components";
 import { Icon } from "./icons";
 
 // ---- context ---------------------------------------------------------------------------------------------------
 
 export interface AuthCtx {
+  /** The signed-in account. `role` and `project_id` are those of the **selected project** (ADR-0023 step 8), not the server's default (`project` is null on the screen shown to a person with no usable project). */
   me: MeResponse;
+  /** Every project this account is a member of (`GET /projects`), and the one the page shows. */
+  projects: ProjectView[];
+  project: ProjectView | null;
+  /** Opens another project: the address keeps it, the app starts again on it and nothing of the old one stays. */
+  selectProject: (id: string) => void;
   /** Reads `/auth/me` again (after a re-authentication, a password change…). */
   refresh: () => Promise<void>;
   /** Ends this session and shows the sign-in screen. */

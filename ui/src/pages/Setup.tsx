@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, openBrowser, toast } from "../api";
+import { api, apiUrl, openBrowser, toast } from "../api";
 import { Icon } from "../icons";
 import { Empty, ErrorBox, Panel, useAction, useLoad, useNav } from "../components";
 import type { DeviceView, DevicesView, MobileSetup, RecordingSettings } from "../api-types.gen";
@@ -88,7 +88,7 @@ export default function Setup() {
           {info.data?.ca_available ? (
             <>
               <p>
-                <a className="btn primary" href="/api/v1/ca.pem" download="proxymind-ca.pem" data-testid="ca-download">Download CA certificate</a>
+                <a className="btn primary" href={apiUrl("/ca.pem")} download="proxymind-ca.pem" data-testid="ca-download">Download CA certificate</a>
               </p>
               <p className="small">
                 SHA-256 fingerprint (check it matches when you install): <br />

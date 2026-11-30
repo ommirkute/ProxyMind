@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { AttackGraph } from "../AttackGraph";
-import { api, cweUrl, fmtDateTime, toast, type Finding, type FindingProve, type IdentityInfo, type IssueLink, type IntegrationView, type IssueType, type ProofResult, type ReportTemplate, type Retest } from "../api";
+import { api, apiUrl, cweUrl, fmtDateTime, toast, type Finding, type FindingProve, type IdentityInfo, type IssueLink, type IntegrationView, type IssueType, type ProofResult, type ReportTemplate, type Retest } from "../api";
 import { Chip, Empty, ErrorBox, ExchangeLink, Panel, useAction, useLoad, useNav } from "../components";
 
 const SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"];
@@ -23,7 +23,7 @@ export default function Findings() {
             <>
               <span className="small muted">Report:</span>
               {[["md", "Markdown"], ["html", "HTML"], ["json", "JSON"], ["sarif", "SARIF"]].map(([f, label]) => (
-                <a key={f} className="btn" href={`/api/v1/report?format=${f}`} download={`proxymind-report.${f}`} data-testid={`report-${f}`}
+                <a key={f} className="btn" href={apiUrl(`/report?format=${f}`)} download={`proxymind-report.${f}`} data-testid={`report-${f}`}
                   style={{ textDecoration: "none", padding: "6px 10px", border: "1px solid var(--border)", borderRadius: 6 }}>
                   {label}
                 </a>
@@ -345,7 +345,7 @@ function ReportBuilder() {
   if (templated) params.set("template", opts.template);
   if (opts.min) params.set("min_severity", opts.min);
   if (!opts.evidence) params.set("evidence", "false");
-  const href = `/api/v1/report?${params}`;
+  const href = apiUrl(`/report?${params}`);
   const canRender = !templated || formatsFor(opts.template).includes(opts.format === "pdf" ? "html" : opts.format);
 
   return (
@@ -367,7 +367,7 @@ function ReportBuilder() {
         {opts.format === "html" && canRender && (
           <button
             className="btn"
-            onClick={() => api.text(href.replace("/api/v1", "")).then(setPreview).catch((e) => toast(String(e), "bad"))}
+            onClick={() => api.text(`/report?${params}`).then(setPreview).catch((e) => toast(String(e), "bad"))}
             data-testid="report-preview"
           >
             Preview

@@ -42,6 +42,7 @@ import Workflows from "./pages/Workflows";
 import Account, { Admin } from "./pages/Account";
 import Projects from "./pages/Projects";
 import { useAuth } from "./authparts";
+import { ProjectSwitcher } from "./projectparts";
 
 interface Group {
   id: string;
@@ -405,6 +406,7 @@ export default function App() {
               </nav>
             )}
             <div className="topnav-status">
+              {auth && <ProjectSwitcher />}
               {browserOk && (
                 <button
                   className="btn primary sm"
