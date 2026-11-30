@@ -1328,3 +1328,134 @@ async fn teammates_see_uploaded_rows_as_events_and_the_cursor_says_where_a_token
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("app.example.test") && text.contains(ACTOR), "{text}");
 }
+
+// ---- F-35: the wire instance names the machine as well as the project ------------------------------------------------
+
+const EXCHANGE_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+/// `ids` of `tag` rows in a local project: the same local ids and different content in two copies of a project file.
+fn add_rows(svc: &Arc<Service>, tag: &str, ids: std::ops::RangeInclusive<usize>) {
+    for i in ids {
+        let req = format!("GET /{tag}/{i} HTTP/1.1\r\nHost: app.example.test\r\n\r\n").into_bytes();
+        let e = recorded(i, 443, "GET", &format!("/{tag}/{i}"), req, Some(EXCHANGE_OK.to_vec()));
+        svc.store_handle().write(|s| s.insert_exchange(&e)).unwrap();
+    }
+}
+
+/// A copy of the project file (the same project instance id, its own rows) opened by another service.
+fn copy_of(name: &str, project_instance: &str) -> (Arc<Service>, TempDir) {
+    let dir = TempDir::new(name);
+    let svc = open_local(&dir.0.join("copy.pmproj"), LOCAL_ROE);
+    svc.store_handle().write(|s| s.set_setting("capture_instance", project_instance)).unwrap();
+    (svc, dir)
+}
+
+#[cfg(unix)]
+fn mode_of(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_copies_of_one_project_file_on_two_machines_both_upload_fully() {
+    let rig = Rig::start().await;
+    rig.local.use_capture_home(&rig.home.0);
+    add_rows(&rig.local, "a", 1..=5);
+    let a = rig.instance();
+    let (project_instance, machine_a) = a.split_once('_').expect("a home gives the instance a machine id");
+    // The same project file copied to a second machine: same project instance, same local ids, other rows.
+    let home_b = TempDir::new("capture-home-b");
+    let (copy, _dir) = copy_of("capture-local-b", project_instance);
+    copy.use_capture_home(&home_b.0);
+    add_rows(&copy, "b", 1..=5);
+    let b = copy.capture_instance().unwrap();
+    assert_ne!(a, b, "a copy on another machine is another origin");
+    assert!(b.starts_with(&format!("{project_instance}_")) && !b.ends_with(machine_a));
+    // Same token on both machines: every row of both copies is stored.
+    let (oa, ob) = (rig.push().await, copy.capture_push(&rig.cfg, &PushOptions::default()).await.unwrap());
+    assert_eq!((oa.error, oa.stored, oa.duplicates), (None, 5, 0));
+    assert_eq!(
+        (ob.error, ob.stored, ob.duplicates),
+        (None, 5, 0),
+        "the second copy's rows are not taken for duplicates"
+    );
+    assert_eq!(rig.server_exchanges(), 10);
+    // The machine id is made once, 0600, beside capture.json (not in the project file), and is stable.
+    let file = pm_service::capture_sync::machine_id_path(&rig.home.0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), machine_a);
+    #[cfg(unix)]
+    assert_eq!(mode_of(&file), 0o600);
+    assert_eq!(rig.instance(), a);
+    // It names the machine, not the setup: clearing capture.json keeps it.
+    save_config(&rig.home.0, &rig.cfg).unwrap();
+    pm_service::capture_sync::clear_config(&rig.home.0).unwrap();
+    assert_eq!(pm_service::capture_sync::machine_id(&rig.home.0).unwrap(), machine_a);
+    // A damaged file is reported, never silently replaced (the next upload would start a new origin).
+    std::fs::write(&file, "not an id").unwrap();
+    assert!(rig.local.capture_instance().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_machine_id_two_copies_under_one_token_still_collide() {
+    // The control for the test above: an embedded service with no home folder keeps the plain project instance, which
+    // is what every upload used before F-35 was fixed. Two copies then share an origin and the second loses its rows.
+    let rig = Rig::start().await;
+    add_rows(&rig.local, "a", 1..=5);
+    let project_instance = rig.instance();
+    assert!(!project_instance.contains('_'));
+    let (copy, _dir) = copy_of("capture-local-c", &project_instance);
+    add_rows(&copy, "b", 1..=5);
+    assert_eq!(rig.push().await.stored, 5);
+    let o = copy.capture_push(&rig.cfg, &PushOptions::default()).await.unwrap();
+    assert_eq!((o.stored, o.duplicates), (0, 5));
+    assert_eq!(rig.server_exchanges(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_resumed_after_the_upgrade_does_not_duplicate_and_a_second_machine_starts_clean() {
+    let rig = Rig::start().await;
+    // Before the upgrade: uploads went under the plain project instance.
+    add_rows(&rig.local, "u", 1..=5);
+    let legacy = rig.instance();
+    assert!(!legacy.contains('_'));
+    assert_eq!(rig.push().await.stored, 5);
+    let old_row = rig.row_of(CaptureKind::Exchange, 3).expect("handled").expect("stored");
+    // After the upgrade the same project file runs with a home folder. Its cursor is lost (a crash after the server
+    // had answered, a restored backup): it sends from the start, with two new rows at the end.
+    let (again, _dir) = copy_of("capture-local-d", &legacy);
+    add_rows(&again, "u", 1..=5);
+    add_rows(&again, "new", 6..=7);
+    again.use_capture_home(&rig.home.0);
+    let wire = again.capture_instance().unwrap();
+    assert!(wire.starts_with(&format!("{legacy}_")));
+    let o = again.capture_push(&rig.cfg, &PushOptions::default()).await.unwrap();
+    assert_eq!(
+        (o.error, o.stored, o.duplicates),
+        (None, 2, 5),
+        "what was uploaded before is recognised, not sent again"
+    );
+    assert_eq!(rig.server_exchanges(), 7);
+    // The old instance's history moved to the new one (one origin per machine; the old name is gone).
+    let (row, gone) = rig
+        .server
+        .store_handle()
+        .read(|s| {
+            Ok::<_, anyhow::Error>((
+                s.capture_origin(ACTOR, &wire, CaptureKind::Exchange, 3)?,
+                s.capture_origin(ACTOR, &legacy, CaptureKind::Exchange, 3)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((row, gone), (Some(Some(old_row)), None));
+    let marks = rig.server.store_handle().read(|s| s.capture_marks(Some(ACTOR), None)).unwrap();
+    assert!(marks.iter().all(|m| m.instance == wire), "{marks:?}");
+    // A copy of the project file on a second machine, with the same token, finds nothing to claim: it starts clean and
+    // stores everything it has (none of it is taken for one of the first machine's rows).
+    let home_b = TempDir::new("capture-home-e");
+    let (other, _dir2) = copy_of("capture-local-e", &legacy);
+    add_rows(&other, "other", 1..=3);
+    other.use_capture_home(&home_b.0);
+    let o = other.capture_push(&rig.cfg, &PushOptions::default()).await.unwrap();
+    assert_eq!((o.error, o.stored, o.duplicates), (None, 3, 0));
+    assert_eq!(rig.server_exchanges(), 10);
+}

@@ -319,6 +319,16 @@ enum Command {
         /// profile; trusts ProxyMind's CA without installing it)
         #[arg(long)]
         open_browser: bool,
+        /// Seconds a connection may take to send the head of a request (request line and headers), counted from
+        /// when it connects or, on a kept-alive HTTP/1 connection, from the first byte of the next request. Slower
+        /// clients are disconnected. 0 turns the limit off (default 10).
+        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        header_read_timeout: u64,
+        /// Seconds an idle keep-alive connection may stay open, and how long a response may make no progress because
+        /// the client reads nothing; a request being handled and an event stream are never idle. 0 turns the limit
+        /// off (default 60).
+        #[arg(long, default_value_t = 60, value_name = "SECONDS")]
+        idle_timeout: u64,
     },
     /// Run the project server: the web UI and API for several people with accounts, over TLS (ADR-0022; see
     /// docs/server-mode.md). The first start prints a one-time setup URL.
@@ -361,6 +371,16 @@ enum Command {
         /// Speak only HTTP/1.1 to proxy clients (HTTP/2 is offered by default).
         #[arg(long)]
         no_http2: bool,
+        /// Seconds a connection may take to send the head of a request (request line and headers), counted from
+        /// when it connects or, on a kept-alive HTTP/1 connection, from the first byte of the next request. Slower
+        /// clients are disconnected. 0 turns the limit off (default 10).
+        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        header_read_timeout: u64,
+        /// Seconds an idle keep-alive connection may stay open, and how long a response may make no progress because
+        /// the client reads nothing; a request being handled and an event stream are never idle. 0 turns the limit
+        /// off (default 60).
+        #[arg(long, default_value_t = 60, value_name = "SECONDS")]
+        idle_timeout: u64,
         /// Refuse these networks as send destinations, on top of the built-in egress floor (loopback, link-local and
         /// cloud metadata addresses, this server's own addresses) and what the administrator saved in the server
         /// settings. CIDR or single address, repeatable: e.g. the management network, 10.99.0.0/16.
@@ -2209,6 +2229,15 @@ struct ServeArgs {
     egress_deny: Vec<String>,
     egress_upstream_allow: Vec<String>,
     egress_allow: Vec<String>,
+    limits: pm_api::listen::ConnectionLimits,
+}
+
+/// The connection limits from `--header-read-timeout` and `--idle-timeout` (seconds, 0 = off; threat model F-37).
+fn connection_limits(header_read: u64, idle: u64) -> pm_api::listen::ConnectionLimits {
+    pm_api::listen::ConnectionLimits::new(
+        std::time::Duration::from_secs(header_read),
+        std::time::Duration::from_secs(idle),
+    )
 }
 
 /// `proxymind serve --accounts`: the project server (ADR-0022 step 4).
@@ -2388,7 +2417,9 @@ async fn serve_command(cli: &Cli, a: ServeArgs) -> Result<()> {
     let count = accounts.list_projects().map(|l| l.len()).unwrap_or(0);
     eprintln!("ProxyMind server on {} ({how}), {count} project(s)", plan.public_origin);
     let result = tokio::select! {
-        r = pm_api::listen::serve_app(l, pm_api::router(state), tls.map(|t| t.config)) => r.map_err(Into::into),
+        r = pm_api::listen::serve_app_with(l, pm_api::router(state), tls.map(|t| t.config), a.limits) => {
+            r.map_err(Into::into)
+        },
         _ = shutdown_signal() => { eprintln!("\nShutting down"); Ok(()) },
     };
     // Every open project writes its `server_stop` record and its last checkpoint (after its tasks have stopped).
@@ -3026,6 +3057,7 @@ async fn capture_command(cli: &Cli, action: &CaptureAction, project_given: bool)
             let cfg = cs::load_config(&home)?.context("no capture setup: run `proxymind capture set` first")?;
             anyhow::ensure!(cfg.enabled, "the capture sync is switched off (`proxymind capture off --on` to start it)");
             let service = Arc::new(open_service(&cli.project, None)?);
+            service.use_capture_home(&home);
             let opts = cs::PushOptions { max_batches: *max_batches, ..Default::default() };
             let o = service.capture_push(&cfg, &opts).await?;
             if *json {
@@ -3057,6 +3089,7 @@ async fn capture_command(cli: &Cli, action: &CaptureAction, project_given: bool)
         }
         CaptureAction::Status { local, json } => {
             let service = Arc::new(open_service(&cli.project, None)?);
+            service.use_capture_home(&home);
             let s = service.capture_sync_status_in(Some(&home));
             let remote_marks = match (cs::load_config(&home).ok().flatten(), *local) {
                 (Some(cfg), false) => Some(service.capture_check(&cfg).await.map_err(|e| format!("{e:#}"))),
@@ -4074,6 +4107,8 @@ async fn run() -> Result<()> {
             allow_client,
             proxy_allow_client,
             open_browser,
+            header_read_timeout,
+            idle_timeout,
         } => {
             anyhow::ensure!(
                 listen.ip().is_loopback() || *bind_any,
@@ -4110,9 +4145,11 @@ async fn run() -> Result<()> {
                 if listen.ip().is_unspecified() { SocketAddr::from(([127, 0, 0, 1], listen.port())) } else { *listen };
             out!("Open: http://{shown}/auth?token={token}");
             let served = tokio::select! {
-                r = axum::serve(pm_api::listen::FilteredListener::new(l, ui_filter), pm_api::router(state)) => {
-                    r.map_err(anyhow::Error::from)
-                },
+                r = pm_api::listen::serve_listener(
+                    pm_api::listen::FilteredListener::new(l, ui_filter),
+                    pm_api::router(state),
+                    connection_limits(*header_read_timeout, *idle_timeout),
+                ) => r.map_err(anyhow::Error::from),
                 _ = tokio::signal::ctrl_c() => { eprintln!("\nShutting down"); Ok(()) },
             };
             report_shutdown(service_at_exit.shutdown().await);
@@ -4136,6 +4173,8 @@ async fn run() -> Result<()> {
             egress_allow,
             max_open_projects,
             idle_close_minutes,
+            header_read_timeout,
+            idle_timeout,
         } => {
             let args = ServeArgs {
                 project: project_explicit.then(|| cli.project.clone()),
@@ -4156,6 +4195,7 @@ async fn run() -> Result<()> {
                 egress_deny: egress_deny.clone(),
                 egress_upstream_allow: egress_upstream_allow.clone(),
                 egress_allow: egress_allow.clone(),
+                limits: connection_limits(*header_read_timeout, *idle_timeout),
             };
             serve_command(&cli, args).await?;
         }

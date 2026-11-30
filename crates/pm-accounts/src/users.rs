@@ -133,6 +133,23 @@ impl Accounts {
         Ok(role.as_deref() == Some("owner"))
     }
 
+    /// May `actor` grant or change membership of `project`? An owner of the project may. A server administrator who is
+    /// not an owner may only when the project has no active owner (the recovery case): otherwise an administrator could
+    /// add themselves, or an account they control, to any project (F-36, ADR-0023 section 3). The console `set-owner`
+    /// is the server-home authority and does not come through here.
+    pub(crate) fn may_grant_in(conn: &Connection, actor: &User, project: &str) -> Result<()> {
+        if Self::is_project_owner(conn, &actor.id, project)? {
+            return Ok(());
+        }
+        if !actor.server_admin {
+            return Err(AccountError::NotAuthorised);
+        }
+        if Self::owner_count(conn, project)? > 0 {
+            return Err(AccountError::ProjectHasOwner);
+        }
+        Ok(())
+    }
+
     /// May this user sign in with a password alone? Only a viewer-level account, and only when the owner allowed it.
     pub fn user_requires_second_factor(&self, user_id: &str) -> Result<bool> {
         let conn = self.conn();
@@ -315,7 +332,8 @@ impl Accounts {
 
     // ---- invites ---------------------------------------------------------------------------------------------
 
-    /// Creates an invite. `created_by` must be an active server admin or an owner of `project_id`. The token is
+    /// Creates an invite. `created_by` must be an owner of `project_id`, or an active server admin when the project has
+    /// no active owner (F-36; without a project, an admin). The token is
     /// returned once; only its HMAC is stored. `role` applies to `project_id` (no membership is made when it is `None`).
     pub fn create_invite(
         &self,
@@ -329,13 +347,11 @@ impl Accounts {
         }
         self.tx(|tx| {
             let creator = find_user(tx, created_by)?.filter(|u| u.status == UserStatus::Active);
-            let allowed = match (&creator, project_id) {
-                (Some(u), _) if u.server_admin => true,
-                (Some(u), Some(p)) => Self::is_project_owner(tx, &u.id, p)?,
-                _ => false,
-            };
-            if !allowed {
-                return Err(AccountError::NotAuthorised);
+            match (&creator, project_id) {
+                // An invite with no project makes an account with no membership: an administrator's.
+                (Some(u), None) if u.server_admin => {}
+                (Some(u), Some(p)) => Self::may_grant_in(tx, u, p)?,
+                _ => return Err(AccountError::NotAuthorised),
             }
             let now = self.now();
             let id = new_id("i_")?;
@@ -456,7 +472,13 @@ impl Accounts {
             )
             .optional()?
             .ok_or(AccountError::InvalidInvite)?;
-        if !find_user(tx, &creator)?.is_some_and(|u| u.status == UserStatus::Active) {
+        let inviter = find_user(tx, &creator)?.filter(|u| u.status == UserStatus::Active);
+        let Some(inviter) = inviter else { return Err(AccountError::InvalidInvite) };
+        // The inviter must still be allowed to grant this: an administrator's invite into a project that has since
+        // got an owner is void (F-36), and an owner who lost the role cannot have an invite redeemed on their behalf.
+        if let Some(project) = &project
+            && Self::may_grant_in(tx, &inviter, project).is_err()
+        {
             return Err(AccountError::InvalidInvite);
         }
         let user = self.insert_user(tx, acct.username, acct.display_name, false, acct.phc, acct.id)?;
@@ -578,13 +600,7 @@ impl Accounts {
     pub fn set_membership(&self, acting: &str, project_id: &str, user_id: &str, role: Role) -> Result<()> {
         self.tx(|tx| {
             let actor = find_user(tx, acting)?.filter(|u| u.status == UserStatus::Active);
-            let allowed = match &actor {
-                Some(u) => u.server_admin || Self::is_project_owner(tx, &u.id, project_id)?,
-                None => false,
-            };
-            if !allowed {
-                return Err(AccountError::NotAuthorised);
-            }
+            Self::may_grant_in(tx, actor.as_ref().ok_or(AccountError::NotAuthorised)?, project_id)?;
             find_user(tx, user_id)?.ok_or(AccountError::NoSuchUser)?;
             let old: Option<String> = tx
                 .query_row(
@@ -611,17 +627,30 @@ impl Accounts {
         })
     }
 
+    /// Makes the account that just finished setup an owner of the served project. The authority is the setup token
+    /// (server-home authority, like the console's `set-owner` and `reset-owner`), so, unlike [`set_membership`], it is
+    /// allowed when the project already has an owner (after `reset-owner`, the new administrator takes over). Only a
+    /// server administrator can come through it.
+    pub fn grant_setup_owner(&self, user_id: &str, project_id: &str) -> Result<()> {
+        self.tx(|tx| {
+            let user = find_user(tx, user_id)?.filter(|u| u.status == UserStatus::Active && u.server_admin);
+            if user.is_none() {
+                return Err(AccountError::NotAuthorised);
+            }
+            tx.execute(
+                "INSERT INTO memberships (project_id, user_id, role, created_at, created_by) VALUES (?1, ?2, 'owner', ?3, ?4) \
+                 ON CONFLICT(project_id, user_id) DO UPDATE SET role = 'owner'",
+                rusqlite::params![project_id, user_id, self.now(), user_id],
+            )?;
+            self.audit(tx, "role_set", Some(user_id), &format!("user:{user_id}"), None, &format!("{project_id} owner"))
+        })
+    }
+
     /// Removes a membership and ends the user's sessions.
     pub fn remove_membership(&self, acting: &str, project_id: &str, user_id: &str) -> Result<()> {
         self.tx(|tx| {
             let actor = find_user(tx, acting)?.filter(|u| u.status == UserStatus::Active);
-            let allowed = match &actor {
-                Some(u) => u.server_admin || Self::is_project_owner(tx, &u.id, project_id)?,
-                None => false,
-            };
-            if !allowed {
-                return Err(AccountError::NotAuthorised);
-            }
+            Self::may_grant_in(tx, actor.as_ref().ok_or(AccountError::NotAuthorised)?, project_id)?;
             if Self::is_project_owner(tx, user_id, project_id)? && Self::owner_count(tx, project_id)? <= 1 {
                 return Err(AccountError::LastOwner);
             }

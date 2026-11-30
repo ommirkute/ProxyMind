@@ -381,7 +381,12 @@ accounts (it needs a fresh sign-in of the administrator first). Not done: a per-
 The report is `docs/security-review-3.3.md`; findings F-30 to F-37 are in `docs/threat-model.md`. **When you add a project setting (`const X_SETTING`) or a table**, `pm-service/tests/export.rs`
 (`SETTING_DECISIONS`, `TABLE_DECISIONS`) fails until you decide what an export without secrets does with it (scrub it in `export.rs::scrub_secrets` if it can hold a credential). Never audit a
 credential: the chain is never rewritten and travels in exports (see `rules::hide_request_values`). `ProjectHost::get` must stay cancel-safe (the open is a spawned task). Project requests have a body
-idle limit (`HostConfig::request_body_idle`); heavy read handlers go through `routes::blocking`. Import has `RebuildLimits::max_time`. Open: F-34 to F-37, and every acceptance field is `pending owner`.
+idle limit (`HostConfig::request_body_idle`); heavy read handlers go through `routes::blocking`. Import has `RebuildLimits::max_time`. F-34 to F-37 were fixed afterwards (2026-11-30): every listener of `serve` and `ui` runs through `listen::serve_listener` under `ConnectionLimits`
+(head 10 s, idle 60 s; do not go back to `axum::serve`, and keep the response body wrapper `Guarded`, which keeps `Content-Length`, in step with `ConnState`); administrators grant membership only in an
+ownerless project (`Accounts::may_grant_in`; the setup token's `grant_setup_owner` and the console are the exceptions); capture uploads use `Service::capture_instance()` = project instance + `<home>/capture-machine`
+(call `use_capture_home` in any process that pushes; `adopt_legacy_instance` in `pm-store/src/capture.rs` is the upgrade path); an export without secrets also runs `Store::scrub_state_for_export`
+(`pm-store/src/scrub.rs`: `ui:*`, approvals, workflow run variables, callback tokens), and `SETTING_PREFIX_DECISIONS` in `pm-service/tests/export.rs` fails when a new computed settings-key family has no decision.
+Every acceptance field is still `pending owner`.
 Next: the rest of Phase 3 (3.4, 3.6), then the Phase 3 gate once the owner has decided F-1.
 
 ### Comments (ADR-0025 step 1, done 2026-11-30; work package 3.4 in progress)

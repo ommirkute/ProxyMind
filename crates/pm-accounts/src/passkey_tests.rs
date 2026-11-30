@@ -690,11 +690,13 @@ fn an_enrolment_link_can_set_a_new_password_that_leads_to_an_authenticator() {
 fn who_may_issue_an_enrolment_link() {
     let e = env();
     let admin = signed_in(&e, "admin", true);
+    // An administrator invites into a project only while it has no owner (F-36): make the accounts first.
     let owner2 = signed_in(&e, "owen", false);
-    e.acc.set_membership(&admin.user.id, "p", &owner2.user.id, Role::Owner).unwrap();
     let tess = signed_in(&e, "tess", false);
     let vera = signed_in(&e, "vera", false);
-    e.acc.set_membership(&admin.user.id, "p", &vera.user.id, Role::Viewer).unwrap();
+    let owner3 = signed_in(&e, "olga", false);
+    e.acc.set_membership(&admin.user.id, "p", &owner2.user.id, Role::Owner).unwrap();
+    e.acc.set_membership(&owner2.user.id, "p", &vera.user.id, Role::Viewer).unwrap();
     // A project owner may for a tester or viewer of that project ...
     e.acc.create_enrolment_link(&owner2.user.id, &tess.user.id, Some("p")).unwrap();
     e.acc.create_enrolment_link(&owner2.user.id, &vera.user.id, Some("p")).unwrap();
@@ -707,13 +709,12 @@ fn who_may_issue_an_enrolment_link() {
         e.acc.create_enrolment_link(&owner2.user.id, &tess.user.id, None),
         Err(AccountError::NotAuthorised)
     ));
-    e.acc.set_membership(&admin.user.id, "p", &admin.user.id, Role::Owner).unwrap();
+    e.acc.set_membership(&owner2.user.id, "p", &admin.user.id, Role::Owner).unwrap();
     assert!(matches!(
         e.acc.create_enrolment_link(&owner2.user.id, &admin.user.id, Some("p")),
         Err(AccountError::NotAuthorised)
     ));
-    let owner3 = signed_in(&e, "olga", false);
-    e.acc.set_membership(&admin.user.id, "p", &owner3.user.id, Role::Owner).unwrap();
+    e.acc.set_membership(&owner2.user.id, "p", &owner3.user.id, Role::Owner).unwrap();
     assert!(matches!(
         e.acc.create_enrolment_link(&owner2.user.id, &owner3.user.id, Some("p")),
         Err(AccountError::NotAuthorised)

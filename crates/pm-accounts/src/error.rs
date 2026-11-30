@@ -42,6 +42,13 @@ pub enum AccountError {
     LastAdmin,
     #[error("this would leave the project without an owner")]
     LastOwner,
+    /// A server administrator who is not an owner of the project tried to grant membership in a project that has an
+    /// active owner (ADR-0023 section 3: an administrator cannot add themselves to an existing project).
+    #[error(
+        "a server administrator can grant access only to a project that has no active owner; \
+         ask one of the project's owners, or use the server console to set an owner"
+    )]
+    ProjectHasOwner,
     #[error("this account must keep a second factor")]
     SecondFactorRequired,
     #[error("a second factor is already enrolled; remove it first")]

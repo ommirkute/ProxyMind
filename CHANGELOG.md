@@ -16,6 +16,18 @@ version may change project files, APIs and the CLI.
   never the text. An export without secrets replaces comment text with a marker and drops revisions; an import clears authors. Store migration 31 (`comments`, append-only `comment_revisions`). The web UI
   for comments is ADR-0025 step 4. A viewer token may now `POST /comments`.
 
+- **Fixes for the four open findings of the 3.3 review (F-34 to F-37).** F-36: a server administrator who is not an owner of a project can invite into it, and
+  change or remove its members, only while the project has no active owner (the recovery case); otherwise `403 project_has_owner`, and an administrator's invite
+  is void if the project has an owner again when it is redeemed (the console `set-owner` and the setup token stay the server-home authority). F-37: every listener
+  of `serve` and `ui` has connection limits before any sign-in (a request head within 10 s, an idle keep-alive connection at most 60 s, a response that makes no
+  progress for 60 s, a request body that stops for 60 s; HTTP/2 keep-alive pings), new flags `--header-read-timeout` and `--idle-timeout` (seconds, 0 = off);
+  event streams and slow handlers are in flight, never idle. F-35: capture uploads go under the project instance plus a per-machine id kept in
+  `<home>/capture-machine` (0600), so two copies of one project file on two machines both upload fully under one token; the first upload after the upgrade takes
+  over the old instance's history, so nothing is stored twice. F-34: an export without secrets also deletes every `ui:*` setting (Replay drafts), blanks approval
+  parameters, hashes and summaries (a pending or granted approval becomes denied), blanks workflow run variable values and callback tokens, and keeps the audit
+  chain whole (a new test reads it for credentials). New dependencies of `pm-api`: `hyper`, `hyper-util` and `tower-service` (already in the build through axum).
+  Threat-model F-34 to F-37 are closed; acceptance fields are unchanged.
+
 - **Security review of the project server** (ADR-0023 step 9; `docs/security-review-3.3.md`). Fixes: an abandoned request no longer leaks a project slot (F-30), a stalled request
   body no longer holds a request slot (F-31, `request_body_idle`), request-changing match-and-replace rules and session rule values are no longer written into the audit chain
   and are hidden (and the rules switched off) in an export without secrets (F-32), the import has a time limit (F-33), and `/exchanges`, HAR export, audit verify, the evidence

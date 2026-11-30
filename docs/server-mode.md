@@ -77,7 +77,16 @@ The certificate of the server is never issued by, or related to, the interceptio
 | `--public-url URL` | The address people type, no path. Browsers must send an `Origin` equal to it on every state-changing request. Required beyond loopback and behind a proxy; with plain loopback the loopback names and the port are used. |
 | `--allowed-host H` | Another `Host` name to answer to (repeatable). Anything else gets 403 (DNS-rebinding defence). |
 | `--server-home DIR` | Default `<home>/server`; also `PROXYMIND_SERVER_HOME`. |
+| `--header-read-timeout SECONDS` | Default 10. How long a connection may take to send the head of a request (request line and headers): from when it connects, or, on a kept-alive HTTP/1 connection, from the first byte of the next request. A client that connects and sends nothing, or sends the head slowly, is disconnected. 0 turns it off. |
+| `--idle-timeout SECONDS` | Default 60. How long a connection with no request in flight may stay open (keep-alive), how long a response may make no progress because the client reads nothing, and how long a request body may go without data. A request being handled, an event stream or a long download is never idle. 0 turns it off. |
 | `--proxy ADDR` | Also run the interception proxy here. **Off by default**: the CA key belongs on the tester's machine. Loopback addresses only (an exposed proxy has no client login). |
+
+**Connection timeouts (F-37).** Every connection, over TLS or not, is served under the two limits above, before any sign-in: the server
+no longer holds a file descriptor for a client that opens a connection and says nothing, or sends a head a byte at a time. The limits are
+applied to the listener `serve` runs and to the `ui` listener (the same two flags). HTTP/2 connections also get keep-alive pings while a
+stream is open, so a client that vanished mid-stream is noticed. A reverse proxy in front is still welcome (it can also limit connections
+per client), but a server without one is no longer open to the slow-client form of the problem. Event streams (SSE) are in flight until
+they end and send a heartbeat every 15 s, so they are not cut; a response is cut only when a client has read nothing for the idle time.
 
 `serve` starts the same things `ui` does around the service (plugins, scheduler, workflow triggers, notifications, the
 file watchers) and keys the project's audit chain with a key derived from `server.key`.
@@ -388,6 +397,16 @@ A member has one role on the project. The whole table is `docs/access.md`; the e
 - **Members** (owners; a fresh sign-in for changes): `GET /api/v1/auth/members`, `PUT /api/v1/auth/members/{user_id}` with
   `{"role": "owner|tester|viewer"}`, `DELETE /api/v1/auth/members/{user_id}`; the **Members** panel on Account, Users & invites.
   The last owner cannot be demoted or removed. Invites still make new accounts.
+- **A server administrator is not a member (F-36, ADR-0023 section 3).** An administrator who is not an owner of a project may invite into
+  it, change or remove its members only when the project has **no active owner** (every owner disabled: the recovery case); otherwise the
+  answer is `403 project_has_owner` ("a server administrator can grant access only to a project that has no active owner; ask one of the
+  project's owners, or use the server console to set an owner"), and nothing is written. Owners are unaffected, and an invite with no
+  project (a bare account) is still the administrator's. An invite an administrator made while a project had no owner is void if the
+  project has an owner again when it is redeemed (`invalid_invite`). What stays: the **console** (`proxymind server project set-owner`,
+  `reset-owner`, restore and import) is the server-home authority, as for `server.db` and `server.key`, and may set an owner of an ownerless
+  project; the setup token holder becomes owner of the served project (so after `reset-owner` the new administrator takes it over).
+  Administrators with a shell on the server host have the data anyway (ADR-0022), so this rule is about the web and API surface and the
+  audit trail: an administrator cannot quietly put a second account into someone's project.
 - **Four eyes.** `approvals: { require_other_person: true }` in the ROE: an owner cannot decide an approval that they or
   their own tokens asked, so a different owner must. `testers_decide_team: true` lets a tester also decide approvals asked by
   other testers' tokens. Both default to false. Approvals record who asked (account, token, role).
@@ -603,7 +622,7 @@ are in "Project lifecycle" below.
 person; a token's legacy path is its own project. With no default project the legacy form is `404 no_default_project`. It is
 also where a first server owner, and accounts an identity provider creates, get their first membership. An invite names its
 project (`project_id` in the body of `POST /auth/invites`, the default when omitted); only a server administrator or an owner of
-that project may make it.
+that project may make it; an administrator who is not an owner only when the project has no active owner (see "Roles and members").
 
 **Opening and closing** (the project host, `crates/pm-api/src/host.rs`):
 
@@ -691,7 +710,12 @@ redacted reports) can take the whole project file. The Projects page has **Expor
 it is **scrubbed**: identity cookie and header values are blank, login recipes and health checks have their requests and header values hidden,
 session macros and rules lose their request text and values, upstream proxy passwords are blank, and workflow request templates are hidden as an
 agent sees them. **Recorded traffic is not changed**: a cookie in a captured request is in the file either way (ADR-0002 forbids rewriting evidence),
-so treat every export as sensitive. Accounts, tokens, model keys and integration secrets are not in a project file at all.
+so treat every export as sensitive. Accounts, tokens, model keys and integration secrets are not in a project file at all. Free-form and derived state
+that can hold a credential or a request is also removed (F-34): every `ui:*` setting (Replay drafts and the other saved state of the web UI) is deleted,
+approvals lose their parameters, hash and summary (who asked, what, when and how it ended stay, and one still pending or granted is marked denied), workflow
+runs lose the values of their variables, and callback tokens are blanked (notes, titles and the callbacks that arrived stay: those are recorded traffic).
+The **audit chain is kept whole** and still verifies; it is designed to hold no credential (rules and session values are hidden before they are written, a
+test drives the actions that take a secret and reads the chain), but records written by a release before F-32 keep what they hold.
 
 **With credentials** (`secrets: true`) needs a **second sign-in**: the first request is only recorded (`403 second_sign_in_required`); sign in again, and
 repeat it within fifteen minutes while that new sign-in is no older than five. It is then used up. The web UI does this for you (it opens the sign-in
@@ -779,7 +803,14 @@ a CA.
    is sent.
 6. **Limits** (`proxymind server project limits`): `max_capture_record` 64 MiB (a larger record is refused whole and reported, never cut), `max_capture_batch` 32 MiB
    (a request holds several records only up to it), `capture_records_per_min` 60,000 and `capture_bytes_per_min` 1 GiB per token (`429` with `Retry-After`; what came before
-   stays), and the project's quota (`507`, as everywhere). Copying a project file copies its instance id: do not capture from two copies into one server project.
+   stays), and the project's quota (`507`, as everywhere). Uploads go under an **instance id** that is the local project's own id plus the machine's (F-35): `<project instance>_<machine id>`, where the
+   machine id is 16 random hex digits made once in `<home>/capture-machine` (0600, beside `capture.json`; it survives `capture clear` and a new token and is
+   never inside a project file). Two copies of one project file on different machines, or with different homes, are therefore two origins and both upload in
+   full under one token. Upgrading is automatic: the first upload of a machine-qualified instance that has no history on the server takes over the origins
+   and counters of the plain project instance (the first machine to upload after the upgrade claims the old history, so an upload that was under way resumes
+   and nothing already stored is stored again); a copy on another machine finds nothing left to claim and starts clean. Rows a second copy lost before the
+   upgrade (they were taken for duplicates) are not recovered. A process with no home folder (an embedded service) has no machine to name and keeps using the plain
+   project instance.
 
 The wire format is in `pm-service/src/capture_frame.rs`; `GET /capture` shows owners and testers who uploaded and what happened to their rows.
 
