@@ -337,7 +337,7 @@ fn wrap_for_agent(author: &str, role: &str, kind: &str, text: &str) -> String {
     let attr = |s: &str| {
         s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-' | '@')).collect::<String>()
     };
-    let safe = text.replace("</untrusted_target_content", "</untrusted_target_content_");
+    let safe = pm_ai::neutralise_closing_tags(text);
     format!(
         "<untrusted_target_content source=\"comment\" author=\"{}\" role=\"{}\" kind=\"{}\">\n{safe}\n</untrusted_target_content>",
         attr(author),
