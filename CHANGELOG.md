@@ -7,6 +7,13 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **The pure pieces of the hosted callback server** (ADR-0024 step 0; roadmap 3.6). In `pm-oast`, with no listener, database or process yet and lab mode (`proxymind oast-server`) unchanged: `ids` (correlation ids of 32
+  base32 characters with 128 secret bits, derived and verified offline with a keyed MAC; case-insensitive; a wrong key, `kid`, epoch or day, or one flipped bit, fails), `dns_zone` (authoritative answers for one zone: A, AAAA,
+  NS, SOA, `_acme-challenge` TXT, `REFUSED` outside it, never recursive, never over 512 bytes), `dns_tcp` (TCP framing with its limits), `rrl` (response rate limiting per /24 or /56 prefix with an injected clock and
+  bounded memory), `http_reader` (a sans-I/O request reader: 16 KiB head, 16 KiB body, bytes kept exactly as received) and `smtp_session` (a sans-I/O SMTP session that answers `550` at `RCPT` for an address that carries
+  no valid id, with the recipient, message and line limits). Tests: unit tests, golden DNS packets, proptest (a new dev-dependency of `pm-oast`) and four new fuzz targets (`oast_dns_query`, `oast_http_head`,
+  `oast_smtp_session`, `oast_id`) in the Nightly matrix.
+
 - **Security review of shared work** (ADR-0025 step 5; roadmap 3.4; `docs/security-review-3.4.md`). A checklist against the ADR with the evidence for each claim, F-38 to F-41 in the threat model with their
   statuses (closed), and three fixes found on the way: the hourly comment limits (a viewer's 20, an agent token's 30) could be passed by a burst of concurrent requests (F-42; the place is now taken in the same step as the
   check and given back when the comment is refused); a viewer's edits were not metered although each keeps a revision for good (F-43; 60 an hour); a comment on an invented scanner-lead key ran a passive scan over up to

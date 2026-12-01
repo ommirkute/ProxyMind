@@ -328,6 +328,49 @@ Each step ships alone with tests, keeps lab mode and every existing client worki
    behaviour is unchanged. Test: id round trip, case folding (`ABC` and `abc`), a flipped bit or wrong key fails, wrong `kid`, an old-epoch id; proptest on
    `parse_query`, the HTTP reader and the SMTP state machine (no panic, limits hold, bytes in equals bytes stored); new fuzz targets `oast_dns_query`,
    `oast_http_head`, `oast_smtp_session`, `oast_id` in the Nightly matrix; golden DNS packets for each type.
+   *Done 2026-12-01.* What was built, and where it differs from the text above. Nothing here has a listener, a database or a process: it is six pure modules in `pm-oast` (no sockets, files, threads or clock
+   reads; time is a parameter), and lab mode (`lib.rs`, `dns.rs` apart from one field made `pub(crate)`, `smtp.rs`) is unchanged, with its tests untouched.
+   - **`ids.rs`.** `IdKey` (`from_bytes`, `derive(server_key, project, epoch)` = `HMAC(server_key, "oast-id" 0x00 project 0x00 epoch)`), `KeyRing` (`kid` to key), `derive` (pure: key, `kid`, `day`, nonce to the 32
+     characters), `generate` (adds the day from `now_ms` and a random nonce), `verify(id, keys, now_ms, Window) -> Result<VerifiedId, IdError>`, `find_in_labels`, `base32_encode`/`base32_decode` (lower-case RFC 4648
+     without padding, decoding folds case and refuses non-zero spare bits, so two spellings never decode alike), `day_from_ms` (days since 2026-01-01 UTC, clamped to 16 bits), `looks_like_id`. The layout is
+     exactly as above (`kid` 2, `day` 2, nonce 10, 6-byte truncated HMAC-SHA256 over the first 14 bytes; a golden id pins it). `verify` checks length, characters, `kid`, then the MAC, and only then the day, so a forged
+     id learns nothing about the window. The MAC comparison is constant time through a small fold (`ring` deprecated its slice comparison and has none for a truncated tag).
+     **Deviation: the day window.** The ADR names an epoch only as part of the key derivation (raising it revokes everything) and gives no window for the issue day. `Window { max_age_days, max_future_days }` with
+     `Window::DEFAULT` of 366 days and 1 day of clock skew is a proposal: a long retest still stores, and a leaked id stops storing within a year even before an epoch change. Step 1 reads it from `oast.db` settings.
+   - **`dns_zone.rs`.** `Zone::new(ZoneConfig {name, ns, v4, v6, serial})` and `Zone::respond(packet, txt_lookup) -> Option<Response {bytes, query}>`; `Zone::find_id` (the first label left of the zone that verifies, with
+     the labels before and after it kept for the interaction). Answers as section 4: A and AAAA with TTL 0 at the apex and below (a family with no address answers empty), ANY gives A only, NS and SOA at the apex only
+     (TTL 60; the SOA's primary is the first name server, the contact is `hostmaster.<zone>`), TXT only for `_acme-challenge.<zone>` (values cut to 255 bytes, records that do not fit are left out), any other
+     type in the zone an empty `NOERROR`, outside the zone (and a class other than IN) `REFUSED`, opcodes other than QUERY `NOTIMP` (header only), a response, a truncated packet, two questions, a compression pointer or a
+     name over 255 bytes dropped without an answer. `AA` in the zone, `RD` copied, `RA` and `TC` never set; the question is echoed as sent (0x20 case kept); EDNS0 `OPT` is ignored and not echoed; an answer never
+     exceeds 512 bytes. **Not in this step:** MX at the apex (the ADR's deployment text lists it; it belongs with the SMTP listener in step 2), glue in the additional section, an SOA in the authority section of an empty answer.
+     Zone and name-server names are limited to 80 bytes, letters, digits, `-` and `_`, so the apex answers always fit.
+   - **`dns_tcp.rs`.** `TcpReader` (`feed`, `next_message`): 2-byte length, never empty, at most 512 bytes (refused as soon as the header is read), at most 4 messages per connection (the fifth is an error), a bounded buffer;
+     `frame` writes the prefix. The 10 s idle limit is a timer and so is the caller's (`IDLE` is the constant).
+   - **`rrl.rs`.** `Rrl::new(now_ms)`, `allow(ip, now_ms) -> bool`: token buckets in integer thousandths of a token, one second of burst, 200 per second per prefix (/24 for IPv4 and IPv4-mapped IPv6, /56 for IPv6) and 5,000
+     per second in all; a refused query spends nothing; a clock that goes backwards adds nothing. **Bounded memory (an addition to the ADR):** at most 65,536 prefixes; when the table is full, prefixes idle for a second are
+     dropped (at most one sweep a second), and if it is still full new prefixes share one overflow bucket, so a flood of spoofed prefixes costs answers for the newcomers, not memory or CPU.
+   - **`http_reader.rs`.** `HttpReader` (`feed(bytes) -> Step::{More, Done}`, `finish() -> Capture`) with the limits: head at most 16 KiB and 100 header lines, body at most 16 KiB read and kept (`End::BodyCapped` when the
+     declared length is larger), 64 KiB per interaction (`MAX_INTERACTION`, `cap_interaction` for the other protocols). `Capture.raw` is always a prefix of the bytes fed: head plus kept body, no normalisation of line
+     endings, case, whitespace or encoding, nothing after the request; the parsed head (`pm_http`) is only for finding the id. Heads that do not parse, have too many headers, are too large (the first 16 KiB are kept) or
+     have a bad `Content-Length` are still captured, with the reason in `End`. The outcome does not depend on how the input was cut. **Chunked bodies are not decoded:** the reader keeps the bytes as received and stops at
+     the first `0 CRLF CRLF` at the start of a line (so a client waiting for an answer is not held until the deadline) or at the 16 KiB cap. The 10 s and 30 s timers are the caller's.
+   - **`smtp_session.rs`.** A sans-I/O `Session` (`feed(bytes) -> Output {reply, messages, close}`) with a recipient hook `Fn(&str) -> Option<String>` (the address without brackets, lower-cased; `Some(id)` accepts, `None`
+     gives `550 5.1.1`), and `zone_validator(zone, keys, now_ms, window)`: the domain is the zone or below and a label of the local part or of the domain left of the zone verifies as an id. It sits beside `smtp.rs`
+     (lab mode keeps that listener as it is, including its behaviour of accepting every recipient); step 2 builds the hosted listener on `Session`. Limits: command lines of 1 KiB (`500` and close), 20 recipients (the
+     21st gets `452`, as lab mode says), a message of 64 KiB (`552` and close the moment it is passed, so memory is bounded; a closing dot line may sit past the limit). `VRFY`, `EXPN`, `AUTH`, `STARTTLS`, `BDAT` and
+     unknown commands get `502`; `MAIL` needs `EHLO` first, and `RCPT` and `DATA` need `MAIL` (`503`). `Message.data` is the message as received without the closing dot line, dot-stuffing and line endings untouched.
+     The session can only write replies, so a sender that is a victim, or the null sender, never produces a bounce; the test for "no outbound socket" is step 2's source scan.
+   - **Tests.** 77 unit tests in `pm-oast` (lab mode's 9 untouched, plus the new ones) including: id round trip, case folding (`ABC`/`abc`), RFC 4648 base32 vectors, a golden id, every one of the 160 bits flipped fails, wrong
+     key, wrong `kid`, an id made under another epoch's key, the day window at its edges, malformed ids, constant-time compare; golden packets for A, AAAA, ANY, NS, SOA, TXT, empty, `REFUSED` and `NOTIMP`; the 512-byte
+     bound with a hostile TXT store; TCP framing in any chunking, its limits and buffer bound; RRL with an injected clock (200 and 5,000 a second, refusals spend nothing, a backward clock, the memory bound under a flood of
+     prefixes); HTTP limits at their edges, bytes kept as received, chunked bodies, bad heads; SMTP: a valid message stored as received, `550` for an unknown domain, a lookalike domain, a bad id, another key's id, a flipped bit
+     and an expired id, the 21st recipient, an oversize message, an endless line, sequencing, no bounce. **proptest** (a new dev-dependency of `pm-oast` only, default features off): `Zone::respond` and `parse_query` on any
+     bytes, the TCP reader, the HTTP reader (any chunking: limits hold, bytes in are bytes stored, the same capture whatever the cuts), the SMTP session (never panics, bounded buffer, 64 KiB and 20 recipients hold,
+     messages are contiguous input, chunking does not matter) and RRL (never more than burst plus refill). `crates/pm-oast/tests/pure_modules.rs` scans the six modules for sockets, files, threads, clocks and `unsafe`.
+     **Fuzz targets** `oast_dns_query` (a datagram and a TCP stream), `oast_http_head`, `oast_smtp_session` and `oast_id` are in `fuzz/Cargo.toml` and the Nightly matrix; they build with `cargo check` and were not run
+     (that needs nightly and `cargo-fuzz`).
+   - **Not done:** everything from step 1 on (`pm-oastd`, listeners and timers, `oast.db`, the API, the enrollment string, `proxymind oast-host`); the `is_token` change on the client (step 4); the threat-model entries
+     (step 7); MX, glue and authority records; the `pm_tools::dns`-based in-process test resolver (step 1; `pm-oast` does not import `pm-tools`, and its golden packets are built by hand).
 1. **`pm-oastd` with DNS (UDP, TCP), HTTP and the API.** `oast.db` (migrations, one writer task, retention purge), `project add|list|suspend|remove`,
    `token create|revoke`, enrollment string, `/v1/info`, `/v1/interactions` (long poll, cursor), `/v1/ack`, `/healthz`, limits and RRL, `status`,
    and `proxymind oast-host run`. Test with an in-process harness: the I/O-free DNS client from `pm_tools::dns` as test resolver over UDP and TCP, a raw HTTP
