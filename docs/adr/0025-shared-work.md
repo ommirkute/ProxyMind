@@ -3,7 +3,7 @@
 **Status:** Accepted (2026-11-30; recommended answers taken under the owner's standing instruction of 2026-11-29; roadmap work package 3.4). The
 questions at the end are listed with the recommendation taken for each, so the owner can revisit any of them. Proposed 2026-11-30. Finding ids
 (F-1, F-2…) refer to `docs/threat-model.md`. The 3.3 review used F-30 to F-37, so findings this ADR opens are numbered **F-38 onward** and go into
-the threat model at step 5 (ADR-0024 reserved F-29 to F-35 before the 3.3 review used some of them; that numbering is sorted out when 3.6 is reviewed).
+the threat model at step 5 (ADR-0024 had reserved F-29 to F-35 before the 3.3 review used them; its findings were renumbered F-46 to F-52 on 2026-12-01).
 
 ## Context
 What exists (`docs/handoff.md`, ADR-0018, ADR-0022, ADR-0023):

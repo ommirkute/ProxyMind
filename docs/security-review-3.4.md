@@ -63,8 +63,8 @@ advisories (`cargo deny` and `cargo audit` are not installed here; CI runs `carg
 | F-44 | Medium (availability) | A comment on an invented lead key ran a passive scan over up to 20,000 exchanges before any limit was looked at (a viewer's `POST /comments`, an agent's `comment_list`) | **Fixed**: one such scan in ten seconds for the project; `invented_lead_keys_cannot_make_the_project_scan_again_and_again` (fails without the fix) |
 | F-45 | Low | A viewer can learn which handles are working members by guessing `@name` in a comment | **Open (owner's decision)**; recommendation: resolve in a viewer's comment only the people a viewer already sees (authors of shared comments) |
 
-F-38 to F-41 are the risks the ADR named; F-42 to F-45 are new. F-23 to F-37 keep the statuses of the 3.3 review. The clash of ADR-0024's
-reserved F-29 to F-35 with the numbers the 3.3 review used is not touched here (it is sorted out when 3.6 is reviewed).
+F-38 to F-41 are the risks the ADR named; F-42 to F-45 are new. F-23 to F-37 keep the statuses of the 3.3 review. ADR-0024's findings,
+once reserved as F-29 to F-35, were renumbered F-46 to F-52 after this review (2026-12-01).
 
 ## The load run
 
