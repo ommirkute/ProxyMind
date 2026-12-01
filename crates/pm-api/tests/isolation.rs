@@ -556,9 +556,10 @@ async fn a_stream_on_one_project_never_carries_an_event_of_the_other() {
             let (ra, rb) = (exchange("stream-a.example", 100 + i), exchange("stream-b.example", 100 + i));
             let _ = svc_a.store_handle().write(|s| s.insert_exchanges(&[ra]));
             let _ = svc_b.store_handle().write(|s| s.insert_exchanges(&[rb]));
-            if i % 8 == 0 {
-                // Each person moves to another page (and their streams wake), on their own project only.
-                let page = ["history", "findings", "replay", "issues"][(i / 8) % 4];
+            if i % 20 == 0 {
+                // Each person moves to another page (and their streams wake), on their own project only. At least
+                // 1.2 s apart (20 rounds of 60 ms or more): presence allows two updates a second for a tab.
+                let page = ["history", "findings"][(i / 20) % 2];
                 let to = |id: &str| pm_service::PresenceUpdate {
                     presence_id: id.into(),
                     page: Some(page.into()),
@@ -568,6 +569,8 @@ async fn a_stream_on_one_project_never_carries_an_event_of_the_other() {
                 svc_b.presence_set(&here_b, &to(seat_b.id())).unwrap();
                 svc_a.presence_tick(&here_a, seat_a.id());
                 svc_b.presence_tick(&here_b, seat_b.id());
+            }
+            if i % 8 == 0 {
                 // Work changes hands on both projects (ADR-0025): each event names its project's own tester.
                 let step = ["in_progress", "review", "done", "open"][(i / 8) % 4];
                 let moved = pm_service::AssignmentSet { state: Some(step.into()), ..Default::default() };
