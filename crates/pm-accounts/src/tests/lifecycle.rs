@@ -316,3 +316,83 @@ fn scheduled_work_asks_whether_the_person_is_still_a_member() {
     acc.disable_user(&w.admin.id, &w.bob.id).unwrap();
     assert!(acc.may_run_scheduled(A, "bob", Role::Tester).unwrap().is_err(), "a disabled account is not a runner");
 }
+
+// ---- F-36: an administrator cannot grant themselves access to a project that has an owner ------------------------
+
+fn invites_logged(acc: &Accounts) -> usize {
+    acc.security_log(500).unwrap().iter().filter(|l| l.kind == "invite_created").count()
+}
+
+#[test]
+fn an_administrator_cannot_invite_or_grant_into_a_project_with_an_active_owner() {
+    let w = world();
+    let acc = &w.e.acc;
+    let day = Duration::from_secs(3600);
+    // Refused with a clear error, and nothing is written to the log or the table.
+    let before = invites_logged(acc);
+    let err = acc.create_invite(&w.admin.id, Role::Owner, Some(A), day).unwrap_err();
+    assert!(matches!(err, AccountError::ProjectHasOwner), "{err:?}");
+    assert!(err.to_string().contains("no active owner"), "{err}");
+    assert_eq!(invites_logged(acc), before);
+    assert!(acc.list_invites().unwrap().iter().all(|i| i.project_id.as_deref() != Some(A)));
+    // Nor can they add themselves (or an account they control) by role, or remove a member.
+    for role in [Role::Owner, Role::Tester, Role::Viewer] {
+        assert!(matches!(acc.set_membership(&w.admin.id, A, &w.admin.id, role), Err(AccountError::ProjectHasOwner)));
+    }
+    assert!(matches!(acc.remove_membership(&w.admin.id, A, &w.bob.id), Err(AccountError::ProjectHasOwner)));
+    assert!(acc.members_of_project(A).unwrap().iter().all(|m| m.user_id != w.admin.id));
+    // A person who is no administrator and no owner stays refused as before.
+    assert!(matches!(acc.create_invite(&w.bob.id, Role::Viewer, Some(A), day), Err(AccountError::NotAuthorised)));
+    // The owner is unaffected, and an invite with no project (an account with no membership) is still the admin's.
+    let inv = acc.create_invite(&w.alice.id, Role::Tester, Some(A), day).unwrap();
+    assert_eq!(invites_logged(acc), before + 1);
+    acc.accept_invite(inv.token.expose(), "carol", "Carol", PW, &c()).unwrap();
+    let bare = acc.create_invite(&w.admin.id, Role::Viewer, None, day).unwrap();
+    acc.accept_invite(bare.token.expose(), "dave", "Dave", PW, &c()).unwrap();
+    acc.set_membership(&w.alice.id, A, &w.bob.id, Role::Viewer).unwrap();
+}
+
+#[test]
+fn an_administrator_may_invite_into_a_project_that_has_no_active_owner() {
+    let w = world();
+    let acc = &w.e.acc;
+    let day = Duration::from_secs(3600);
+    // The only owner is disabled: the recovery case.
+    acc.disable_user(&w.admin.id, &w.alice.id).unwrap();
+    let before = invites_logged(acc);
+    let inv = acc.create_invite(&w.admin.id, Role::Owner, Some(A), day).unwrap();
+    assert_eq!(invites_logged(acc), before + 1, "the invite is in the security log");
+    let rescuer = acc.accept_invite(inv.token.expose(), "rita", "Rita", PW, &c()).unwrap();
+    assert!(acc.members_of_project(A).unwrap().iter().any(|m| m.user_id == rescuer.id && m.role == Role::Owner));
+    // The project has an active owner again: the administrator is back to being refused.
+    assert!(matches!(acc.create_invite(&w.admin.id, Role::Viewer, Some(A), day), Err(AccountError::ProjectHasOwner)));
+}
+
+#[test]
+fn an_administrators_invite_is_void_once_the_project_has_an_owner_again() {
+    let w = world();
+    let acc = &w.e.acc;
+    acc.disable_user(&w.admin.id, &w.alice.id).unwrap();
+    let inv = acc.create_invite(&w.admin.id, Role::Owner, Some(A), Duration::from_secs(3600)).unwrap();
+    // The owner comes back before the invite is redeemed: redeeming it would be a second account added by an
+    // administrator to a project that has an owner.
+    acc.enable_user(&w.admin.id, &w.alice.id).unwrap();
+    let err = acc.accept_invite(inv.token.expose(), "mallory", "M", PW, &c()).unwrap_err();
+    assert!(matches!(err, AccountError::InvalidInvite), "{err:?}");
+    assert!(acc.get_user_by_username("mallory").unwrap().is_none(), "no account was made");
+    assert!(acc.members_of_project(A).unwrap().iter().all(|m| m.role != Role::Owner || m.user_id == w.alice.id));
+    // An owner's own invite still works.
+    let ok = acc.create_invite(&w.alice.id, Role::Viewer, Some(A), Duration::from_secs(3600)).unwrap();
+    acc.accept_invite(ok.token.expose(), "nina", "N", PW, &c()).unwrap();
+}
+
+#[test]
+fn the_setup_token_holder_takes_over_the_served_project_even_with_an_owner() {
+    // The console authority (setup after `reset-owner`) is not the administrator rule: it is allowed with an owner.
+    let w = world();
+    let acc = &w.e.acc;
+    acc.grant_setup_owner(&w.admin.id, A).unwrap();
+    assert!(acc.members_of_project(A).unwrap().iter().any(|m| m.user_id == w.admin.id && m.role == Role::Owner));
+    // Only a server administrator can come through it.
+    assert!(matches!(acc.grant_setup_owner(&w.bob.id, A), Err(AccountError::NotAuthorised)));
+}

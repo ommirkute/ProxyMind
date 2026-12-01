@@ -23,7 +23,13 @@
 //! * comments (ADR-0025): every live comment's text becomes a marker and the revisions are dropped, whatever the audience
 //!   (an internal comment is raw text a tester typed and may quote a credential, and the pattern redactor is not a
 //!   promise); who wrote what, when, on which target and for whom is kept, so counts and "who talked" survive. A deleted
-//!   comment has no text left in the file's heads, and its revisions go with the rest. An export with secrets keeps all.
+//!   comment has no text left in the file's heads, and its revisions go with the rest. An export with secrets keeps all;
+//! * free-form and derived state (F-34, `pm_store::Store::scrub_state_for_export`): every `ui:*` setting is deleted (Replay
+//!   drafts hold whole requests), approvals lose their parameters, hash and summary (and one still pending or granted
+//!   becomes denied), workflow runs lose the values of their variables, and callback tokens (`oast_payloads`,
+//!   `oast_probes`) are blanked. The audit chain is kept as it is and still verifies: what it records holds no secret
+//!   by design (`tests/export.rs` reads every record of a busy project for one), and earlier records of a release
+//!   before F-32 keep what they hold.
 //!
 //! Accounts, tokens, model keys and integration secrets are not in a project file at all. **Recorded traffic is not
 //! changed**: a cookie in a captured request stays, because ADR-0002 forbids rewriting evidence. A setting that cannot
@@ -67,6 +73,14 @@ pub struct ScrubReport {
     pub comments: usize,
     /// Comment revisions dropped.
     pub comment_revisions: usize,
+    /// `ui:*` settings (Replay drafts and the like) deleted.
+    pub ui_drafts: usize,
+    /// Approvals whose parameters, hash and summary were blanked.
+    pub approvals: usize,
+    /// Workflow runs whose variables were blanked.
+    pub workflow_runs: usize,
+    /// Callback tokens blanked.
+    pub oast_tokens: usize,
     /// Settings that could not be read and were emptied.
     pub emptied: Vec<String>,
 }
@@ -228,6 +242,11 @@ pub fn scrub_secrets(store: &mut Store) -> Result<ScrubReport> {
     let (comments, revisions) = store.scrub_comments(crate::comments::SCRUBBED_MARKER)?;
     report.comments = comments as usize;
     report.comment_revisions = revisions as usize;
+    let state = store.scrub_state_for_export()?;
+    report.ui_drafts = state.ui_drafts;
+    report.approvals = state.approvals;
+    report.workflow_runs = state.workflow_runs;
+    report.oast_tokens = state.oast_tokens;
     Ok(report)
 }
 

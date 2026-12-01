@@ -964,7 +964,7 @@ pub(crate) async fn run_as(ctx: ProjectCtx, mut me: Me, mut req: Request, next: 
 /// The request with a body that fails once it has sent nothing for `idle`: a stalled upload ends (the handler sees a
 /// read error) instead of holding its request slot, and the project open, for ever. The time counts from the moment the
 /// handler asks for the next piece, so a handler that is busy elsewhere is never the one cut off.
-fn idle_limited(req: Request, idle: std::time::Duration) -> Request {
+pub(crate) fn idle_limited(req: Request, idle: std::time::Duration) -> Request {
     use futures_util::StreamExt;
     let (parts, body) = req.into_parts();
     let stream = futures_util::stream::unfold(Some(body.into_data_stream()), move |state| async move {

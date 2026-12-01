@@ -933,7 +933,7 @@ Each step ships alone with tests and keeps single-user mode and every existing c
      A redirect test was added for the egress floor.
    - **Open:** F-34 (an export without secrets still carries replay drafts, approval parameters, workflow run variables, callback tokens and earlier audit records), F-35 (two copies of
      one project file lose captured rows under one token), F-36 (an administrator can invite into any project, against section 3's "cannot add themselves"), F-37 (no connection-level
-     timeouts before authentication). None is high. Not run: `cargo deny`, `cargo audit`, libFuzzer.
+     timeouts before authentication). None is high. **Update (2026-11-30): all four were then fixed with the recommended fixes** (`docs/threat-model.md`, `docs/security-review-3.3.md`). Not run: `cargo deny`, `cargo audit`, libFuzzer.
 
 **The isolation matrix** (`crates/pm-api/tests/isolation.rs`, from step 3, grown with each step): projects A and B with
 canary data in each (a finding title, an exchange host, a note, a model snapshot, an audit entry); accounts alice

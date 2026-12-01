@@ -5,22 +5,33 @@
 //!   CLI calls it and refuses to start on an error; nothing else decides this.
 //! * [`TlsListener`] wraps a TCP listener so that `axum::serve` gets established TLS connections. Handshakes run in
 //!   their own tasks with a timeout, so a client that stalls or fails a handshake never blocks or ends the accept loop.
-//! * [`serve_app`] serves the router with the peer address attached to every request (`ConnectInfo`), over TLS or not.
+//! * [`serve_app`] serves the router with the peer address attached to every request (`ConnectInfo`), over TLS or not,
+//!   under [`ConnectionLimits`]: a header-read time, an idle time for keep-alive connections and a write-progress time (F-37).
 
+use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::ConnectInfo;
 use axum::serve::{Listener, ListenerExt};
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder;
 use pm_core::allow::{Admit, ClientFilter};
 use pm_tls::ServerConfig;
 use pm_tls::TlsAcceptor;
 use pm_tls::server::ServerTlsStream;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
+use tower_service::Service;
 
 /// How the server gets its TLS certificate (or that it has none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,13 +433,310 @@ impl Listener for FilteredListener {
     }
 }
 
-/// Serves `app` on `listener` until the future is dropped, over TLS when `tls` is given. Every request carries the
-/// peer's address (`ConnectInfo<SocketAddr>`), which server mode needs for throttling and for trusting a proxy.
+// ---- connection limits -------------------------------------------------------------------------------------------
+
+/// Time limits on a connection, applied before any authentication (threat model F-37). `Duration::ZERO` switches a
+/// limit off (for a server whose reverse proxy already enforces its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    /// How long a connection may take to deliver the head of a request: from the moment it connects (or from the first
+    /// byte of the next request on a kept-alive HTTP/1 connection) until the request line and headers are complete.
+    /// A client that opens a connection and sends nothing, or sends the head slowly, is closed after this long.
+    pub header_read: Duration,
+    /// How long a connection with no request in flight may stay open (keep-alive), and how long a response may make
+    /// no write progress because the client reads nothing. A request being handled, an event stream or a long
+    /// download is never "idle": it counts as in flight until its response has been sent. A request body that stops
+    /// arriving for this long fails the read.
+    pub idle: Duration,
+}
+
+impl ConnectionLimits {
+    pub const DEFAULT_HEADER_READ: Duration = Duration::from_secs(10);
+    pub const DEFAULT_IDLE: Duration = Duration::from_secs(60);
+    pub const NONE: Self = Self { header_read: Duration::ZERO, idle: Duration::ZERO };
+
+    pub fn new(header_read: Duration, idle: Duration) -> Self {
+        Self { header_read, idle }
+    }
+
+    fn tick(&self) -> Duration {
+        let shortest = [self.header_read, self.idle].into_iter().filter(|d| !d.is_zero()).min();
+        shortest.map_or(Duration::from_secs(1), |d| (d / 8).clamp(Duration::from_millis(10), Duration::from_secs(1)))
+    }
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self { header_read: Self::DEFAULT_HEADER_READ, idle: Self::DEFAULT_IDLE }
+    }
+}
+
+/// What the watchdog of one connection knows: bytes read and written, requests in flight, when it last had none.
+struct ConnState {
+    start: std::time::Instant,
+    in_flight: AtomicUsize,
+    /// Milliseconds since `start` at which the connection last had no request in flight (0 at the start).
+    quiet_since: AtomicU64,
+    /// Milliseconds since `start`, plus one, of the first byte read while no request was in flight; 0 when none.
+    partial_since: AtomicU64,
+    /// Milliseconds since `start`, plus one, from which a write has been waiting; 0 when none is.
+    write_blocked_since: AtomicU64,
+    requests_seen: AtomicBool,
+    http2: AtomicBool,
+    first_read: AtomicBool,
+}
+
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+impl ConnState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            start: std::time::Instant::now(),
+            in_flight: AtomicUsize::new(0),
+            quiet_since: AtomicU64::new(0),
+            partial_since: AtomicU64::new(0),
+            write_blocked_since: AtomicU64::new(0),
+            requests_seen: AtomicBool::new(false),
+            http2: AtomicBool::new(false),
+            first_read: AtomicBool::new(true),
+        })
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn on_read(&self, bytes: &[u8]) {
+        if self.first_read.swap(false, Ordering::Relaxed) {
+            let n = bytes.len().min(H2_PREFACE.len());
+            if bytes[..n] == H2_PREFACE[..n] {
+                self.http2.store(true, Ordering::Relaxed);
+            }
+        }
+        if self.in_flight.load(Ordering::Acquire) == 0 {
+            let _ = self.partial_since.compare_exchange(0, self.now() + 1, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> InFlight {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.requests_seen.store(true, Ordering::Relaxed);
+        self.partial_since.store(0, Ordering::Release);
+        InFlight(self.clone())
+    }
+
+    /// Has the connection used up a limit?
+    fn expired(&self, limits: &ConnectionLimits) -> bool {
+        let now = self.now();
+        let over = |since: u64, limit: Duration| {
+            !limit.is_zero() && now.saturating_sub(since) >= u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)
+        };
+        let blocked = self.write_blocked_since.load(Ordering::Acquire);
+        if blocked != 0 && over(blocked - 1, limits.idle) {
+            return true;
+        }
+        if self.in_flight.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        let partial = self.partial_since.load(Ordering::Acquire);
+        let h1_partial = partial != 0 && !self.http2.load(Ordering::Relaxed);
+        if !self.requests_seen.load(Ordering::Relaxed) {
+            // No request yet: the head must arrive within `header_read` of the connection, or of its first byte.
+            return over(if h1_partial { partial - 1 } else { 0 }, limits.header_read);
+        }
+        // A kept-alive HTTP/1 connection that starts a request must finish its head within `header_read`.
+        if h1_partial && over(partial - 1, limits.header_read) {
+            return true;
+        }
+        over(self.quiet_since.load(Ordering::Acquire), limits.idle)
+    }
+}
+
+/// A request in flight: ends when the response (body included) is finished or dropped.
+struct InFlight(Arc<ConnState>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.quiet_since.store(self.0.now(), Ordering::Release);
+        }
+    }
+}
+
+/// A response body that keeps its request in flight until it is finished or dropped. It forwards the size, so a
+/// response with a known length keeps its `Content-Length`.
+struct Guarded {
+    inner: axum::body::Body,
+    _guard: InFlight,
+}
+
+impl HttpBody for Guarded {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+}
+
+/// The connection's stream, reporting what moves through it to its [`ConnState`].
+struct Watched<T> {
+    inner: T,
+    st: Arc<ConnState>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Watched<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.st.on_read(&buf.filled()[before..]);
+        }
+        r
+    }
+}
+
+impl<T> Watched<T> {
+    fn track_write<R>(&self, r: Poll<R>) -> Poll<R> {
+        match &r {
+            Poll::Pending => {
+                let _ = self.st.write_blocked_since.compare_exchange(
+                    0,
+                    self.st.now() + 1,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+            Poll::Ready(_) => self.st.write_blocked_since.store(0, Ordering::Release),
+        }
+        r
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Watched<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.track_write(r)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let r = Pin::new(&mut self.inner).poll_flush(cx);
+        self.track_write(r)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.track_write(r)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+/// Serves one connection until it ends or uses up a limit. The request body is cut when it stops arriving for
+/// `limits.idle`, and the peer's address is attached to every request.
+async fn serve_connection<Io>(io: Io, peer: SocketAddr, app: Router, limits: ConnectionLimits)
+where
+    Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let st = ConnState::new();
+    let io = TokioIo::new(Watched { inner: io, st: st.clone() });
+    let service_state = st.clone();
+    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        let (mut app, st) = (app.clone(), service_state.clone());
+        async move {
+            let guard = st.enter();
+            let mut req = req.map(axum::body::Body::new);
+            req.extensions_mut().insert(ConnectInfo(peer));
+            if !limits.idle.is_zero() && !HttpBody::is_end_stream(req.body()) {
+                req = crate::server_mode::idle_limited(req, limits.idle);
+            }
+            let resp = match app.call(req).await {
+                Ok(r) => r,
+                Err(never) => match never {},
+            };
+            // The request stays in flight until its response body is dropped or finished (an event stream: until
+            // it ends).
+            let resp = resp.map(|body| axum::body::Body::new(Guarded { inner: body, _guard: guard }));
+            Ok::<_, Infallible>(resp)
+        }
+    });
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder.http2().timer(TokioTimer::new()).enable_connect_protocol();
+    if !limits.idle.is_zero() {
+        // Pings while a stream is open tell a vanished client from a quiet one.
+        builder
+            .http2()
+            .keep_alive_interval(Some(limits.idle / 2))
+            .keep_alive_timeout(limits.idle.min(Duration::from_secs(20)));
+    }
+    let conn = builder.serve_connection_with_upgrades(io, service);
+    let watchdog = async {
+        let tick = limits.tick();
+        while !st.expired(&limits) {
+            tokio::time::sleep(tick).await;
+        }
+    };
+    tokio::select! {
+        r = conn => {
+            if let Err(e) = r {
+                tracing::trace!("connection from {peer} ended: {e:#}");
+            }
+        }
+        () = watchdog => tracing::debug!("connection from {peer} closed: it used up a time limit"),
+    }
+}
+
+/// Serves `app` on `listener` until the future is dropped, with the peer's address on every request and the given
+/// connection limits. The listener may wrap TLS or a client filter.
+pub async fn serve_listener<L>(mut listener: L, app: Router, limits: ConnectionLimits) -> io::Result<()>
+where
+    L: Listener<Addr = SocketAddr>,
+    L::Io: Unpin,
+{
+    loop {
+        let (io, peer) = listener.accept().await;
+        tokio::spawn(serve_connection(io, peer, app.clone(), limits));
+    }
+}
+
+/// Serves `app` on `listener` with the default [`ConnectionLimits`], over TLS when `tls` is given. Every request
+/// carries the peer's address (`ConnectInfo<SocketAddr>`), which server mode needs for throttling and for trusting a
+/// proxy.
 pub async fn serve_app(listener: TcpListener, app: Router, tls: Option<Arc<ServerConfig>>) -> io::Result<()> {
-    let svc = app.into_make_service_with_connect_info::<SocketAddr>();
+    serve_app_with(listener, app, tls, ConnectionLimits::default()).await
+}
+
+/// [`serve_app`] with explicit connection limits.
+pub async fn serve_app_with(
+    listener: TcpListener,
+    app: Router,
+    tls: Option<Arc<ServerConfig>>,
+    limits: ConnectionLimits,
+) -> io::Result<()> {
     match tls {
-        None => axum::serve(listener, svc).await,
-        Some(cfg) => axum::serve(TlsListener::new(listener, cfg)?.tap_io(|_| {}), svc).await,
+        None => serve_listener(listener, app, limits).await,
+        Some(cfg) => serve_listener(TlsListener::new(listener, cfg)?.tap_io(|_| {}), app, limits).await,
     }
 }
 
@@ -487,6 +795,182 @@ mod tests {
             assert!(text.starts_with("HTTP/1.1 200") && text.ends_with("served"), "{text}");
             assert_eq!(filter.refused(), 1);
         }
+        server.abort();
+    }
+
+    // ---- connection limits (F-37) ----
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A server on a free loopback port with a plain route, a slow route and an event stream that is silent for a
+    /// while between its events.
+    async fn limited(limits: ConnectionLimits) -> (u16, JoinHandle<io::Result<()>>) {
+        use axum::response::sse::{Event, Sse};
+        let app = Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    "slow"
+                }),
+            )
+            .route(
+                "/events",
+                axum::routing::get(|| async {
+                    let stream = futures_util::stream::unfold(0u32, |n| async move {
+                        if n == 3 {
+                            return None;
+                        }
+                        // Silent for longer than the idle limit, then one event.
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        Some((Ok::<_, Infallible>(Event::default().data(format!("event {n}"))), n + 1))
+                    });
+                    Sse::new(stream)
+                }),
+            );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        (port, tokio::spawn(serve_app_with(tcp, app, None, limits)))
+    }
+
+    /// Reads until the peer closes (or `within` passes) and says how long that took and what arrived.
+    async fn read_until_closed(c: &mut TcpStream, within: Duration) -> (Option<Duration>, String) {
+        use tokio::io::AsyncReadExt;
+        let t = std::time::Instant::now();
+        let mut out = Vec::new();
+        let closed = tokio::time::timeout(within, async {
+            let mut buf = [0u8; 4096];
+            loop {
+                match c.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await
+        .is_ok();
+        (closed.then(|| t.elapsed()), String::from_utf8_lossy(&out).into_owned())
+    }
+
+    #[test]
+    fn the_default_limits_are_ten_seconds_for_the_head_and_a_minute_idle() {
+        let d = ConnectionLimits::default();
+        assert_eq!((d.header_read, d.idle), (Duration::from_secs(10), Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_sends_a_partial_head_is_disconnected_within_the_bound() {
+        use tokio::io::AsyncWriteExt;
+        let (port, server) = limited(ConnectionLimits::new(ms(400), Duration::from_secs(60))).await;
+        // One client sends half a head and goes quiet.
+        let mut quiet = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        quiet.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n").await.unwrap();
+        // Another keeps dribbling bytes, which must not extend the bound.
+        let mut dribbler = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        dribbler.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: ").await.unwrap();
+        let dribble = tokio::spawn(async move {
+            for _ in 0..30 {
+                tokio::time::sleep(ms(100)).await;
+                if dribbler.write_all(b"a").await.is_err() {
+                    break;
+                }
+            }
+            dribbler
+        });
+        let (closed, text) = read_until_closed(&mut quiet, Duration::from_secs(5)).await;
+        let took = closed.expect("the connection with a partial head must be closed");
+        assert!(took >= ms(300) && took < Duration::from_secs(3), "closed after {took:?}");
+        assert!(!text.contains("200 OK"), "{text}");
+        let mut dribbler = dribble.await.unwrap();
+        let (closed, _) = read_until_closed(&mut dribbler, Duration::from_secs(3)).await;
+        assert!(closed.is_some(), "the dribbling client was not cut");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_connects_and_sends_nothing_is_disconnected() {
+        let (port, server) = limited(ConnectionLimits::new(ms(300), Duration::from_secs(60))).await;
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (closed, text) = read_until_closed(&mut c, Duration::from_secs(5)).await;
+        let took = closed.expect("a silent connection must be closed");
+        assert!(took < Duration::from_secs(3) && text.is_empty(), "{took:?} {text:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn with_no_limits_a_partial_head_stays_open() {
+        use tokio::io::AsyncWriteExt;
+        // The control: what every listener did before the limits existed.
+        let (port, server) = limited(ConnectionLimits::NONE).await;
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n").await.unwrap();
+        let (closed, _) = read_until_closed(&mut c, Duration::from_millis(1500)).await;
+        assert!(closed.is_none(), "an unlimited server kept the connection");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_idle_keep_alive_connection_is_closed_after_the_idle_time() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (port, server) = limited(ConnectionLimits::new(Duration::from_secs(30), ms(500))).await;
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(3), c.read(&mut buf)).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"), "answered once");
+        // The connection stays up for a while, then goes.
+        let (closed, _) = read_until_closed(&mut c, Duration::from_secs(5)).await;
+        let took = closed.expect("the idle connection must be closed");
+        assert!(took >= ms(300) && took < Duration::from_secs(4), "closed after {took:?}");
+        // A new connection still works.
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let (_, text) = read_until_closed(&mut c, Duration::from_secs(3)).await;
+        assert!(text.starts_with("HTTP/1.1 200") && text.ends_with("ok"), "{text}");
+        // The response keeps its length: the in-flight guard does not turn it into a chunked one.
+        assert!(text.to_ascii_lowercase().contains("content-length: 2") && !text.contains("chunked"), "{text}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_event_stream_and_a_slow_handler_outlive_the_idle_time() {
+        use tokio::io::AsyncWriteExt;
+        // Idle 300 ms; the stream is silent for 700 ms between events and lasts 2.1 s, the handler takes 0.9 s.
+        let (port, server) = limited(ConnectionLimits::new(Duration::from_secs(5), ms(300))).await;
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let (closed, text) = read_until_closed(&mut c, Duration::from_secs(8)).await;
+        let took = closed.expect("the stream ends by itself");
+        assert!(took >= Duration::from_millis(2000), "the stream was cut after {took:?}");
+        for n in 0..3 {
+            assert!(text.contains(&format!("event {n}")), "event {n} missing: {text}");
+        }
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let (_, text) = read_until_closed(&mut c, Duration::from_secs(5)).await;
+        assert!(text.ends_with("slow"), "{text}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_body_that_stops_arriving_is_cut() {
+        use tokio::io::AsyncWriteExt;
+        let app = Router::new().route(
+            "/echo",
+            axum::routing::post(|body: axum::body::Bytes| async move { format!("got {}", body.len()) }),
+        );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let limits = ConnectionLimits::new(Duration::from_secs(5), ms(400));
+        let server = tokio::spawn(serve_app_with(tcp, app, None, limits));
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nabc").await.unwrap();
+        let (closed, text) = read_until_closed(&mut c, Duration::from_secs(5)).await;
+        assert!(closed.is_some_and(|d| d < Duration::from_secs(3)), "{closed:?} {text}");
+        assert!(!text.contains("got 3"), "{text}");
         server.abort();
     }
 

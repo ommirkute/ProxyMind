@@ -81,6 +81,7 @@ impl From<AccountError> for AuthError {
             E::NotAuthorised => (StatusCode::FORBIDDEN, "not_authorised"),
             E::LastAdmin => (StatusCode::CONFLICT, "last_admin"),
             E::LastOwner => (StatusCode::CONFLICT, "last_owner"),
+            E::ProjectHasOwner => (StatusCode::FORBIDDEN, "project_has_owner"),
             E::SecondFactorRequired => (StatusCode::CONFLICT, "second_factor_required"),
             E::AlreadyEnrolled => (StatusCode::CONFLICT, "already_enrolled"),
             E::NotEnrolling => (StatusCode::CONFLICT, "not_enrolling"),
@@ -668,7 +669,7 @@ pub(crate) async fn auth_setup(
             // The first owner owns the default project when the server has one (an admin has no project access
             // otherwise); a server with an empty catalogue gets its projects from `proxymind server project create`.
             if let Some(project) = a.default_project()? {
-                a.set_membership(&user.id, &project, &user.id, Role::Owner)?;
+                a.grant_setup_owner(&user.id, &project)?;
             }
             a.login_password(&user.username, &b.password, &client)
         })
@@ -1007,6 +1008,8 @@ pub(crate) async fn auth_invite_create(
     };
     // Server administrators and the project's owners invite; nobody else. Not being an owner of the project named
     // is the same answer as the project not existing.
+    // An administrator who is not an owner of the project invites into it only when it has no active owner
+    // (`Accounts::create_invite` decides, F-36); the answer is then 403 `project_has_owner`.
     let owns = c.memberships.iter().any(|m| m.project_id == project && m.role == Role::Owner);
     if !c.user.server_admin && !owns {
         return Err(AuthError::new(StatusCode::FORBIDDEN, "not_authorised", "not authorised"));

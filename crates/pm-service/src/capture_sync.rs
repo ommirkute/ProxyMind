@@ -476,6 +476,60 @@ fn state_key(cfg: &CaptureConfig) -> String {
     format!("capture_sync:{hex}")
 }
 
+/// `<home>/capture-machine`: this machine's capture id.
+pub fn machine_id_path(home: &Path) -> PathBuf {
+    home.join("capture-machine")
+}
+
+/// This machine's capture id: 16 random lower-case hex digits, made once in `<home>/capture-machine` (0600, beside
+/// `capture.json`, never inside a project file, so a copied project file does not copy it) and kept. It survives
+/// `proxymind capture clear` and a new token: it names the machine, not the setup.
+pub fn machine_id(home: &Path) -> Result<String> {
+    let path = machine_id_path(home);
+    let valid = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let read = || -> Result<Option<String>> {
+        match std::fs::read_to_string(&path) {
+            Ok(t) if valid(t.trim()) => Ok(Some(t.trim().to_string())),
+            Ok(_) => Err(ServiceError::Invalid(format!(
+                "{} is damaged: delete it to get a new machine id (the next upload starts as a new origin)",
+                path.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ServiceError::Invalid(format!("reading {}: {e}", path.display()))),
+        }
+    };
+    if let Some(id) = read()? {
+        return Ok(id);
+    }
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 8];
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| ServiceError::Invalid("the system has no randomness for a machine id".into()))?;
+    let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    std::fs::create_dir_all(home).map_err(|e| ServiceError::Invalid(format!("creating {}: {e}", home.display())))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut f) => {
+            std::io::Write::write_all(&mut f, format!("{id}\n").as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| ServiceError::Invalid(format!("writing {}: {e}", path.display())))?;
+            Ok(id)
+        }
+        // Another process made it first: use theirs.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read()?.ok_or_else(|| ServiceError::Invalid(format!("{} is empty", path.display())))
+        }
+        Err(e) => Err(ServiceError::Invalid(format!("writing {}: {e}", path.display()))),
+    }
+}
+
 fn random_instance() -> String {
     use ring::rand::SecureRandom;
     let mut b = [0u8; 16];
@@ -635,10 +689,28 @@ fn stream_frame(
 }
 
 impl Service {
-    /// This local project's instance id for uploads: made once, then kept.
-    pub fn capture_instance(&self) -> Result<String> {
+    /// This local project's own id: made once, kept in the project file (and so copied with it).
+    fn capture_project_instance(&self) -> Result<String> {
         let fresh = random_instance();
         Ok(self.store.write(|s| s.init_setting(INSTANCE_KEY, &fresh))?)
+    }
+
+    /// Tells this service which folder holds the machine's capture files (`capture.json`, `capture-machine`), for a
+    /// process that does not start the background sync (`proxymind capture push`) and for tests. The first folder wins.
+    pub fn use_capture_home(&self, home: &Path) {
+        let _ = self.capture_home.set(home.to_path_buf());
+    }
+
+    /// The instance id uploads go under: the project's own id plus this machine's (F-35). Two copies of one project file
+    /// on two machines, or in two homes, are two origins on the server, so neither loses rows to the other's local ids.
+    /// Without a home folder (an embedded service) there is no machine to name and the plain project id is used, as
+    /// before.
+    pub fn capture_instance(&self) -> Result<String> {
+        let project = self.capture_project_instance()?;
+        match self.capture_home.get() {
+            Some(home) => Ok(format!("{project}_{}", machine_id(home)?)),
+            None => Ok(project),
+        }
     }
 
     fn sync_state(&self, cfg: &CaptureConfig) -> SyncState {
@@ -692,7 +764,13 @@ impl Service {
         out.in_scope_only = cfg.in_scope_only;
         out.server = Some(cfg.server.clone());
         out.project = Some(cfg.project.clone());
-        out.instance = self.store.read(|s| s.get_setting(INSTANCE_KEY)).ok().flatten();
+        // The id as uploads use it: read only, so looking at the status makes no file (the first upload does).
+        out.instance = self.store.read(|s| s.get_setting(INSTANCE_KEY)).ok().flatten().map(|project| {
+            match self.capture_home.get().map(|h| std::fs::read_to_string(machine_id_path(h))) {
+                Some(Ok(m)) => format!("{project}_{}", m.trim()),
+                _ => project,
+            }
+        });
         out.state = self.sync_state(&cfg);
         if let Ok((e, w, s)) =
             self.store.read(|s| s.capture_queue(out.state.exchange, out.state.ws_message, out.state.stream))

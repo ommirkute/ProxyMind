@@ -54,6 +54,15 @@ impl CaptureKind {
     }
 }
 
+/// The wire instance of an uploader is its local project's id and the machine's, `<project instance>_<machine id>`: two
+/// copies of one project file are two origins when they run on different machines (F-35). The machine id is 16 lower-case
+/// hex digits and the project instance has no `_`, so the split is unambiguous. `None` for a plain (older) instance.
+pub fn split_machine_instance(instance: &str) -> Option<(&str, &str)> {
+    let (project, machine) = instance.split_once('_')?;
+    let machine_ok = machine.len() == 16 && machine.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (machine_ok && project.len() >= 8 && !project.contains('_')).then_some((project, machine))
+}
+
 /// What one uploaded record is, once the service has checked and derived it.
 #[derive(Debug, Clone)]
 // One value per record of an upload, held only until its batch is committed: boxing the stream's three fields would
@@ -155,6 +164,14 @@ impl Store {
     ) -> Result<Vec<CaptureResult>> {
         let (text_of, extractor_set, index_inline) = (self.text_of, self.extractor_set, self.index_inline);
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A machine-qualified instance that has no history here takes over what its plain project instance did before
+        // the upgrade (F-35), once, before any record is looked up.
+        let mut seen_instances = std::collections::BTreeSet::new();
+        for rec in records {
+            if seen_instances.insert(rec.instance.as_str()) {
+                Self::adopt_legacy_instance(&tx, actor, &rec.instance)?;
+            }
+        }
         let mut results = Vec::with_capacity(records.len());
         let mut tallies: BTreeMap<(String, CaptureKind), Tally> = BTreeMap::new();
         let mut stored_ex: Vec<crate::CommittedExchange> = Vec::new();
@@ -299,6 +316,35 @@ impl Store {
             list.extend(stream_notes);
         }
         Ok(results)
+    }
+
+    /// The upgrade path of F-35. Before, an uploader's instance was its project's own id (`pmi-…`); now it is that id
+    /// plus the machine's (`pmi-…_<machine>`, see [`split_machine_instance`]). When `instance` is machine-qualified, has
+    /// no marks yet for `actor`, and the plain project instance has, the plain instance's origins and marks move to
+    /// `instance`: the upload that was under way carries on and nothing already stored is sent and stored again. The
+    /// first machine to upload after the upgrade claims the history; a copy of the project file on another machine
+    /// (the case the machine id exists for) finds nothing left to claim and starts clean. Returns whether it moved.
+    fn adopt_legacy_instance(tx: &rusqlite::Transaction<'_>, actor: &str, instance: &str) -> Result<bool> {
+        let Some((project, _machine)) = split_machine_instance(instance) else { return Ok(false) };
+        let has = |i: &str| -> rusqlite::Result<bool> {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM capture_marks WHERE actor = ?1 AND instance = ?2)",
+                params![actor, i],
+                |r| r.get(0),
+            )
+        };
+        if has(instance)? || !has(project)? {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE capture_origins SET instance = ?3 WHERE actor = ?1 AND instance = ?2",
+            params![actor, project, instance],
+        )?;
+        tx.execute(
+            "UPDATE capture_marks SET instance = ?3 WHERE actor = ?1 AND instance = ?2",
+            params![actor, project, instance],
+        )?;
+        Ok(true)
     }
 
     /// One whole stream: its row (with the totals the uploader recorded), its chunks in order, its end.

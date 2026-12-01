@@ -1256,10 +1256,12 @@ fn memberships_demotion_ends_sessions() {
         "owning p says nothing about another project"
     );
     // The last owner of a project is never demoted or removed (ADR-0022 step 6); with a second owner it is allowed.
-    assert!(matches!(e.acc.set_membership(&o.id, "p", &t.id, Role::Viewer), Err(AccountError::LastOwner)));
-    assert!(matches!(e.acc.remove_membership(&o.id, "p", &t.id), Err(AccountError::LastOwner)));
+    assert!(matches!(e.acc.set_membership(&t.id, "p", &t.id, Role::Viewer), Err(AccountError::LastOwner)));
+    assert!(matches!(e.acc.remove_membership(&t.id, "p", &t.id), Err(AccountError::LastOwner)));
     assert!(e.acc.validate_session(id).is_ok(), "a refused demotion ends nothing");
-    e.acc.set_membership(&o.id, "p", &o.id, Role::Owner).unwrap();
+    // The administrator is not an owner of a project that has one (F-36): the owner makes them one.
+    assert!(matches!(e.acc.set_membership(&o.id, "p", &o.id, Role::Owner), Err(AccountError::ProjectHasOwner)));
+    e.acc.set_membership(&t.id, "p", &o.id, Role::Owner).unwrap();
     e.acc.set_membership(&o.id, "p", &t.id, Role::Viewer).unwrap();
     assert!(e.acc.validate_session(id).is_err());
     assert_eq!(e.acc.memberships_of_user(&t.id).unwrap()[0].role, Role::Viewer);

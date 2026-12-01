@@ -830,3 +830,36 @@ async fn a_project_file_from_an_older_release_is_backed_up_before_it_is_migrated
     assert!(pm_service::pm_store::needs_migration(&backups[0]).unwrap(), "the snapshot is from before the migration");
     assert!(!pm_service::pm_store::needs_migration(&file).unwrap());
 }
+
+/// F-36: a server administrator who is not an owner invites only into a project that has no active owner; the answer
+/// is a 403 that says why, and the security log holds the invite that was made, never the one that was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_administrator_invites_only_into_a_project_with_no_active_owner() {
+    let m = start().await;
+    let alice = m.user("alice");
+    let p = m.project("Acme", &alice);
+    let admin = m.session_of(&m.admin);
+    let owner = m.session_of(&alice);
+    let invite = |project: &str| json!({ "role": "owner", "project_id": project });
+    let logged =
+        |m: &Multi| m.accounts.security_log(500).unwrap().iter().filter(|l| l.kind == "invite_created").count();
+    let before = logged(&m);
+
+    let (status, text) = m.call(&admin, "POST", "/api/v1/auth/invites", Some(&invite(&p))).await;
+    assert_eq!(status, 403, "{text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["code"], "project_has_owner", "{text}");
+    assert!(body["error"].as_str().unwrap().contains("no active owner"), "{text}");
+    assert_eq!(logged(&m), before, "a refused invite is not recorded as made");
+
+    // The owner is unaffected.
+    let (status, text) = m.call(&owner, "POST", "/api/v1/auth/invites", Some(&invite(&p))).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(logged(&m), before + 1);
+
+    // With the only owner disabled the project is ownerless: the administrator may (the recovery case).
+    m.accounts.disable_user(&m.admin.id, &alice.id).unwrap();
+    let (status, text) = m.call(&admin, "POST", "/api/v1/auth/invites", Some(&invite(&p))).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(logged(&m), before + 2);
+}

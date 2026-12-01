@@ -215,17 +215,26 @@ const TABLE_DECISIONS: &[(&str, &str)] = &[
     ("ai_scans", "model scan log, through the redactor"),
     ("attack_paths", "text an agent wrote, through the redactor"),
     ("model_snapshots", "the app model learned from recorded traffic"),
-    ("oast_interactions", "callbacks received"),
-    ("oast_payloads", "callback tokens of this project (open finding F-34: tokens travel in a file export)"),
-    ("oast_probes", "callback tokens of this project (open finding F-34)"),
-    ("approvals", "requests an agent made, as the gate showed them (open finding F-34: a person's raw request)"),
+    ("oast_interactions", "evidence: callbacks received are recorded traffic and stay as they came (ADR-0002)"),
+    ("oast_payloads", "scrubbed (F-34): the token is blanked (`removed-<id>`), the note stays"),
+    ("oast_probes", "scrubbed (F-34): the token is blanked, the check, title and finding link stay"),
+    (
+        "approvals",
+        "scrubbed (F-34): parameters, hash and summary blanked, pending or granted becomes denied; who, what, when stay",
+    ),
     ("scan_schedules", "scan settings; no credential (an identity is named, not carried)"),
-    ("scan_tasks", "scan state: URLs and counters (open finding F-34: the identity's session is not kept)"),
-    ("workflow_runs", "run records of a workflow (open finding F-34: extracted variables are in the record)"),
+    ("scan_tasks", "scan state: URLs and counters; the identity is named, its session is not kept"),
+    (
+        "workflow_runs",
+        "scrubbed (F-34): the values of the run's variables and a pending approval's summary are blanked",
+    ),
     ("integration_deliveries", "what was sent where: no credential"),
     ("identities", "scrubbed: cookies, header values, login steps, health request"),
-    ("settings", "per key: see SETTING_DECISIONS"),
-    ("audit_log", "the chain is never rewritten: credentials are never written into it (tested)"),
+    ("settings", "per key: see SETTING_DECISIONS; every `ui:*` key is deleted (SETTING_PREFIX_DECISIONS)"),
+    (
+        "audit_log",
+        "the chain is never rewritten and must verify: credentials are never written into it (tested: `the_audit_chain_holds_no_credential_whatever_the_action_was_given`)",
+    ),
     ("audit_checkpoints", "signed heads"),
     ("imported_audit", "an imported chain, read only"),
     ("imported_audit_segments", "an imported chain, read only"),
@@ -440,4 +449,259 @@ fn an_export_without_secrets_has_no_comment_text_a_revision_or_a_tombstones_text
     let full = Store::open_read_only(&whole.path).unwrap();
     assert!(full.all_text().unwrap().contains("C0MMENTSECRET2"), "the first revision is kept");
     assert_eq!(full.comment_revisions(edited.id).unwrap().len(), 2);
+}
+
+// ---- F-34: free-form and derived state ----------------------------------------------------------------------------
+
+/// How each family of settings keys that the code builds at run time (`format!("ui:{key}")`) is treated.
+const SETTING_PREFIX_DECISIONS: &[(&str, &str)] = &[
+    ("ui:", "deleted: the web UI's saved state; a Replay draft holds whole requests with their cookies and tokens"),
+    ("capture_sync:", "no secret: the upload cursors of this machine's capture sync (row ids and counters)"),
+];
+
+#[test]
+fn every_computed_setting_key_has_a_decision_in_the_export_scrub() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let known: Vec<&str> = SETTING_PREFIX_DECISIONS.iter().map(|d| d.0).collect();
+    let mut found = std::collections::BTreeSet::new();
+    for krate in ["pm-service", "pm-store"] {
+        let mut stack = vec![root.join(krate).join("src")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    for line in std::fs::read_to_string(&path).unwrap().lines() {
+                        // `set_setting(&format!("prefix:{key}"), ...)` and `get_setting(...)`.
+                        for call in ["set_setting(&format!(\"", "get_setting(&format!(\"", "init_setting(&format!(\""] {
+                            if let Some((_, rest)) = line.split_once(call)
+                                && let Some((prefix, _)) = rest.split_once(['{', '"'])
+                                && prefix.ends_with(':')
+                            {
+                                found.insert(prefix.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(found.contains("ui:"), "the scan finds the UI's keys: {found:?}");
+    let undecided: Vec<&String> = found.iter().filter(|p| !known.contains(&p.as_str())).collect();
+    assert!(
+        undecided.is_empty(),
+        "settings keys built at run time have no decision for the export without secrets: {undecided:?}. If they can \
+         hold a credential or a request, delete them in pm-store/src/scrub.rs; list them here with the reason."
+    );
+}
+
+/// id, status, actor, created_ms, action, params, params_hash, summary of an approval.
+type ApprovalCols = (String, String, String, i64, String, String, String, String);
+
+const F34_DRAFT: &str = "F34_REPLAY_DRAFT_SECRET";
+const F34_APPROVAL: &str = "F34_APPROVAL_SECRET";
+const F34_RUN: &str = "F34_RUN_VARIABLE_SECRET";
+const F34_TOKEN: &str = "f34cbtoken0123456789";
+
+fn seed_free_form_state(path: &std::path::Path) {
+    let c = rusqlite::Connection::open(path).unwrap();
+    let ui = |key: &str, value: serde_json::Value| {
+        c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", rusqlite::params![key, value.to_string()])
+            .unwrap();
+    };
+    let request = format!("GET /me HTTP/1.1\r\nHost: shop.test\r\nCookie: sid={F34_DRAFT}\r\n\r\n");
+    ui("ui:replay", json!({ "tabs": [{ "title": "me", "request": request }] }));
+    ui("ui:repeater", json!({ "tabs": [{ "request": request }] }));
+    ui("ui:history-filters", json!([{ "name": "mine", "query": format!("header.cookie ~ {F34_DRAFT}") }]));
+    ui("ui:a-draft-the-ui-learns-later", json!({ "raw": request }));
+    c.execute("INSERT INTO settings (key, value) VALUES ('capture_sync:0123', '{\"exchange\":5}')", []).unwrap();
+    let approval = |id: &str, status: &str, decided: Option<&str>| {
+        let params = json!({ "request": format!("POST /pay HTTP/1.1\r\n\r\ncard={F34_APPROVAL}") }).to_string();
+        c.execute(
+            "INSERT INTO approvals (id, created_ms, actor, action, tier, target, summary, params, params_hash, status, \
+                                    decided_by, decided_ms)
+             VALUES (?1, 1000, 'agent:claude', 'send_request', 'active', 'https://shop.test/pay', ?2, ?3, 'abc123', ?4, \
+                     ?5, ?6)",
+            rusqlite::params![
+                id,
+                format!("POST https://shop.test/pay?token={F34_APPROVAL}"),
+                params,
+                status,
+                decided,
+                decided.map(|_| 2000)
+            ],
+        )
+        .unwrap();
+    };
+    approval("apr_pending", "pending", None);
+    approval("apr_approved", "approved", Some("human:local"));
+    approval("apr_used", "used", Some("human:local"));
+    approval("apr_denied", "denied", Some("human:local"));
+    let record = json!({
+        "id": 1, "workflow_id": 1, "workflow_name": "login", "actor": "human:local", "trigger": "manual",
+        "status": "ok", "started_ms": 1, "duration_ms": 5, "sends": 1, "exchanges": [7],
+        "steps": [{ "step": 1, "kind": "send", "status": "ok", "message": "sent", "exchange_id": 7, "elapsed_ms": 4 }],
+        "variables": { "csrf": F34_RUN, "session": format!("{F34_RUN}2") },
+        "assertions": [{ "step": 2, "ok": true, "message": "status is 200" }]
+    });
+    c.execute(
+        "INSERT INTO workflow_runs (workflow_id, workflow_name, actor, trigger, status, started_ms, record)
+         VALUES (1, 'login', 'human:local', 'manual', 'ok', 1, ?1)",
+        [record.to_string()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO oast_payloads (token, note, actor, created_ms) VALUES (?1, 'ssrf in /fetch', 'human:local', 1)",
+        [F34_TOKEN],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO oast_payloads (token, note, actor, created_ms) VALUES (?1, 'second', 'human:local', 2)",
+        [format!("{F34_TOKEN}b")],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO oast_probes (token, check_name, vuln_class, title, severity, exchange_id, actor, deadline_ms, \
+                                  created_ms)
+         VALUES (?1, 'ssrf', 'ssrf', 'Blind SSRF in /fetch', 'high', 1, 'human:local', 9, 1)",
+        [F34_TOKEN],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO oast_interactions (token, protocol, remote, method, path, raw, ts_ms)
+         VALUES (?1, 'http', '203.0.113.5', 'GET', '/x', 'GET /x HTTP/1.1', 5)",
+        [F34_TOKEN],
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_export_without_secrets_drops_drafts_and_blanks_approvals_runs_and_callback_tokens() {
+    let dir = temp("f34");
+    let path = dir.join("p.pmproj");
+    drop(Store::open(&path).unwrap());
+    seed_free_form_state(&path);
+    let svc = Service::new(Store::open(&path).unwrap(), Policy::new(Roe::parse(ROE).unwrap())).unwrap();
+    svc.attach_plugin_home(dir.join("home"));
+    let human = Actor { kind: ActorKind::Human, name: "local".into() };
+    let out = dir.join("exports");
+    let made = svc.project_export(&human, ProjectExportOptions::default(), &out).unwrap();
+    let report = made.scrub.clone().expect("a scrubbed export reports what it did");
+    assert_eq!((report.ui_drafts, report.approvals, report.workflow_runs, report.oast_tokens), (4, 4, 1, 3));
+
+    let copy = Store::open_read_only(&made.path).unwrap();
+    let text = copy.all_text().unwrap();
+    for secret in [F34_DRAFT, F34_APPROVAL, F34_RUN] {
+        assert!(!text.contains(secret), "{secret} is in the export");
+    }
+    // Drafts: every ui:* key is gone (a key the UI learns later is covered too); the capture cursors are not a draft.
+    for key in ["ui:replay", "ui:repeater", "ui:history-filters", "ui:a-draft-the-ui-learns-later"] {
+        assert_eq!(copy.get_setting(key).unwrap(), None, "{key}");
+    }
+    assert!(copy.get_setting("capture_sync:0123").unwrap().is_some());
+    // Approvals keep who, what, when and how it ended; nothing live is left in them.
+    let conn = rusqlite::Connection::open_with_flags(&made.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let rows: Vec<ApprovalCols> = conn
+        .prepare(
+            "SELECT id, status, actor, created_ms, action, params, params_hash, summary FROM approvals ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let by_id = |id: &str| rows.iter().find(|r| r.0 == id).unwrap();
+    assert_eq!(rows.len(), 4);
+    for r in &rows {
+        assert_eq!(
+            (r.2.as_str(), r.3, r.4.as_str(), r.5.as_str(), r.6.as_str()),
+            ("agent:claude", 1000, "send_request", "{}", "")
+        );
+        assert_eq!(r.7, "[removed from this export]");
+    }
+    assert_eq!(by_id("apr_pending").1, "denied", "an approval that could still act does not travel as one");
+    assert_eq!(by_id("apr_approved").1, "denied");
+    assert_eq!(by_id("apr_used").1, "used");
+    assert_eq!(by_id("apr_denied").1, "denied");
+    // Workflow runs keep their shape and lose the values.
+    let record: String = conn.query_row("SELECT record FROM workflow_runs", [], |r| r.get(0)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(v["variables"], json!({ "csrf": "", "session": "" }));
+    assert_eq!(
+        (v["status"].as_str(), v["steps"][0]["message"].as_str(), v["exchanges"][0].as_i64()),
+        (Some("ok"), Some("sent"), Some(7))
+    );
+    // Callback tokens: blank, but the notes, titles and the received callbacks stay.
+    let tokens: Vec<(String, String)> = conn
+        .prepare("SELECT token, note FROM oast_payloads ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        tokens,
+        [("removed-1".to_string(), "ssrf in /fetch".to_string()), ("removed-2".into(), "second".into())]
+    );
+    let probe: (String, String) =
+        conn.query_row("SELECT token, title FROM oast_probes", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(probe, (String::new(), "Blind SSRF in /fetch".to_string()));
+    let seen: i64 = conn.query_row("SELECT count(*) FROM oast_interactions", [], |r| r.get(0)).unwrap();
+    assert_eq!(seen, 1, "callbacks that arrived are recorded traffic and stay (ADR-0002)");
+
+    // The chain was not touched and still verifies, in the live project and in the copy, against the checkpoint.
+    svc.audit_verify().unwrap();
+    let records = copy.audit_records().unwrap();
+    pm_service::pm_policy::checkpoint::check(&made.checkpoint, &records, None, Some(&made.project_id)).unwrap();
+    // The live project keeps all of it, and a second pass of the scrub finds nothing more to do.
+    assert!(svc.store_handle().read(|s| s.all_text()).unwrap().contains(F34_DRAFT));
+    let mut again = Store::open(&made.path).unwrap();
+    let r2 = scrub_secrets(&mut again).unwrap();
+    assert_eq!((r2.ui_drafts, r2.workflow_runs, r2.oast_tokens), (0, 0, 0));
+    // An export with secrets keeps every one of them.
+    let whole = svc.project_export(&human, ProjectExportOptions { secrets: true, sealed: false }, &out).unwrap();
+    let text = Store::open_read_only(&whole.path).unwrap().all_text().unwrap();
+    for secret in [F34_DRAFT, F34_APPROVAL, F34_RUN, F34_TOKEN] {
+        assert!(text.contains(secret), "{secret} is missing from the export with secrets");
+    }
+}
+
+/// The audit chain is never rewritten and travels in every export, so what is written into it must hold no credential
+/// (F-34 residual): the actions that take a secret as input are driven here with seeded values, and no record, in the
+/// live chain or in an export without secrets, has one of them.
+#[test]
+fn the_audit_chain_holds_no_credential_whatever_the_action_was_given() {
+    let dir = temp("f34-audit");
+    let svc = Service::new(Store::open(&dir.join("p.pmproj")).unwrap(), Policy::new(Roe::parse(ROE).unwrap())).unwrap();
+    svc.attach_plugin_home(dir.join("home"));
+    let human = Actor { kind: ActorKind::Human, name: "local".into() };
+    svc.ui_state_put(&human, "replay", &json!({ "request": "GET / HTTP/1.1\r\nCookie: sid=F34_AUDIT_UI" })).unwrap();
+    let ident = serde_json::from_value(json!({
+        "name": "alice", "role": "user",
+        "auth": { "cookies": [["sid", "F34_AUDIT_COOKIE"]], "headers": [["Authorization", "Bearer F34_AUDIT_BEARER"]] },
+        "health": { "url": "http://shop.test/me", "request": "GET /me HTTP/1.1\r\nHost: shop.test\r\nX: F34_AUDIT_HEALTH\r\n\r\n" },
+        "login": { "steps": [{ "url": "http://shop.test", "request": "POST /l HTTP/1.1\r\n\r\npw=F34_AUDIT_LOGIN" }] }
+    }))
+    .unwrap();
+    svc.identity_set(&human, ident).unwrap();
+    let net = serde_json::from_value(json!({
+        "upstream_rules": [{ "via": "http://proxy.test:3128", "username": "u", "password": "F34_AUDIT_PROXY" }]
+    }))
+    .unwrap();
+    svc.network_set(&human, net).unwrap();
+    let audit = |s: &Store| -> String {
+        s.audit_records()
+            .unwrap()
+            .into_iter()
+            .map(|r| format!("{} {} {}", r.actor, r.action, r.detail))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let live = svc.store_handle().read(|s| Ok::<_, anyhow::Error>(audit(s))).unwrap();
+    assert!(live.contains("identity") && live.contains("network"), "the actions are recorded: {live}");
+    assert!(!live.contains("F34_AUDIT"), "a credential was written into the audit chain: {live}");
+    let made = svc.project_export(&human, ProjectExportOptions::default(), &dir.join("exports")).unwrap();
+    assert!(!audit(&Store::open_read_only(&made.path).unwrap()).contains("F34_AUDIT"));
+    svc.audit_verify().unwrap();
 }
