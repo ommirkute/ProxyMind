@@ -463,6 +463,22 @@ fn a_removal_releases_too_and_a_change_between_working_roles_does_not() {
 }
 
 #[test]
+fn an_account_reset_signs_the_person_out_but_keeps_their_assigned_work() {
+    // An enrolment link resets an account, it does not remove a member: the sessions stop counting at once, and the
+    // items stay with the person.
+    let w = world();
+    seed_work(&w);
+    let mut sub = w.svc.subscribe();
+    drain(&mut sub);
+    w.svc.principals_of_user_signed_out("u_tess");
+    assert!(w.svc.assignments_list(&actor("human:tess"), &AssignmentsQuery::default()).is_err(), "signed out at once");
+    assert!(assignment_events(&mut sub).is_empty(), "nothing released");
+    assert!(audit_actions(&w.svc, "assignment_released").is_empty());
+    let tess = list(&w.svc, "human:alice", &AssignmentsQuery { assignee: Some("tess".into()), ..Default::default() });
+    assert_eq!(tess.len(), 2, "{tess:?}");
+}
+
+#[test]
 fn a_release_is_one_transaction_that_a_failure_leaves_whole() {
     // Rows are cleared together or not at all: a store write that fails changes nothing.
     let w = world();

@@ -785,15 +785,24 @@ impl Service {
     /// A demotion to viewer or a removal also releases what the person was assigned (ADR-0025): open work is never
     /// silently stuck with someone who cannot see it.
     pub fn principals_of_user_changed(&self, user_id: &str, role: Option<Role>) {
-        {
-            let mut a = self.access.write();
-            for p in a.principals.values_mut().filter(|p| p.user_id.as_deref() == Some(user_id)) {
-                p.role = role.map_or(Role::Viewer, |r| p.role.min(r));
-                p.account_role = Some(role.unwrap_or(Role::Viewer));
-            }
-        }
+        self.lower_registered_principals(user_id, role);
         if matches!(role, None | Some(Role::Viewer)) {
             self.release_assignments_of(user_id, if role.is_none() { "removed" } else { "demoted" });
+        }
+    }
+
+    /// The account's sessions and tokens stop counting until it signs in again (an enrolment link was made for it):
+    /// its registered principals drop to viewer at once, as for a removal, but its membership is unchanged, so its
+    /// assigned work stays with it.
+    pub fn principals_of_user_signed_out(&self, user_id: &str) {
+        self.lower_registered_principals(user_id, None);
+    }
+
+    fn lower_registered_principals(&self, user_id: &str, role: Option<Role>) {
+        let mut a = self.access.write();
+        for p in a.principals.values_mut().filter(|p| p.user_id.as_deref() == Some(user_id)) {
+            p.role = role.map_or(Role::Viewer, |r| p.role.min(r));
+            p.account_role = Some(role.unwrap_or(Role::Viewer));
         }
     }
 

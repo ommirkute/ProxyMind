@@ -304,8 +304,8 @@ Each step ships alone with tests and extends the access matrix and the isolation
      a stranger and an unknown name give the same `422 assignee_not_assignable`. Moving the state of an item nobody holds is `422 not_assigned`. A new holder starts the item at `open` unless the request says a
      state. The whole of a change (read, write, audit, event) is under one lock per project, so two testers racing end with one row and the last `assignment_set` record is the row's. Single-user mode: the one
      implicit person `local` (`human:local`), whatever the local actor is called; the members list has that one entry.
-   - **Leaving the team.** `principals_of_user_changed` releases when the role is `None` or `viewer` (reasons `removed` and `demoted` in the audit detail). The hook is also called for an enrolment link, so
-     that case releases too (the account was reset, not removed; the items are only unassigned). Two additions the ADR did not name, because the hook only reaches the projects that are open and only the
+   - **Leaving the team.** `principals_of_user_changed` releases when the role is `None` or `viewer` (reasons `removed` and `demoted` in the audit detail). An enrolment link (the account is reset, not
+     removed) calls `principals_of_user_signed_out` instead: its sessions stop counting at once, and its assigned work stays with it. Two additions the ADR did not name, because the hook only reaches the projects that are open and only the
      routes that call it: `Service::assignments_sweep` releases the items of anyone who is no longer an owner or tester according to the directory, run by the project host when it opens a project (members
      who left while it was closed) and for every open project when an administrator disables an account; `MemberDirectory::try_members` tells an unreadable account store from an empty team, and the sweep
      does nothing for the former. The audit principal of a release is the request's when it belongs to this project (the owner who demoted), else `scanner:assignments`; the event's `by` is `system` then. The
