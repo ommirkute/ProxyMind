@@ -315,6 +315,23 @@ pub(crate) struct MeResponse {
     passkey_count: usize,
     /// The server requires a passkey and this account has none: the session may only enrol one.
     passkey_enrolment_required: bool,
+    /// Whether this person appears in a project's presence (the preference `presence_share`, on by default).
+    presence_share: bool,
+}
+
+/// Body of `PUT /auth/preferences`: the preferences to change.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PreferencesBody {
+    /// Appear in presence ("who is here now") of the projects this person works on. On by default.
+    #[serde(default)]
+    presence_share: Option<bool>,
+}
+
+/// The preferences as they are now.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct PreferencesResponse {
+    presence_share: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -754,6 +771,8 @@ pub(crate) async fn auth_invite_accept(
 pub(crate) async fn auth_me(State(st): State<AppState>, me: Me) -> AuthResult {
     let sm = server(&st)?;
     let c = signed_in(&me)?;
+    let uid = c.user.id.clone();
+    let presence_share = sm.run(move |a| a.presence_share(&uid)).await?.unwrap_or(true);
     Ok(reply(
         StatusCode::OK,
         &MeResponse {
@@ -765,9 +784,33 @@ pub(crate) async fn auth_me(State(st): State<AppState>, me: Me) -> AuthResult {
             fresh: sm.fresh(&c.session),
             passkey_count: c.passkeys,
             passkey_enrolment_required: c.passkey_enrolment_required(),
+            presence_share,
         },
         &[],
     ))
+}
+
+/// The person's own preferences (a session only). Turning presence sharing off tells every open project, so they leave
+/// presence at once; turning it on shows from their next event stream.
+pub(crate) async fn auth_preferences(State(st): State<AppState>, me: Me, Json(b): Json<PreferencesBody>) -> AuthResult {
+    let sm = server(&st)?;
+    let c = signed_in(&me)?;
+    let uid = c.user.id.clone();
+    let share = sm
+        .run(move |a| -> Result<bool, AccountError> {
+            if let Some(s) = b.presence_share {
+                a.set_presence_share(&uid, s)?;
+            }
+            a.presence_share(&uid)
+        })
+        .await??;
+    let id = c.user.id.clone();
+    if let Some(host) = &st.host {
+        host.for_each_open(|s| s.presence_pref_changed(&id, share));
+    } else if let Some((local, _)) = &st.local {
+        local.presence_pref_changed(&id, share);
+    }
+    Ok(reply(StatusCode::OK, &PreferencesResponse { presence_share: share }, &[]))
 }
 
 pub(crate) async fn auth_logout(State(st): State<AppState>, me: Me) -> AuthResult {

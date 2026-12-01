@@ -173,6 +173,12 @@ impl pm_service::MemberDirectory for MembersCheck {
         }
         Some(out)
     }
+
+    /// The person's own `presence_share` preference; an account store that cannot be read means "no": presence is never shown
+    /// for someone who may have turned it off.
+    fn shares_presence(&self, user_id: &str) -> bool {
+        self.0.presence_share(user_id).unwrap_or(false)
+    }
 }
 
 /// A passphrase on its way to a key derivation (ADR-0023 step 5). It has no `Debug` text, no `Display`, no `Clone`, a

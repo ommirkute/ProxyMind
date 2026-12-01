@@ -166,6 +166,7 @@ const SETTING_DECISIONS: &[(&str, &str)] = &[
         "no secret: where each secret is kept (slot to `saved` or `env:NAME`); the values are in the home",
     ),
     ("capture", "no secret: the in-scope-only flag"),
+    ("presence.enabled", "no secret: an owner's switch for presence, true or false"),
     ("devices", "no secret: client address to device name"),
     ("history_recording", "no secret: recording switches"),
     ("report_templates", "no secret: report layout"),

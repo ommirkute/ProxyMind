@@ -53,10 +53,13 @@ pub enum Topic {
     /// Who holds which finding or Organizer item, and in what state (ADR-0025): ids, handles and state words, for people with a
     /// working role only.
     Assignments,
+    /// Who is looking at what right now (ADR-0025): a person's views as page words and object ids, never a URL or a title.
+    /// For people with a working role only.
+    Presence,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 17] = [
+    pub const ALL: [Topic; 18] = [
         Topic::Exchanges,
         Topic::Findings,
         Topic::Scans,
@@ -74,6 +77,7 @@ impl Topic {
         Topic::Project,
         Topic::Comments,
         Topic::Assignments,
+        Topic::Presence,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -95,6 +99,7 @@ impl Topic {
             Topic::Project => "project",
             Topic::Comments => "comments",
             Topic::Assignments => "assignments",
+            Topic::Presence => "presence",
         }
     }
 
@@ -250,6 +255,15 @@ pub enum Event {
         state: String,
         by: String,
     },
+    /// What one person shows in presence changed (ADR-0025): `user` is the account id, `name` the handle and `views` one
+    /// `{ page, object }` per visible tab, in the order the tabs opened. Empty `views` means the person left. Page words from
+    /// a fixed list and object ids only: never a URL, a title or any text. Coalesced to one event per person per 250 ms. Only
+    /// owners and testers who are people get it.
+    PresenceChanged {
+        user: String,
+        name: String,
+        views: Vec<crate::presence::PresenceView>,
+    },
 }
 
 impl Event {
@@ -273,6 +287,7 @@ impl Event {
             Event::ProjectNotice { .. } => Topic::Project,
             Event::CommentChanged { .. } => Topic::Comments,
             Event::AssignmentChanged { .. } => Topic::Assignments,
+            Event::PresenceChanged { .. } => Topic::Presence,
         }
     }
 }
@@ -511,6 +526,7 @@ impl Service {
             Topic::Project => Perm::Info,
             Topic::Comments => Perm::CommentsRead,
             Topic::Assignments => Perm::AssignmentsRead,
+            Topic::Presence => Perm::PresenceUse,
         }
     }
 

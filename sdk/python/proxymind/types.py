@@ -2918,6 +2918,8 @@ class MeResponse(TypedDict):
     passkey_count: int
     # The server requires a passkey and this account has none: the session may only enrol one.
     passkey_enrolment_required: bool
+    # Whether this person appears in a project's presence (the preference `presence_share`, on by default).
+    presence_share: bool
     project_id: str
     # The user's role on the served project; absent for a server admin who is not a member.
     role: _t.Optional[str]
@@ -3652,6 +3654,86 @@ class Point(TypedDict):
 
 
 PointKind = _t.Literal["query", "form", "json", "path", "cookie", "header", "body", "request", "name", "nested", "xml"]
+
+class PreferencesBody(TypedDict, total=False):
+    """Body of `PUT /auth/preferences`: the preferences to change."""
+    # Appear in presence ("who is here now") of the projects this person works on. On by default.
+    presence_share: _t.Optional[bool]
+
+
+class PreferencesResponse(TypedDict):
+    """The preferences as they are now."""
+    presence_share: bool
+
+
+class PresenceList(TypedDict):
+    """Answer of `GET /presence`."""
+    # Whether the project shows presence now: the owner's choice, or by default whether it has two working members; never
+    # in single-user mode.
+    enabled: bool
+    # Who is here now, one row per person with at least one visible tab, ordered by handle.
+    rows: _t.List["PresenceRow"]
+    # What an owner set (`null`: never set, the default applies).
+    set: _t.Optional[bool]
+
+
+class PresenceObject(TypedDict):
+    """The object a view is about."""
+    # The object's id (at least 1).
+    id: int
+    # `exchange` or `finding`.
+    kind: _t.Literal["exchange", "finding"]
+
+
+class PresenceRow(TypedDict):
+    """One person in presence: the same for every tab they have open."""
+    # The handle.
+    name: str
+    # The account id.
+    user: str
+    # One view per visible tab.
+    views: _t.List["PresenceView"]
+    # Whether this is the caller.
+    you: bool
+
+
+class PresenceSettings(TypedDict):
+    """Body of `PUT /presence/settings`."""
+    # Presence on or off for the whole project.
+    enabled: bool
+
+
+class PresenceState(TypedDict):
+    """Whether presence is on for the project, and what an owner chose."""
+    # Whether the project shows presence now: the owner's choice, or by default whether it has two working members; never
+    # in single-user mode.
+    enabled: bool
+    # What an owner set (`null`: never set, the default applies).
+    set: _t.Optional[bool]
+
+
+class _PresenceUpdateRequired(TypedDict):
+    # The id the stream's `hello` event gave this tab.
+    presence_id: str
+
+
+class PresenceUpdate(_PresenceUpdateRequired, total=False):
+    """Body of `PUT /presence`: the view of one tab, sent only when it changes."""
+    # The exchange or finding the tab has open on that page, if any. Needs a page.
+    object: _t.Optional["PresenceObject"]
+    # A page of the fixed list, or `null` while the tab is hidden ("away"). Never a URL or a title.
+    page: _t.Optional[str]
+
+
+class _PresenceViewRequired(TypedDict):
+    # A page of the fixed list (`history`, `findings`, `issues`, `replay`, `organizer`, ...).
+    page: str
+
+
+class PresenceView(_PresenceViewRequired, total=False):
+    """What one tab is looking at: a page of the fixed list and perhaps one object on it."""
+    object: _t.Optional["PresenceObject"]
+
 
 class Preset(TypedDict):
     description: str

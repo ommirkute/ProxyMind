@@ -12,9 +12,9 @@ use pm_service::*;
 
 use crate::auth_api::{
     EnrolBeginBody, EnrolConfirmBody, InviteAcceptBody, InviteCreateBody, InviteCreated, InviteView, LoginBody,
-    LoginResponse, MeResponse, MemberRoleBody, MemberView, OkResponse, PasswordBody, RecoveryCodesResponse,
-    RevokeAllBody, RevokedResponse, SecondFactorBody, SessionView, SetupBody, StateResponse, TotpConfirmBody,
-    TotpEnrolmentResponse, UserView,
+    LoginResponse, MeResponse, MemberRoleBody, MemberView, OkResponse, PasswordBody, PreferencesBody,
+    PreferencesResponse, RecoveryCodesResponse, RevokeAllBody, RevokedResponse, SecondFactorBody, SessionView,
+    SetupBody, StateResponse, TotpConfirmBody, TotpEnrolmentResponse, UserView,
 };
 use crate::contracts::{Operation, op};
 use crate::egress_api::EgressView;
@@ -190,6 +190,12 @@ pub fn operations() -> Vec<Operation> {
             .out::<Vec<AssignableMember>>(),
         op("put", "/assignments/{kind}/{id}", "assignment_set", "Assign, reassign or unassign a finding (`kind` finding) or an Organizer item (`organizer`) and move its state: `assignee` is a member's handle (an owner or tester, else `422 assignee_not_assignable`), `unassign` frees it, `state` is open, in_progress, review or done. Owners and testers only.")
             .body::<AssignmentSet>().out::<AssignmentView>(),
+        op("get", "/presence", "presence_list", "Who is here now, one row per person with the pages, findings or exchanges their open tabs show, and whether presence is on for the project. Owners and testers who are people only (a viewer, an agent or a token neither appears nor sees).")
+            .out::<PresenceList>(),
+        op("put", "/presence", "presence_set", "Say what one tab is looking at, when it changes: `presence_id` from the `hello` event of the event stream, a `page` from the fixed list (`null` while the tab is hidden) and perhaps an `object` of kind exchange or finding. Never a URL or a title: a page outside the list is `422 presence_page`, an unknown key is refused, two updates a second for a tab and thirty a minute for a person are the limit (`429 presence_rate`). An id that is not the caller's, or is gone, is 404. Owners and testers who are people only.")
+            .body::<PresenceUpdate>().json("Object with `ok`."),
+        op("put", "/presence/settings", "presence_settings_set", "An owner's switch for presence in the whole project (on by default once the project has two working members). Off empties presence at once; on shows from the streams opened afterwards. Audited.")
+            .body::<PresenceSettings>().out::<PresenceState>(),
         op("get", "/comments/{id}/history", "comment_history", "Every revision of a comment: for its author while it lives, and for an owner always.")
             .out::<Vec<CommentRevisionView>>(),
         op("post", "/engage/comments", "engage_comments", "Comments found in recorded responses.").body::<EngageFilter>().out::<Vec<FoundComment>>(),
@@ -368,6 +374,7 @@ pub fn operations() -> Vec<Operation> {
         op("post", "/auth/login/enrol/confirm", "auth_login_enrol_confirm", "Server mode: confirm the first enrolment with a code. Signs in and returns the recovery codes once.").server().body::<EnrolConfirmBody>().out::<LoginResponse>(),
         op("post", "/auth/invite/accept", "auth_invite_accept", "Server mode: accept an invite (choose a username and password); continues like the password step.").server().body::<InviteAcceptBody>().out::<LoginResponse>(),
         op("get", "/auth/me", "auth_me", "Server mode: the signed-in account, its role on this project and its session.").server().out::<MeResponse>(),
+        op("put", "/auth/preferences", "auth_preferences", "Server mode: the signed-in person's own preferences (a session only, not a token): `presence_share` says whether they appear in a project's presence (on by default). Turning it off removes them from presence at once; the answer is the preferences as they are now.").server().body::<PreferencesBody>().out::<PreferencesResponse>(),
         op("post", "/auth/logout", "auth_logout", "Server mode: end this session.").server().out::<OkResponse>(),
         op("get", "/auth/sessions", "auth_sessions", "Server mode: the signed-in user's live sessions.").server().out::<Vec<SessionView>>(),
         op("post", "/auth/sessions/revoke-all", "auth_sessions_revoke_all", "Server mode: sign out everywhere (optionally keeping this session).").server().body::<RevokeAllBody>().out::<RevokedResponse>(),

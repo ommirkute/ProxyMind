@@ -2896,6 +2896,8 @@ export interface MeResponse {
   passkey_count: number;
   /** The server requires a passkey and this account has none: the session may only enrol one. */
   passkey_enrolment_required: boolean;
+  /** Whether this person appears in a project's presence (the preference `presence_share`, on by default). */
+  presence_share: boolean;
   project_id: string;
   /** The user's role on the served project; absent for a server admin who is not a member. */
   role: string | null;
@@ -3636,6 +3638,84 @@ export type PointKind =
   | "nested"
   /** Text of an element in an XML body. */
   | "xml";
+
+/** Body of `PUT /auth/preferences`: the preferences to change. */
+export interface PreferencesBody {
+  /** Appear in presence ("who is here now") of the projects this person works on. On by default. */
+  presence_share?: boolean | null;
+}
+
+/** The preferences as they are now. */
+export interface PreferencesResponse {
+  presence_share: boolean;
+}
+
+/** Answer of `GET /presence`. */
+export interface PresenceList {
+  /**
+   * Whether the project shows presence now: the owner's choice, or by default whether it has two working members; never
+   * in single-user mode.
+   */
+  enabled: boolean;
+  /** Who is here now, one row per person with at least one visible tab, ordered by handle. */
+  rows: PresenceRow[];
+  /** What an owner set (`null`: never set, the default applies). */
+  set: boolean | null;
+}
+
+/** The object a view is about. */
+export interface PresenceObject {
+  /** The object's id (at least 1). */
+  id: number;
+  /** `exchange` or `finding`. */
+  kind: "exchange" | "finding";
+}
+
+/** One person in presence: the same for every tab they have open. */
+export interface PresenceRow {
+  /** The handle. */
+  name: string;
+  /** The account id. */
+  user: string;
+  /** One view per visible tab. */
+  views: PresenceView[];
+  /** Whether this is the caller. */
+  you: boolean;
+}
+
+/** Body of `PUT /presence/settings`. */
+export interface PresenceSettings {
+  /** Presence on or off for the whole project. */
+  enabled: boolean;
+}
+
+/** Whether presence is on for the project, and what an owner chose. */
+export interface PresenceState {
+  /**
+   * Whether the project shows presence now: the owner's choice, or by default whether it has two working members; never
+   * in single-user mode.
+   */
+  enabled: boolean;
+  /** What an owner set (`null`: never set, the default applies). */
+  set: boolean | null;
+}
+
+/** Body of `PUT /presence`: the view of one tab, sent only when it changes. */
+export interface PresenceUpdate {
+  /** The exchange or finding the tab has open on that page, if any. Needs a page. */
+  object?: PresenceObject | null;
+  /** A page of the fixed list, or `null` while the tab is hidden ("away"). Never a URL or a title. */
+  page?: string | null;
+  /** The id the stream's `hello` event gave this tab. */
+  presence_id: string;
+}
+
+/** What one tab is looking at: a page of the fixed list and perhaps one object on it. */
+export interface PresenceView {
+  object?: PresenceObject | null;
+  /** A page of the fixed list (`history`, `findings`, `issues`, `replay`, `organizer`, ...). */
+  page: string;
+}
 
 export interface Preset {
   description: string;

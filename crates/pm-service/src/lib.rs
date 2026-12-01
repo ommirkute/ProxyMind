@@ -60,6 +60,7 @@ mod network;
 mod openapi;
 mod organizer;
 mod plugins;
+mod presence;
 mod proof;
 mod protobuf;
 mod prove_auto;
@@ -151,6 +152,11 @@ pub use openapi::{OpenApiImportRequest, OpenApiImportResult, SentExample};
 pub use organizer::{ORGANIZER_STATUSES, OrganizerItem, OrganizerUpdate};
 pub use plugins::{HookInfo, PluginCheckIssue, PluginCheckRequest, PluginCheckResult, PluginInfo, PluginsView};
 pub use pm_store::ApprovalRow;
+pub use presence::{
+    PRESENCE_ENTRIES_MAX, PRESENCE_OBJECT_KINDS, PRESENCE_PAGES, PRESENCE_SETTING, PRESENCE_STALE,
+    PRESENCE_STREAMS_PER_PERSON, PresenceGuard, PresenceList, PresenceObject, PresenceRow, PresenceSettings,
+    PresenceState, PresenceUpdate, PresenceView,
+};
 pub use proof::{ProofRequest, ProofResult};
 pub use prove_auto::{FindingProve, ProveSweep};
 pub use race::{RaceGroup, RaceModeChoice, RaceRequest, RaceResult};
@@ -330,6 +336,8 @@ pub struct Service {
     closed: std::sync::atomic::AtomicBool,
     /// Comments (ADR-0025): the member directory, rate windows and the scanner leads seen (`comments.rs`).
     comments: comments::CommentState,
+    /// Who is here now (ADR-0025 step 3): in memory, no table (`presence.rs`).
+    presence: std::sync::Arc<presence::PresenceHub>,
     /// Capture upload (ADR-0023 step 7): the rate buckets per uploader.
     capture: capture::CaptureState,
     /// The folder `capture.json` is in, once the background capture sync was started with one (for the Setup page).
@@ -565,6 +573,7 @@ impl Service {
             relogins: Default::default(),
             record_in_scope_only: std::sync::atomic::AtomicBool::new(false),
             record_devices: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            presence: presence::PresenceHub::new(bus.clone()),
             bus,
             workflows: parking_lot::Mutex::default(),
             run_guard: parking_lot::Mutex::default(),

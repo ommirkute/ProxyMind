@@ -145,7 +145,7 @@ impl Service {
 
     /// The members an item can be assigned to: owners and testers whose account is active (server mode, from the
     /// directory the project host installs), or the one implicit owner in single-user mode.
-    fn working_members(&self) -> Vec<Member> {
+    pub(crate) fn working_members(&self) -> Vec<Member> {
         match self.comments.directory() {
             Some(dir) => dir.members(&self.project_id).into_iter().filter(|m| m.role != Role::Viewer).collect(),
             None if !self.access_control() => {

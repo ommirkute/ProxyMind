@@ -370,6 +370,8 @@ impl Service {
             report.already_closed = true;
             return report;
         }
+        // Nobody is present in a project that is closing.
+        self.presence_close();
         let runtime = self.runtime.lock().take();
         if let Some(rt) = &runtime {
             rt.cancel.cancel();

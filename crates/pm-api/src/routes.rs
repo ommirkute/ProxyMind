@@ -24,7 +24,8 @@ use pm_service::pm_store::HistoryFilter;
 use pm_service::{
     AssignmentSet, AssignmentsQuery, AuthzCheckRequest, CommentCheckRequest, CommentCountsQuery, CommentDeleteQuery,
     CommentEdit, CommentsQuery, DeliveriesQuery, FindingUpdate, IntegrationEnabledBody, IntegrationInput, ModelFilter,
-    NewCommentRequest, NewFinding, ProofRequest, ReplayRequest, SendFindingBody, ServiceError, TrustConfirmRequest,
+    NewCommentRequest, NewFinding, PresenceSettings, PresenceUpdate, ProofRequest, ReplayRequest, SendFindingBody,
+    ServiceError, TrustConfirmRequest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,9 +34,9 @@ use crate::AppState;
 use crate::auth_api::{
     AUTH_BODY_LIMIT, auth_invite_accept, auth_invite_create, auth_invite_revoke, auth_invites, auth_login,
     auth_login_enrol, auth_login_enrol_confirm, auth_login_second_factor, auth_logout, auth_me, auth_member_remove,
-    auth_member_set, auth_members, auth_password, auth_recovery_codes, auth_session_revoke, auth_sessions,
-    auth_sessions_revoke_all, auth_setup, auth_state, auth_totp_begin, auth_totp_confirm, auth_totp_disable,
-    auth_user_disable, auth_user_enable, auth_user_reset_second_factor, auth_users,
+    auth_member_set, auth_members, auth_password, auth_preferences, auth_recovery_codes, auth_session_revoke,
+    auth_sessions, auth_sessions_revoke_all, auth_setup, auth_state, auth_totp_begin, auth_totp_confirm,
+    auth_totp_disable, auth_user_disable, auth_user_enable, auth_user_reset_second_factor, auth_users,
 };
 use crate::capture_api::{capture_cursor, capture_info, capture_settings, capture_sync, capture_upload};
 use crate::egress_api::{egress_get, egress_set};
@@ -93,7 +94,10 @@ fn service_status(e: &ServiceError) -> StatusCode {
     match e {
         ServiceError::NotFound(_) => StatusCode::NOT_FOUND,
         ServiceError::Invalid(_) => StatusCode::BAD_REQUEST,
-        ServiceError::Unprocessable { code: "comment_rate", .. } => StatusCode::TOO_MANY_REQUESTS,
+        ServiceError::Unprocessable {
+            code: "comment_rate" | "presence_rate" | "presence_full" | "presence_streams",
+            ..
+        } => StatusCode::TOO_MANY_REQUESTS,
         ServiceError::Unprocessable { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         ServiceError::Forbidden(_) => StatusCode::FORBIDDEN,
         ServiceError::Approval(_) | ServiceError::ApprovalMismatch(_) => StatusCode::CONFLICT,
@@ -260,6 +264,8 @@ pub fn project_api() -> Router<AppState> {
         .route("/assignments", get(assignments_list))
         .route("/assignments/members", get(assignments_members))
         .route("/assignments/{kind}/{id}", axum::routing::put(assignment_set))
+        .route("/presence", get(presence_list).put(presence_set))
+        .route("/presence/settings", axum::routing::put(presence_settings_set))
         .route("/engage/comments", post(engage_comments))
         .route("/engage/scripts", post(engage_scripts))
         .route("/engage/js-endpoints", post(engage_js_endpoints))
@@ -416,6 +422,7 @@ pub fn server_api() -> Router<AppState> {
             post(auth_invite_accept).layer(axum::extract::DefaultBodyLimit::max(AUTH_BODY_LIMIT)),
         )
         .route("/auth/me", get(auth_me))
+        .route("/auth/preferences", axum::routing::put(auth_preferences))
         .route("/auth/logout", post(auth_logout))
         .route("/auth/sessions", get(auth_sessions))
         .route("/auth/sessions/revoke-all", post(auth_sessions_revoke_all))
@@ -587,6 +594,9 @@ async fn events(
     use pm_service::Topic;
     let mut topics: Vec<Topic> = Vec::new();
     let (mut counters, typed) = (false, q.topics.is_some());
+    // Whether `presence` was named (not only implied by `all`): a refusal at the presence caps is an error for the first
+    // and only "no entry" for the second, so a ninth browser tab keeps its live updates (it just is not shown).
+    let named_presence = q.topics.as_deref().is_some_and(|l| l.split(',').any(|n| n.trim() == "presence"));
     match q.topics.as_deref() {
         None => counters = true,
         Some(list) => {
@@ -625,8 +635,27 @@ async fn events(
     };
     // Subscribe before reading the counters, so nothing published in between is missed.
     let sub = p.service.subscribe();
+    // A stream with the `presence` topic is a person being present for as long as it lives (ADR-0025): the entry is made
+    // here, its guard is dropped with the stream, and the stream's own two-second wake keeps it alive. Whoever may not be
+    // shown (single-user mode, an opt-out, the project's switch) still gets the stream, with `null` in `hello`.
+    let presence = if topics.contains(&Topic::Presence) {
+        let (svc, actor) = (p.service.clone(), me.actor.clone());
+        match blocking(move || svc.presence_open(&actor)).await {
+            Ok(guard) => Some(guard),
+            Err(ApiError::Service(ServiceError::Unprocessable {
+                code: "presence_full" | "presence_streams", ..
+            })) if !named_presence => Some(None),
+            Err(e) => return Ok(e.into_response()),
+        }
+    } else {
+        None
+    };
     let tracker = if counters { Some(p.service.counter_tracker()?) } else { None };
     let mut queue = std::collections::VecDeque::new();
+    if let Some(guard) = &presence {
+        let id = guard.as_ref().map(|g| g.id());
+        queue.push_back(Event::default().event("hello").data(json!({ "presence_id": id }).to_string()));
+    }
     if typed
         && let Some(last) =
             headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok())
@@ -647,6 +676,7 @@ async fn events(
         server: st.server.clone(),
         tokens: st.tokens.clone(),
         watch,
+        presence: presence.flatten(),
         actor: me.actor.clone(),
         sub,
         topics,
@@ -674,6 +704,8 @@ struct EventStream {
     tokens: Option<std::sync::Arc<pm_accounts::TokenFile>>,
     /// Server mode: who opened the stream and when its sign-in or token is next checked.
     watch: Option<(Me, tokio::time::Instant)>,
+    /// This stream's place in the project's presence, when it has one: dropped with the stream, which removes the entry.
+    presence: Option<pm_service::PresenceGuard>,
     /// The role last seen for this stream's account (to tell the client when it changes).
     role: Role,
     /// Whose events these are: the actor of the request that opened the stream.
@@ -790,6 +822,13 @@ impl EventStream {
                 let mut p = me.principal();
                 p.role = role;
                 self.p.service.register_principal(&p);
+                // The wake that checked the session is the heartbeat of presence: it stamps the entry and runs the sweep. An
+                // entry that is gone (swept) or no longer allowed (a demotion) is let go; the stream carries on without one.
+                if let Some(g) = &self.presence
+                    && !self.p.service.presence_tick(&self.actor, g.id())
+                {
+                    self.presence = None;
+                }
                 if role != self.role {
                     // Tell the client its role changed; it reads who it is again.
                     self.role = role;
@@ -1125,6 +1164,22 @@ async fn assignment_set(
     Json(b): Json<AssignmentSet>,
 ) -> ApiResult {
     ok(p.service.assignment_set(&me.actor, &kind, id, &b)?)
+}
+
+/// Who is here now, and whether presence is on (ADR-0025). Owners and testers who are people only.
+async fn presence_list(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(p.service.presence_list(&me.actor)?)
+}
+
+/// One tab's view, sent when it changes: a page of the fixed list and perhaps an exchange or finding, or `null` while hidden.
+async fn presence_set(p: ProjectCtx, me: Me, Json(b): Json<PresenceUpdate>) -> ApiResult {
+    p.service.presence_set(&me.actor, &b)?;
+    ok(json!({ "ok": true }))
+}
+
+/// An owner's switch for presence in the whole project.
+async fn presence_settings_set(p: ProjectCtx, me: Me, Json(b): Json<PresenceSettings>) -> ApiResult {
+    ok(p.service.presence_settings_set(&me.actor, b.enabled)?)
 }
 
 async fn collaborator_payloads(p: ProjectCtx, Query(q): Query<CollabQuery>) -> ApiResult {

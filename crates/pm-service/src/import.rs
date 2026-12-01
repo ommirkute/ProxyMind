@@ -115,6 +115,11 @@ pub fn setting_rule(key: &str, value: &str) -> SettingVerdict {
             Err(_) => SettingVerdict::Drop("not valid rules of engagement"),
         },
         "assistant" => reset_assistant(value),
+        // An owner's switch for presence: a word, kept as it is when it is one.
+        crate::PRESENCE_SETTING => match value {
+            "true" | "false" => SettingVerdict::Keep,
+            _ => SettingVerdict::Drop("not a presence switch"),
+        },
         "workflows" => {
             switch_off(value, "the workflows are not valid JSON", &["trigger", "enabled"], "triggers are switched off")
         }

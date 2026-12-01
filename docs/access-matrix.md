@@ -108,6 +108,9 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `GET /assignments` | allow | allow | deny | deny | deny | deny |
 | `GET /assignments/members` | allow | allow | deny | deny | deny | deny |
 | `PUT /assignments/{kind}/{id}` | allow | allow | deny | deny | deny | deny |
+| `GET /presence` | allow | allow | deny | deny | deny | deny |
+| `PUT /presence` | allow | allow | deny | deny | deny | deny |
+| `PUT /presence/settings` | allow | deny | deny | deny | deny | deny |
 | `GET /comments/{id}/history` | allow | allow | allow | deny | deny | deny |
 | `POST /engage/comments` | allow | allow | allow | allow | deny | deny |
 | `POST /engage/scripts` | allow | allow | allow | allow | deny | deny |
@@ -261,6 +264,7 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 | `POST /auth/login/enrol/confirm` | allow | allow | allow | allow | allow | allow |
 | `POST /auth/invite/accept` | allow | allow | allow | allow | allow | allow |
 | `GET /auth/me` | allow | allow | allow | deny | deny | deny |
+| `PUT /auth/preferences` | allow | allow | allow | deny | deny | deny |
 | `POST /auth/logout` | allow | allow | allow | deny | deny | deny |
 | `GET /auth/sessions` | allow | allow | allow | deny | deny | deny |
 | `POST /auth/sessions/revoke-all` | allow | allow | allow | deny | deny | deny |
@@ -419,7 +423,7 @@ What each kind of caller may do on a project server (ADR-0022 step 6, `docs/acce
 
 ## The capture token
 
-A `capture` token (ADR-0023 step 7, `pm3_capture_`, acting as `capture:<name>`) may upload captured traffic to its own project and read its own upload cursor, and nothing else: it cannot read history, send, change a setting, list projects, open the event stream or call MCP. All 300 REST routes (each as a legacy path and as the prefixed one) and all 90 MCP tools were driven with one; apart from the public sign-in routes that need no credential, these are the only ones that let it through:
+A `capture` token (ADR-0023 step 7, `pm3_capture_`, acting as `capture:<name>`) may upload captured traffic to its own project and read its own upload cursor, and nothing else: it cannot read history, send, change a setting, list projects, open the event stream or call MCP. All 304 REST routes (each as a legacy path and as the prefixed one) and all 90 MCP tools were driven with one; apart from the public sign-in routes that need no credential, these are the only ones that let it through:
 
 - `GET /capture/cursor`
 - `POST /capture`

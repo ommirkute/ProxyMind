@@ -101,6 +101,12 @@ pub trait MemberDirectory: Send + Sync {
     fn try_members(&self, project_id: &str) -> Option<Vec<Member>> {
         Some(self.members(project_id))
     }
+
+    /// Whether this person appears in presence (ADR-0025 step 3: the account preference `presence_share`, on by default).
+    /// A host that cannot read the preference answers `false`: presence is never shown for someone who may have said no.
+    fn shares_presence(&self, _user_id: &str) -> bool {
+        true
+    }
 }
 
 /// What the comments of a [`Service`] keep in memory: the member directory, the hourly windows of viewers and agents,

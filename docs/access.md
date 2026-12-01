@@ -68,7 +68,7 @@ Who may do what in `pm-service` (ADR-0022, migration steps 1 and 6). Every publi
 | `TrafficExport` | yes | yes | no | no | Export traffic (HAR, cURL, code) | `exchange_code`, `exchange_curl`, `pm-api::route_perm`, `traffic_export_har` |
 | `CollaboratorUse` | yes | yes | no | no | Use the Collaborator: payloads, interactions, probes | `collaborator_payload`, `pm-api::route_perm`, `pm-mcp::tool_perm`, `topic_perm` |
 | `UpdateSettings` | yes | no | no | yes | Change update settings and check for updates | `pm-api::route_perm`, `update_check`, `update_set` |
-| `MembersManage` | yes | no | no | yes | List members; change or remove their roles | `pm-api::a_few_rows_say_what_the_adr_says`, `pm-api::members_perm`, `pm-api::route_perm` |
+| `MembersManage` | yes | no | no | yes | List members; change or remove their roles; switch presence on or off for the project | `pm-api::a_few_rows_say_what_the_adr_says`, `pm-api::members_perm`, `pm-api::route_perm`, `presence_settings_set` |
 | `ProjectsCreate` | yes | no | no | yes | Create a project and name its first owner (on a project server, a server administrator's act; the account side checks who) | `pm-api::admin` |
 | `ProjectsImport` | yes | no | no | yes | Import a project file as a new project by rebuild (on a project server, a server administrator's act: fresh sign-in, the file is validated and rebuilt, the project opens in safe mode) | `pm-api::projects_import` |
 | `ProjectArchive` | yes | no | no | yes | Rename, archive and unarchive the project (fresh sign-in) | `pm-api::project_archive`, `pm-api::project_rename`, `pm-api::project_unarchive`, `pm-api::route_perm` |
@@ -81,3 +81,4 @@ Who may do what in `pm-service` (ADR-0022, migration steps 1 and 6). Every publi
 | `CommentsModerate` | yes | no | no | yes | Delete another person's comment, purge a comment's text for good, read the history of others' comments | `comment_delete`, `comment_history` |
 | `AssignmentsRead` | yes | yes | no | yes | List who holds which finding or Organizer item, one's own list, and the members an item can be assigned to | `assignable_members`, `assignments_list`, `pm-api::route_perm`, `topic_perm` |
 | `AssignmentsWrite` | yes | yes | no | yes | Assign, reassign and unassign a finding or Organizer item to a working member, and move its state | `assignment_set`, `pm-api::route_perm` |
+| `PresenceUse` | yes | yes | no | yes | Open the presence stream, see who on the team is looking at which page, finding or exchange, and update one's own view (a viewer neither appears nor sees; an agent never does) | `pm-api::route_perm`, `presence_list`, `presence_open`, `presence_set`, `presence_tick`, `topic_perm` |
