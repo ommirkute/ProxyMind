@@ -890,6 +890,363 @@ try {
     pages.splice(pages.indexOf(pv), 1);
   });
 
+  // ---- shared work: comments, assignment and presence (ADR-0025 step 4) -----------------------------------------------------
+  // Three signed-in browsers in one project: the owner (`page`), a tester (tess) and a viewer (vic). Every wait is on a
+  // condition. The tester's page runs with its timers frozen while the owner comments, which shows that what arrives
+  // comes from the event stream and not from a timer.
+  await section("Shared work: comments, assignment and presence", async () => {
+    const api = (p, method, path, body) =>
+      p.evaluate(
+        async ([method, path, body]) => {
+          const r = await fetch(`/api/v1${path}`, { method, headers: { "X-ProxyMind": "1", "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+          const text = await r.text();
+          let json = null;
+          try { json = JSON.parse(text); } catch { /* not JSON */ }
+          return { status: r.status, json, text };
+        },
+        [method, path, body],
+      );
+    const SECRET = "Hunter2SecretValue9";
+    const here = { width: 1440, height: 900 };
+
+    // Something to talk about: an exchange (the Roles section imported one), two findings and an Organizer item.
+    const ex = (await api(page, "GET", "/exchanges")).json.exchanges[0].id;
+    const f1 = (await api(page, "POST", "/findings", { title: "Shared IDOR", vuln_class: "idor", severity: "high", description: "first", evidence: [ex] })).json.id;
+    const f2 = (await api(page, "POST", "/findings", { title: "Second finding", vuln_class: "bfla", severity: "medium", description: "second", evidence: [ex] })).json.id;
+    const org = (await api(page, "POST", "/organizer", { exchange_id: ex, note: "look at this" })).json.id;
+    check(Number.isInteger(f1) && Number.isInteger(f2) && f1 !== f2 && Number.isInteger(org), `the owner has two findings (#${f1}, #${f2}) and an Organizer item (#${org}) to talk about`);
+
+    // The tester signs in with a recovery code; the viewer comes in by invite.
+    const ctxT = await browser.newContext({ viewport: here });
+    let pT = await newPage(ctxT);
+    await pT.goto(base);
+    await typePassword(pT, "tess", PW2);
+    await verifyRecovery(pT, tess.codes[1]);
+    await appLoaded(pT);
+    const invite = await api(page, "POST", "/auth/invites", { role: "viewer", ttl_hours: 1 });
+    check(invite.status === 200 || invite.status === 201, `the owner invites a viewer (${invite.status})`);
+    const ctxV = await browser.newContext({ viewport: here });
+    const pV = await newPage(ctxV);
+    await pV.goto(invite.json.url);
+    await pV.getByLabel("Username", { exact: true }).fill("vic");
+    await pV.getByLabel("Password", { exact: true }).fill(PW2);
+    await pV.getByLabel("Confirm password").fill(PW2);
+    await buttonNamed(pV, "Create account").click();
+    await enrolAndSave(pV);
+    await appLoaded(pV);
+
+    const finding = (id) => `findings/${id}`;
+    const comment = (p, text) => p.locator('[data-testid="comment"]', { hasText: text });
+    const composer = (p) => p.getByTestId("comment-form");
+    const write = async (p, text, audience) => {
+      const f = composer(p);
+      if (audience) await f.getByTestId("comment-audience").selectOption(audience);
+      await f.getByTestId("comment-text").fill(text);
+      await f.getByTestId("comment-submit").click();
+    };
+    for (const p of [page, pT, pV]) await go(p, finding(f1));
+    for (const p of [page, pT, pV]) await p.getByTestId("finding-detail").waitFor();
+    for (const p of [page, pT]) await p.getByTestId("comment-empty").waitFor();
+    check(true, "all three open finding #" + f1 + " with an empty thread");
+
+    // ---- comments ------------------------------------------------------------------------------------------------------
+    const frozenAt = Date.now();
+    await pT.clock.install({ time: frozenAt });
+    await pT.clock.pauseAt(frozenAt + 60_000);
+    await write(page, "internal note for the team");
+    await comment(pT, "internal note for the team").waitFor();
+    await pT.clock.resume();
+    check(true, "a comment by the owner appears live for the tester while the tester's timers are frozen");
+    const mine = comment(page, "internal note for the team");
+    check((await mine.getByTestId("comment-author").textContent()) === "owner", "it names its author");
+    check(/owner/.test(await mine.locator(".chip").first().textContent()), "with the author's role as a badge");
+    check((await comment(pT, "internal note for the team").getByTestId("comment-audience-chip").textContent()) === "internal", "and is marked internal");
+    check((await comment(pT, "internal note for the team").getByTestId("comment-delete").count()) === 0 && (await comment(pT, "internal note for the team").getByTestId("comment-purge").count()) === 0, "a tester has no way to delete or purge another person's comment");
+    check((await pV.getByTestId("comment-empty").count()) === 1 && (await pV.getByTestId("comment").count()) === 0, "the viewer sees none of it (internal comments never reach a viewer)");
+    check((await pV.getByTestId("comment-audience").count()) === 0, "and has no audience choice (a viewer's comment is always for everyone)");
+
+    // Hostile text is text.
+    const hostile = `<img src=x onerror="window.__xss=1"> javascript:alert(1) <a href="javascript:alert(2)">click</a>`;
+    await write(page, hostile);
+    await comment(pT, "javascript:alert(1)").waitFor();
+    const hostileBody = comment(pT, "javascript:alert(1)").getByTestId("comment-body");
+    check((await hostileBody.textContent()).includes(`<img src=x onerror="window.__xss=1">`), "a comment with markup shows the markup as text");
+    check((await hostileBody.locator("img, a, script, iframe").count()) === 0 && !(await pT.evaluate(() => "__xss" in window)), "and no element, link or script comes out of it");
+
+    // The secret flow: shared text with a password is refused with a redacted preview.
+    const secretText = `the admin login uses\npassword=${SECRET}`;
+    const f = composer(page);
+    await f.getByTestId("comment-audience").selectOption("all");
+    await f.getByTestId("comment-text").fill(secretText);
+    await f.getByTestId("comment-text").blur();
+    await f.getByTestId("comment-warning").waitFor();
+    check(true, "the composer warns when text for everyone looks like it holds a secret");
+    await f.getByTestId("comment-submit").click();
+    await f.getByTestId("comment-secret").waitFor();
+    const preview = await f.getByTestId("comment-preview").textContent();
+    check(!preview.includes(SECRET) && preview.includes("{{secret:"), "the refusal shows the redacted preview, without the secret");
+    check((await page.getByTestId("comment-list").textContent()).includes(SECRET) === false, "nothing was stored yet");
+    await f.getByTestId("comment-store-redacted").click();
+    await comment(page, "the admin login uses").waitFor();
+    const stored = await comment(page, "the admin login uses").getByTestId("comment-body").textContent();
+    check(!stored.includes(SECRET) && stored.includes("{{secret:"), "'Store redacted' stores the redacted text");
+    check((await comment(page, "the admin login uses").getByTestId("comment-audience-chip").textContent()) === "shared", "as a shared comment");
+    check((await page.evaluate(async ([id]) => (await (await fetch(`/api/v1/comments?kind=finding&id=${id}`)).text()).includes("Hunter2SecretValue9"), [f1])) === false, "the owner's own API read has no trace of the secret either");
+    await comment(pT, "the admin login uses").waitFor();
+    check(!(await pT.getByTestId("comment-list").textContent()).includes(SECRET), "the tester sees it redacted too");
+    // "Keep internal": the same text, kept for the team (a working comment is not scanned, by design).
+    await f.getByTestId("comment-audience").selectOption("all");
+    await f.getByTestId("comment-text").fill(`second try password=${SECRET}`);
+    await f.getByTestId("comment-submit").click();
+    await f.getByTestId("comment-keep-internal").click();
+    await comment(page, "second try").waitFor();
+    check((await comment(page, "second try").getByTestId("comment-audience-chip").textContent()) === "internal", "'Keep internal' stores it as an internal comment instead");
+
+    // The viewer sees only the shared one, redacted.
+    await comment(pV, "the admin login uses").waitFor();
+    check((await pV.getByTestId("comment").count()) === 1, "the viewer sees exactly the one shared comment");
+    check(!(await pV.getByTestId("comment-list").textContent()).includes(SECRET) && !(await pV.content()).includes(SECRET), "and the secret is nowhere in the viewer's page");
+    check((await pV.getByTestId("comment-purge").count()) === 0 && (await pV.getByTestId("comment-delete").count()) === 0, "a viewer cannot delete or purge anything");
+    // A viewer's comment reaches the team live; their own secret goes through the same flow, without "keep internal".
+    const fv = composer(pV);
+    await fv.getByTestId("comment-text").fill(`is this fixed? password=${SECRET}`);
+    await fv.getByTestId("comment-submit").click();
+    await fv.getByTestId("comment-secret").waitFor();
+    check((await fv.getByTestId("comment-keep-internal").count()) === 0, "a viewer's refusal offers 'store redacted' and no 'keep internal'");
+    await fv.getByTestId("comment-store-redacted").click();
+    await comment(page, "is this fixed?").waitFor();
+    check((await comment(page, "is this fixed?").locator(".chip").first().textContent()).includes("viewer"), "the viewer's comment reaches the owner live, with the viewer role badge");
+    check(!(await comment(page, "is this fixed?").textContent()).includes(SECRET), "redacted");
+
+    // Counts on the list, and a mention.
+    await go(page, "findings");
+    await page.getByTestId(`finding-comments-${f1}`).waitFor();
+    check(Number((await page.getByTestId(`finding-comments-${f1}`).textContent()).trim().split(" ")[0]) >= 4, "the Findings list shows the number of comments on a finding");
+    await go(page, finding(f1));
+    await page.getByTestId("finding-detail").waitFor();
+    await composer(pT).getByTestId("comment-text").fill("ping @ow");
+    await composer(pT).getByTestId("comment-text").press("End");
+    await pT.getByTestId("mention-list").waitFor();
+    check((await pT.getByTestId("mention-owner").count()) === 1 && (await pT.getByTestId("mention-tess").count()) === 0, "typing @ow offers the members whose handle starts with it");
+    await pT.getByTestId("mention-owner").click();
+    check((await composer(pT).getByTestId("comment-text").inputValue()) === "ping @owner ", "choosing one completes the handle");
+    await composer(pT).getByTestId("comment-submit").click();
+    await page.locator('[data-testid="toast"]', { hasText: "tess mentioned you" }).waitFor();
+    check(true, "the owner gets a toast that tess mentioned them (the event names handles, never text)");
+    await comment(page, "ping @owner").getByTestId("comment-mention").waitFor();
+    check((await comment(page, "ping @owner").getByTestId("comment-mention").textContent()) === "@owner", "and the mention is shown in bold");
+
+    // Edit with history, delete (tombstone), purge.
+    const ping = comment(pT, "ping @owner");
+    await ping.getByTestId("comment-edit").click();
+    await pT.getByTestId("comment-edit-form").getByTestId("comment-text").fill("ping @owner, now edited");
+    await pT.getByTestId("comment-edit-form").getByTestId("comment-submit").click();
+    await comment(pT, "now edited").getByTestId("comment-edited").waitFor();
+    await comment(page, "now edited").getByTestId("comment-edited").waitFor();
+    check(true, "an author edits their comment: 'edited' shows for them and, live, for the owner");
+    await comment(pT, "now edited").getByTestId("comment-history").click();
+    await comment(pT, "now edited").getByTestId("comment-revision").nth(1).waitFor();
+    const revs = await comment(pT, "now edited").getByTestId("comment-revision").allTextContents();
+    check(revs.length === 2 && revs.some((r) => r.includes("now edited")) && revs.some((r) => r.includes("ping @owner") && !r.includes("now edited")), "the history lists both revisions, the first text and the edit");
+    page.once("dialog", (d) => void d.accept());
+    await comment(page, "now edited").getByTestId("comment-delete").click();
+    await pT.locator('[data-testid="comment"] [data-testid="comment-deleted"]').waitFor();
+    check(/Deleted by owner/.test(await pT.getByTestId("comment-deleted").textContent()), "an owner deletes another person's comment: a tombstone with no text appears live for them");
+    check(!(await pT.getByTestId("comment-list").textContent()).includes("now edited"), "and the text is gone from the tester's page");
+    await comment(page, "javascript:alert(1)").waitFor();
+    page.once("dialog", (d) => void d.accept());
+    await comment(page, "javascript:alert(1)").getByTestId("comment-purge").click();
+    // A purge needs a recent sign-in: answer the dialog if it comes.
+    const dialog = page.getByTestId("reauth-dialog");
+    await page.waitForFunction(() => document.querySelector('[data-testid="reauth-dialog"]') || document.querySelectorAll('[data-testid="comment-deleted"]').length >= 2);
+    if (await dialog.count()) {
+      await dialog.getByLabel("Password", { exact: true }).fill(PW3);
+      await dialog.getByRole("button", { name: "Sign in again", exact: true }).click();
+      await dialog.getByRole("heading", { name: "Two-step verification" }).waitFor();
+      await verifyRecovery(dialog, owner.codes[rc++]);
+      await dialog.waitFor({ state: "detached" });
+    }
+    await pT.locator('[data-testid="comment"]', { hasText: "javascript:alert(1)" }).waitFor({ state: "detached" });
+    check(true, "an owner purges a comment: it is gone for everyone, live");
+    check((await page.getByTestId("comment-deleted").count()) >= 2, "and both tombstones show for the owner");
+    // The first tombstone is the purged comment (oldest first); its revisions stay as metadata with the text erased.
+    await page.getByTestId("comment-deleted").first().locator("xpath=..").getByTestId("comment-history").click();
+    await page.getByTestId("comment-revisions").first().waitFor();
+    const erased = await page.getByTestId("comment-revisions").first().textContent();
+    check(/text erased/.test(erased) && !erased.includes("javascript"), "the owner's history of a purged comment shows who and when, and no text");
+
+    // A passive-scan lead has a thread too, named by its key so that it outlives a re-scan.
+    const har = { log: { version: "1.2", entries: [{
+      startedDateTime: new Date().toISOString(), time: 5,
+      request: { method: "GET", url: "http://127.0.0.1:9/lead", httpVersion: "HTTP/1.1", headers: [{ name: "Host", value: "127.0.0.1:9" }], queryString: [], cookies: [], headersSize: -1, bodySize: 0 },
+      response: { status: 200, statusText: "OK", httpVersion: "HTTP/1.1", headers: [{ name: "Content-Type", value: "text/html" }, { name: "Set-Cookie", value: "sid=abc123; Path=/" }, { name: "Server", value: "Apache/2.2.8 (Ubuntu)" }], cookies: [], content: { size: 40, mimeType: "text/html", text: "<html><body><form action=/x></form></body></html>" }, redirectURL: "", headersSize: -1, bodySize: 40 },
+      cache: {}, timings: { send: 0, wait: 5, receive: 0 },
+    }] } };
+    const imported = await api(page, "POST", "/import/har", { har: JSON.stringify(har) });
+    check(imported.status === 200, `the owner imports a page that sets a cookie (${imported.status})`);
+    const leads = (await api(page, "GET", "/scan/issues?min_severity=info")).json ?? [];
+    console.log(`  (the passive scan has ${leads.length} lead(s) on the imported history)`);
+    check(leads.length > 0 && leads.every((l) => /^[0-9a-f]{16}$/.test(l.issue_key)), "the passive scan has leads, each with a 16-digit issue key");
+    if (leads.length > 0) {
+      await go(page, "issues");
+      await page.getByTestId("issue-discuss").first().click();
+      await page.getByTestId("issue-thread").waitFor();
+      const lead = page.getByTestId("issue-thread");
+      await lead.getByTestId("comment-text").fill("lead note <b>bold?</b>");
+      await lead.getByTestId("comment-submit").click();
+      await lead.locator('[data-testid="comment"]', { hasText: "lead note" }).waitFor();
+      check((await lead.getByTestId("comment-body").textContent()) === "lead note <b>bold?</b>" && (await lead.getByTestId("comment-body").locator("b").count()) === 0, "a comment on a scanner lead shows as plain text");
+      await page.reload();
+      await page.getByTestId("issue-discuss").first().waitFor();
+      await page.waitForFunction(() => /1/.test(document.querySelector('[data-testid="issue-discuss"]')?.textContent ?? ""));
+      check(true, "the lead's row shows its comment count after a reload (the thread is named by the lead's key)");
+    }
+
+    // ---- assignment ----------------------------------------------------------------------------------------------------
+    await go(pT, "overview");
+    await pT.getByTestId("my-work").waitFor();
+    check((await pT.getByTestId("my-work-item").count()) === 0, "the tester's 'My work' is empty at first");
+    await go(page, finding(f1));
+    await page.getByTestId("finding-detail").getByTestId("assignee").selectOption("tess");
+    await pT.locator('[data-testid="my-work-item"]', { hasText: "Finding #" + f1 }).waitFor();
+    check(true, "the owner assigns the finding to tess: it appears live in her 'My work'");
+    await pT.locator('[data-testid="toast"]', { hasText: `owner assigned you finding #${f1}` }).waitFor();
+    check(true, "with a toast that says who assigned it");
+    await pT.getByTestId("mywork-badge").waitFor();
+    check((await pT.getByTestId("mywork-badge").textContent()) === "1", "and a badge: 1 open for her");
+    check((await pT.getByTestId("my-work-open").textContent()).includes("(1)"), "the 'Open' tab of My work counts it");
+    // Hand over an Organizer item too, then take it back.
+    await go(page, "organizer");
+    await page.getByTestId(`assign-organizer-${org}`).getByTestId("assignee").selectOption("tess");
+    await pT.locator('[data-testid="my-work-item"]', { hasText: `Organizer #${org}` }).waitFor();
+    check((await pT.getByTestId("mywork-badge").textContent()) === "2", "an Organizer item assigned to her shows live too (2 open)");
+    await page.getByTestId(`assign-organizer-${org}`).getByTestId("assignee").selectOption("");
+    await pT.locator('[data-testid="my-work-item"]', { hasText: `Organizer #${org}` }).waitFor({ state: "detached" });
+    check((await pT.getByTestId("mywork-badge").textContent()) === "1", "and unassigning it takes it away live");
+    // The tester moves the state; the owner's list shows it; the filter shows only hers.
+    await go(pT, finding(f1));
+    await pT.getByTestId("finding-detail").getByTestId("assign-state").selectOption("in_progress");
+    await go(page, "findings");
+    await page.getByTestId(`assignee-tag-finding-${f1}`).filter({ hasText: "In progress" }).waitFor();
+    check(true, "the tester moves the state to 'In progress'; the owner's Findings list shows it live");
+    await go(pT, "findings");
+    await pT.getByTestId(`finding-row-${f2}`).waitFor();
+    await pT.getByTestId("assign-filter").selectOption("me");
+    await pT.getByTestId(`finding-row-${f2}`).waitFor({ state: "detached" });
+    check((await pT.getByTestId(`finding-row-${f1}`).count()) === 1, "the 'assigned to me' filter keeps only her finding");
+    await pT.getByTestId("assign-state-filter").selectOption("done");
+    await pT.getByTestId(`finding-row-${f1}`).waitFor({ state: "detached" });
+    check(true, "and narrows by state");
+    await pT.getByTestId("assign-filter").selectOption("");
+    // What a viewer does not get.
+    await go(pV, "overview");
+    await pV.getByRole("heading", { name: "Overview" }).waitFor();
+    await go(pV, finding(f1));
+    await pV.getByTestId("finding-detail").waitFor();
+    check((await pV.locator('[data-testid^="assign"]').count()) === 0 && (await pV.getByTestId("my-work").count()) === 0 && (await pV.getByTestId("mywork-badge").count()) === 0, "a viewer sees no assignment control, no 'My work' and no badge");
+    check((await pV.evaluate(async () => (await fetch("/api/v1/assignments")).status)) === 403, "and the server refuses a viewer the list");
+
+    // ---- presence ------------------------------------------------------------------------------------------------------
+    const avatar = (p, name) => p.getByTestId(`presence-avatar-${name}`);
+    await go(page, finding(f1));
+    await go(pT, finding(f1));
+    await avatar(page, "tess").waitFor();
+    await avatar(pT, "owner").waitFor();
+    check(true, "owner and tester see each other's avatar in the header");
+    await page.getByTestId(`here-finding-${f1}`).waitFor();
+    check(/tess/.test(await page.getByTestId(`here-finding-${f1}`).textContent()), "and on the finding they both have open");
+    await go(page, "findings");
+    await page.getByTestId(`presence-finding-${f1}`).waitFor();
+    check(true, "the Findings list shows who has a finding open beside its row");
+    await go(page, finding(f1));
+    // Navigation is what is reported: the tester moves to an exchange.
+    await go(pT, `history/${ex}`);
+    await page.waitForFunction(([n, label]) => document.querySelector(`[data-testid="presence-avatar-${n}"]`)?.getAttribute("title")?.includes(label), ["tess", `History #${ex}`]);
+    check(true, `moving to an exchange is reported (the avatar says History #${ex})`);
+    await go(pT, finding(f1));
+    await page.waitForFunction(([n, label]) => document.querySelector(`[data-testid="presence-avatar-${n}"]`)?.getAttribute("title")?.includes(label), ["tess", `Findings #${f1}`]);
+    // Pages that are not about the team's work report nothing: no page name, only "away".
+    const sent = [];
+    pT.on("request", (r) => r.method() === "PUT" && r.url().includes("/presence") && sent.push(r.postData() ?? ""));
+    await go(pT, "account");
+    await page.waitForFunction(() => !document.querySelector('[data-testid="presence-avatar-tess"]'));
+    check(sent.length >= 1 && sent.every((b) => !/account/.test(b)), "the account page is never named in what is sent");
+    check(sent.every((b) => Object.keys(JSON.parse(b)).every((k) => ["presence_id", "page", "object"].includes(k))), "an update holds only presence_id, page and object");
+    await go(pT, finding(f1));
+    await avatar(page, "tess").waitFor();
+    // A hidden tab is "away": it shows no view until it is visible again.
+    const visibility = (p, state) =>
+      p.evaluate((state) => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, state);
+    await visibility(pT, "hidden");
+    await avatar(page, "tess").waitFor({ state: "detached" });
+    check(true, "a hidden tab is reported as away and the avatar goes");
+    await visibility(pT, "visible");
+    await avatar(page, "tess").waitFor();
+    check(true, "and comes back with the tab");
+    // A second tab of the same person is one avatar with "2"; closing it leaves the first.
+    const pT2 = await newPage(ctxT);
+    await pT2.goto(`${base}/#/${finding(f2)}`);
+    await appLoaded(pT2);
+    await avatar(page, "tess").locator(".avatar-n").waitFor();
+    check((await avatar(page, "tess").locator(".avatar-n").textContent()) === "2", "two tabs are one avatar marked 2");
+    await pT2.close();
+    pages.splice(pages.indexOf(pT2), 1);
+    await avatar(page, "tess").locator(".avatar-n").waitFor({ state: "detached" });
+    check((await avatar(page, "tess").count()) === 1, "closing one tab leaves the person present through the other");
+    // Closing the last tab: gone.
+    await pT.close();
+    pages.splice(pages.indexOf(pT), 1);
+    await avatar(page, "tess").waitFor({ state: "detached" });
+    check(true, "when the tester's tab closes the avatar disappears");
+    pT = await newPage(ctxT);
+    await pT.goto(`${base}/#/${finding(f1)}`);
+    await appLoaded(pT);
+    await avatar(page, "tess").waitFor();
+    // Opt-out hides a person; they still see the others. Opting back in needs the stream reopened.
+    await go(pT, "account");
+    await pT.getByTestId("presence-share").waitFor();
+    await pT.getByTestId("presence-share").uncheck();
+    await avatar(page, "tess").waitFor({ state: "detached" });
+    check(true, "a person who opts out in their account disappears from the others' view at once");
+    await avatar(pT, "owner").waitFor();
+    check(true, "and still sees the others");
+    await pT.getByTestId("presence-share").check();
+    await go(pT, finding(f1));
+    await avatar(page, "tess").waitFor();
+    check(true, "turning it back on shows them again (the stream is reopened so an entry is made)");
+    // The owner's switch for the whole project.
+    await go(page, "projects");
+    const pname = (await page.locator('[data-testid^="project-current-"]').first().getAttribute("data-testid")).replace("project-current-", "");
+    await page.getByTestId(`project-members-${pname}`).click();
+    await page.getByTestId("presence-project").waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="presence-project"]')?.checked === true);
+    await page.getByTestId("presence-project").uncheck();
+    await avatar(pT, "owner").waitFor({ state: "detached" });
+    check(true, "the owner's project switch turns presence off for everyone");
+    await page.getByTestId("presence-project").check();
+    await go(page, finding(f1));
+    await avatar(pT, "owner").waitFor();
+    await go(pT, finding(f2));
+    await avatar(page, "tess").waitFor();
+    check(true, "and on again: the owner shows from a reopened stream and the tester from her next move");
+    // A viewer never appeared.
+    check((await avatar(page, "vic").count()) === 0 && (await avatar(pT, "vic").count()) === 0 && (await pV.getByTestId("presence-avatars").count()) === 0, "the viewer neither appears nor sees anyone");
+    check((await pV.evaluate(async () => (await fetch("/api/v1/presence")).status)) === 403, "and the server refuses a viewer the presence list");
+
+    // ---- tidy up so the next sections see the project as before ----------------------------------------------------------
+    const members = (await api(page, "GET", "/auth/members")).json;
+    const vic = members.find((m) => m.username === "vic");
+    if (vic) await api(page, "DELETE", `/auth/members/${vic.user_id}`);
+    await ctxV.close();
+    pages.splice(pages.indexOf(pV), 1);
+    await ctxT.close();
+    pages.splice(pages.indexOf(pT), 1);
+    await go(page, "overview");
+  });
+
   // ---- several projects on one server (ADR-0023 step 8) -----------------------------------------------------------------
   // Two projects, Atlas and Borax, each with a canary host in its history, and three accounts: alice (owner of Atlas,
   // viewer of Borax), bob (owner of Borax) and carol (a member of nothing). The role is per project, the selected project

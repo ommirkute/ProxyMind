@@ -484,6 +484,37 @@ try {
     }
   });
 
+  await section("Comments in single-user mode: a thread without audience, no assignment and no presence", async () => {
+    await open("findings");
+    await page.locator('[data-testid="findings"] tr.clickable').first().click();
+    await page.getByTestId("finding-detail").waitFor();
+    await page.getByTestId("comment-form").waitFor();
+    check((await page.getByTestId("comment-audience").count()) === 0, "a finding has a comment thread, with no audience choice (there are no viewers)");
+    const hostile = `note <img src=x onerror="window.__xss=1"> javascript:alert(1)`;
+    await page.getByTestId("comment-text").fill(hostile);
+    await page.getByTestId("comment-submit").click();
+    const added = page.locator('[data-testid="comment"]', { hasText: "javascript:alert(1)" });
+    await added.waitFor();
+    check((await added.getByTestId("comment-body").textContent()) === hostile, "a comment is stored and shown as plain text");
+    check((await added.getByTestId("comment-body").locator("img, a, script").count()) === 0 && !(await page.evaluate(() => "__xss" in window)), "markup in a comment never becomes an element");
+    check((await added.getByTestId("comment-audience-chip").count()) === 0 && (await added.getByTestId("comment-edit").count()) === 1, "no audience marker, and the author can edit");
+    await page.getByTestId("finding-comments-" + (await page.locator('[data-testid="findings"] tr.clickable').first().getAttribute("data-testid")).replace("finding-row-", "")).waitFor();
+    check(true, "the finding's row shows its comment count");
+    check((await page.locator('[data-testid^="assign"], [data-testid="my-work"], [data-testid="mywork-badge"], [data-testid="presence-avatars"], [data-testid="assign-filter"]').count()) === 0, "no assignment or presence control is shown on a finding");
+    await open("overview");
+    await page.getByRole("heading", { name: "Overview" }).waitFor();
+    check((await page.getByTestId("my-work").count()) === 0 && (await page.getByRole("heading", { name: "My work" }).count()) === 0, "Overview has no 'My work'");
+    await open("history");
+    await page.getByTestId(`row-${orderId}`).click();
+    await page.getByTestId("exchange-detail").waitFor();
+    await page.getByTestId("comment-form").waitFor();
+    check(true, "an exchange has a comment thread too");
+    // The next sections go on from the open finding.
+    await open("findings");
+    await page.locator('[data-testid="findings"] tr.clickable').first().click();
+    await page.getByTestId("finding-detail").waitFor();
+  });
+
   await section("Issue library, retest and report builder", async () => {
     await page.getByTestId("issue-card").waitFor();
     check(await page.getByTestId("issue-card").textContent().then((t) => t.includes("Broken object level authorization") && t.includes("CWE-639")),
@@ -696,6 +727,7 @@ try {
     await page.getByText("Send to Organizer").click();
     await open("organizer");
     await page.locator('[data-testid="organizer-item"]').first().waitFor();
+    check((await page.locator('[data-testid^="assign"]').count()) === 0 && (await page.getByRole("columnheader", { name: "Assigned to" }).count()) === 0, "single-user mode: the Organizer has no assignment control or column");
     await page.locator('[aria-label^="Status of"]').first().selectOption("in_progress");
     await page.getByLabel("Organizer status").selectOption("in_progress");
     await page.locator('[data-testid="organizer-item"]').first().waitFor();
@@ -2390,10 +2422,11 @@ match:
   // ADR-0018: no live page polls. The built bundle must not call setInterval at all. A polling setTimeout chain
   // cannot be told from a debounce in minified code, so it is checked two other ways: the sections above run with
   // the page's timers frozen, and the sources may call setTimeout only in the files below, each a one-shot (toast
-  // dismissal, autosave and filter debounces, focusing an input, revoking a download URL). A new file that wants a
+  // dismissal, autosave and filter debounces, focusing an input, revoking a download URL, and presence.ts's one-shot
+  // that holds the newest "what I am looking at" until a second has passed since the last one). A new file that wants a
   // timer must be looked at, then added here.
   const srcDir = new URL("../src/", import.meta.url).pathname;
-  const oneShot = ["App.tsx", "api.ts", "palette.tsx", "pages/AiScan.tsx", "pages/Engage.tsx", "pages/History.tsx", "pages/Projects.tsx", "pages/Replay.tsx", "pages/WsHistory.tsx"];
+  const oneShot = ["App.tsx", "api.ts", "palette.tsx", "presence.ts", "pages/AiScan.tsx", "pages/Engage.tsx", "pages/History.tsx", "pages/Projects.tsx", "pages/Replay.tsx", "pages/WsHistory.tsx"];
   const withTimeout = readdirSync(srcDir, { recursive: true })
     .map((f) => String(f).replace(/\\/g, "/"))
     .filter((f) => /\.tsx?$/.test(f) && readFileSync(join(srcDir, f), "utf8").includes("setTimeout("))

@@ -1,8 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, openBrowser, toast, type Counters, type Status } from "./api";
 import { NavContext, PageBoundary, usePref, type Page } from "./components";
 import { Icon } from "./icons";
-import { connectLive } from "./live";
+import { connectLive, useLiveEvent } from "./live";
+import { resetPresence, setPresenceId, usePresenceReporter, usePresenceSync } from "./presence";
+import { PresenceAvatars } from "./presenceparts";
+import { SharedWorkProvider, useSharedWork } from "./sharedwork";
 import Overview from "./pages/Overview";
 import Scans from "./pages/Scans";
 import Library from "./pages/Library";
@@ -122,8 +125,18 @@ function parseHash(groups: Group[]): { page: Page; arg?: string } {
   return { page, arg: arg ? decodeURIComponent(arg) : undefined };
 }
 
+/** The app, with the project's assignments (ADR-0025) available to everything in it. */
 export default function App() {
+  return (
+    <SharedWorkProvider>
+      <AppShell />
+    </SharedWorkProvider>
+  );
+}
+
+function AppShell() {
   const auth = useAuth();
+  const shared = useSharedWork();
   const admin = !!auth && (auth.me.user.server_admin || auth.me.role === "owner");
   const viewer = auth?.me.role === "viewer";
   const groups = useMemo(() => {
@@ -217,7 +230,33 @@ export default function App() {
 
   // Live updates: one event stream feeds the nav counters here and the pages' refetches (see live.ts).
   const signedIn = status != null;
-  useEffect(() => (signedIn ? connectLive(setCounters, setLive) : undefined), [signedIn]);
+  // Presence (ADR-0025) is for owners and testers of a project server; a viewer's stream has none and single-user mode has no
+  // hub. The stream's `hello` carries this tab's presence id, and what the tab shows is reported only when it changes.
+  const presenceOn = !!auth && !!auth.me.role && auth.me.role !== "viewer";
+  const presenceUser = auth?.me.user.id ?? null;
+  const presenceCfg = useRef({ on: presenceOn, user: presenceUser });
+  presenceCfg.current = { on: presenceOn, user: presenceUser };
+  useEffect(() => {
+    if (!signedIn) return undefined;
+    const close = connectLive(setCounters, setLive, (id, hello) => {
+      if (presenceCfg.current.on) setPresenceId(id, hello, presenceCfg.current.user);
+    });
+    return () => {
+      close();
+      resetPresence();
+    };
+  }, [signedIn]);
+  usePresenceSync(presenceOn, presenceUser);
+  usePresenceReporter(presenceOn, route.page, route.arg);
+  // Somebody mentioned you in a comment (the event names the handles, never the text).
+  const handle = auth?.me.user.username;
+  useLiveEvent(["comments"], (e) => {
+    if (e.topic === "resync" || !handle) return;
+    const d = e.data;
+    if ((d.what === "added" || d.what === "edited") && Array.isArray(d.mentions) && d.mentions.includes(handle) && d.author !== handle) {
+      toast(`${String(d.author)} mentioned you in a comment on ${d.target_kind === "issue" ? "a scanner lead" : `${String(d.target_kind)} #${String(d.target_id)}`}`);
+    }
+  });
 
   // The header's sub-tabs scroll sideways when narrow: keep the current one in view.
   useEffect(() => {
@@ -337,7 +376,10 @@ export default function App() {
                         {groupBadge(g)}
                       </span>
                     )}
-                    {g.id === "dashboard" && groupBadge(g) === 0 && (counters?.findings ?? 0) > 0 && (
+                    {g.id === "dashboard" && shared.open > 0 && (
+                      <span className="badge" data-testid="mywork-group-badge" title={`${shared.open} open for you`}>{shared.open}</span>
+                    )}
+                    {g.id === "dashboard" && groupBadge(g) === 0 && shared.open === 0 && (counters?.findings ?? 0) > 0 && (
                       <span className="chip plain">{counters?.findings}</span>
                     )}
                   </button>
@@ -401,12 +443,16 @@ export default function App() {
                   >
                     {p.label}
                     {badge(p.id) > 0 && <span className="badge">{badge(p.id)}</span>}
+                    {p.id === "findings" && shared.open > 0 && (
+                      <span className="badge" data-testid="mywork-badge" title={`${shared.open} open for you`}>{shared.open}</span>
+                    )}
                   </button>
                 ))}
               </nav>
             )}
             <div className="topnav-status">
               {auth && <ProjectSwitcher />}
+              <PresenceAvatars />
               {browserOk && (
                 <button
                   className="btn primary sm"

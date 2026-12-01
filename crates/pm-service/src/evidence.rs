@@ -579,8 +579,10 @@ pub fn verify_evidence(bytes: &[u8]) -> EvidenceVerification {
                 .map(str::to_string)
                 .collect();
             for r in records.iter().filter(|r| r.decision == "allow") {
+                // A `target` that is an address is where a request went. Records about shared work (comments and
+                // assignments) name a finding, exchange or lead as `kind:id`: that is not a request and has no scope.
                 if let Ok(d) = serde_json::from_str::<Value>(&r.detail)
-                    && let Some(t) = d["target"].as_str()
+                    && let Some(t) = d["target"].as_str().filter(|t| t.contains("://"))
                     && !in_scope(t)
                 {
                     outside.push(format!("{t} ({})", r.action));

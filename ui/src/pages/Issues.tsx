@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { CommentBadge, CommentThread, useCommentCounts } from "../commentparts";
 import { useLiveEvent } from "../live";
 import { Chip, Empty, ErrorBox, ExchangeLink, Panel, useAction, useLoad, useNav } from "../components";
 import type { ActiveFinding, ScanIssue as Issue } from "../api-types.gen";
@@ -15,6 +16,9 @@ export default function Issues() {
     [min, host, counters?.exchanges],
   );
   const action = useAction();
+  // The thread of a lead is named by its `issue_key`, so it survives a re-scan (ADR-0025).
+  const [discuss, setDiscuss] = useState<string | null>(null);
+  const counts = useCommentCounts("issue", (issues.data ?? []).map((i) => i.issue_key));
   const toFinding = (i: Issue) =>
     action.run(async () => {
       const f = await api.post<{ id: number }>("/findings", {
@@ -50,14 +54,26 @@ export default function Issues() {
             <thead><tr><th>Severity</th><th>Issue</th><th>Where</th><th>Seen</th><th>Evidence</th><th></th></tr></thead>
             <tbody>
               {issues.data.map((i) => (
-                <tr key={`${i.check}${i.origin}${i.path}${i.evidence}`}>
+                <Fragment key={`${i.check}${i.origin}${i.path}${i.evidence}`}>
+                <tr data-testid="issue-row">
                   <td><Chip value={i.severity} /></td>
                   <td>{i.title}</td>
                   <td className="mono small" style={{ overflowWrap: "anywhere", minWidth: 160 }}>{i.origin}{i.path === "*" ? " (site-wide)" : i.path}</td>
                   <td className="small">{i.count}× {i.exchange_ids.slice(0, 3).map((e) => <span key={e}><ExchangeLink id={e} /> </span>)}</td>
                   <td className="small" style={{ maxWidth: 360, wordBreak: "break-word" }}>{i.evidence}</td>
-                  <td><button data-write className="btn" disabled={action.busy} onClick={() => toFinding(i)}>Make finding</button></td>
+                  <td>
+                    <button data-write className="btn" disabled={action.busy} onClick={() => toFinding(i)}>Make finding</button>{" "}
+                    <button className="btn" data-testid="issue-discuss" aria-expanded={discuss === i.issue_key} onClick={() => setDiscuss(discuss === i.issue_key ? null : i.issue_key)}>
+                      Discuss <CommentBadge n={counts[i.issue_key]} />
+                    </button>
+                  </td>
                 </tr>
+                {discuss === i.issue_key && (
+                  <tr data-testid="issue-thread">
+                    <td colSpan={6}><CommentThread key={i.issue_key} target={{ kind: "issue", issueKey: i.issue_key }} /></td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
             </tbody>
           </table>

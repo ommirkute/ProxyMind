@@ -5,7 +5,10 @@ use pm_demo::VulnShop;
 use pm_service::pm_policy::{Actor, Policy, Roe};
 use pm_service::pm_store::Store;
 use pm_service::pm_tools::zip;
-use pm_service::{ActiveScanRequest, NewFinding, ReplayRequest, ReplayResult, Service, verify_evidence};
+use pm_service::{
+    ActiveScanRequest, AssignmentSet, NewCommentRequest, NewFinding, ReplayRequest, ReplayResult, Service,
+    verify_evidence,
+};
 
 fn human() -> Actor {
     Actor::parse("human:tester").unwrap()
@@ -106,6 +109,57 @@ async fn a_pack_verifies_and_tampering_is_caught() {
         true
     });
     assert!(failed(&verify_evidence(&rewritten)).contains(&"audit log"));
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Comments and assignments are audited with the thing they are about (`finding:3`) as their `target`: that is a finding,
+/// not a request, and must not be read as one sent outside the scope.
+#[tokio::test]
+async fn shared_work_records_are_not_requests_outside_the_scope() {
+    let (s, url, home) = engagement().await;
+    let ex = send(&s, &url, "/search?q=shoes").await;
+    let f = s
+        .finding_create(
+            &human(),
+            NewFinding {
+                title: "Reflected XSS in search".into(),
+                vuln_class: "reflected_xss".into(),
+                severity: "medium".into(),
+                description: "q is reflected unencoded.".into(),
+                url: None,
+                evidence: vec![ex],
+                hypothesis_id: None,
+            },
+        )
+        .unwrap();
+    s.comment_add(
+        &human(),
+        &NewCommentRequest {
+            kind: "finding".into(),
+            id: f["id"].as_i64(),
+            body: "looking at this".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.comment_add(
+        &human(),
+        &NewCommentRequest { kind: "exchange".into(), id: Some(ex), body: "and this".into(), ..Default::default() },
+    )
+    .unwrap();
+    s.assignment_set(
+        &human(),
+        "finding",
+        f["id"].as_i64().unwrap(),
+        &AssignmentSet { assignee: Some("local".into()), ..Default::default() },
+    )
+    .unwrap();
+    let (pack, _) = s.evidence_pack(&human(), false).unwrap();
+    let audit = zip::read(&pack).unwrap().into_iter().find(|(n, _)| n == "audit.jsonl").unwrap().1;
+    let audit = String::from_utf8_lossy(&audit);
+    assert!(audit.contains("comment_added") && audit.contains("assignment_set"), "the pack's log has the records");
+    let v = verify_evidence(&pack);
+    assert!(v.ok, "{:#?}", v.checks);
     let _ = std::fs::remove_dir_all(home);
 }
 

@@ -374,6 +374,44 @@ Each step ships alone with tests and extends the access matrix and the isolation
    store on `comments`, `assignments` and `presence` (no timers). Tests: `ui/tests/e2e-server.mjs` with two signed-in browsers: one comments and the other sees it without a
    timer; a viewer browser sees only shared comments, redacted; assigning shows a toast and badge; presence appears, collapses with two tabs and disappears on close; the
    composer's secret warning appears; plain-text rendering of hostile text; Playwright fake clock proves no polling.
+   *Done 2026-12-01.* What was built, and where it differs from the text above:
+   - **Comments.** `ui/src/commentparts.tsx`: `CommentThread` (History's exchange detail, Findings' open finding, a row of Issues that opens under "Discuss"), `CommentForm`, `CommentBadge`, `useCommentCounts`.
+     A comment shows author, role badge, an "agent" badge, an internal/shared marker (server mode only), the time, "edited" and its tombstone; text is React text with the whitespace kept (never markup, no clickable
+     link; an `@handle` the server resolved is bold). The composer has the audience choice for owners and testers on a server (a viewer has none and always writes for everyone; single-user mode shows none),
+     `@` autocomplete from the members (`GET /assignments/members`, so only for people who may read it; a viewer types handles by hand), "Quote selection" (History only: the text selected in the request or
+     response view, as that person sees it) and a warning chip. The chip asks `POST /comments/check` when the audience is shared and the person leaves the box, changes the audience or ends a word with a space or
+     new line: each question is an act of the person, so no timer is needed. The `422 secret_in_shared_comment` flow (add and edit) shows the **redacted preview** with "Store redacted" (`accept_redacted`),
+     "Keep internal" (not offered to a viewer) and "Edit the text". Edit keeps revisions; "History" lists them for the author and, on a tombstone, only for owners; Delete (author or owner) asks to confirm and
+     leaves a tombstone; Purge (owner) asks to confirm and, on a server, goes through the usual fresh sign-in dialog. `ApiError` gained `detail` (the parsed body) so the preview reaches the form.
+     Live: the thread refetches on a `comments` event for its target (an issue by its `issue_key`) and on `resync`; counts refetch on any `comments` event. A viewer is sent no event for an internal comment, and
+     narrowing a comment sends the viewer nothing (step 1's note), so the viewer's open page learns of it when it next refetches.
+   - **Assignment.** `ui/src/sharedwork.tsx` (`SharedWorkProvider`, around the app shell) loads `GET /assignments` and `GET /assignments/members` only for an owner or tester on a server and refetches both on an
+     `assignments` event or `resync`; a toast says "owner assigned you finding #3" when an item just became yours by someone else's act, and "N open for you" is a badge on the Dashboard group and the Findings tab.
+     `ui/src/assignparts.tsx`: `AssignControl` (assignee picker with "Take it", and the work state; on the open finding and in an Organizer row), `AssigneeTag` (a row's holder and state), the filter
+     ("anyone, assigned to me, unassigned", then a state for "me") on Findings and the Organizer, and `MyWork` on Overview (by state, with links). "My work" is derived from the one list the provider holds
+     (the `mine` flag of each row) rather than a second request with `assignee=me`. Nothing of it exists in single-user mode or for a viewer.
+   - **Presence.** `ui/src/presencemap.ts` (pure: the page list, `presenceTarget`, the one-second spacing), `presence.ts` (the store, the reporter, the sync hooks), `presenceparts.tsx` (header avatars, "is here"
+     tags, row initials, the account and project controls). Page mapping: a UI page id is reported when it is in the server's `PRESENCE_PAGES` (the unit test reads the Rust list and compares), with an object only
+     for History with an exchange id (`exchange`) and Findings with a finding id (`finding`), each a positive whole number; Account, administration, the project list and the assistant are not in the list. A page
+     outside the list is reported as **away** (`page: null`, the same word a hidden tab uses) rather than not at all, so the previous view does not stay standing while the person is on their account page; the
+     page's name is never sent. Rules: the stream's `hello` gives the tab its `presence_id` (`live.ts` passes it on; a stream with `null` sends nothing); a `PUT /presence` goes out only when page, object or
+     visibility changes, immediately if a second has passed since the last one, else after one one-shot `setTimeout` for the newest value (the only timer, in `presence.ts`, added to the e2e's allowlist); a new
+     id is told the view at once; a `404` (the entry was swept or the owner switched presence off and on) reopens the stream, at most three times in a row. `GET /presence` is read on each `hello` and on
+     `resync`; the `presence` topic's events then update the rows (an empty `views` removes the person). The header shows the **other** people, one avatar per person ("2" for two tabs) with the pages in its tooltip; the
+     open exchange or finding says who else is on it, and Findings rows carry their initials. An opted-out person gets `hello` with `null` yet still reads the rows. Controls: Account has the person's opt-out
+     (`PUT /auth/preferences`), Projects has the owner's switch for a project they manage (`PUT /projects/{id}/presence/settings`); turning either back on calls `reopenLive()` (`live.ts` closes the event
+     stream and opens a new one, which is what makes a presence entry), and turning the project switch back on does not reach the **other** people's open streams: they appear from their next move (the `404` above)
+     or reload. Hidden for viewers (their stream has no presence topic and no hello), agents (they have no UI) and single-user mode.
+   - **A bug the UI found in step 1 and 2.** The audit records of comments and assignments name their target as `finding:3` in a `target` field, which the evidence pack's scope check read as a request address and
+     reported as "sent outside roe.yaml". `evidence.rs` now counts a `target` only when it is an address (`://`); `tests/evidence.rs` has a test with a comment and an assignment in the log.
+   - **Tests.** `ui/tests/shared.test.mjs` (page list against the Rust list, route mapping, object ids, spacing, mention rules as the server's, completion, plain-text splitting); `ui/tests/e2e-server.mjs`
+     "Shared work" with the owner, a tester and a viewer in three browsers (a comment appears live for the tester with her timers frozen; hostile text stays text, also on a lead; a shared comment with a password is
+     warned about, refused with the preview, stored redacted, or kept internal; the viewer sees only the shared one, redacted, and has no assignment or presence; a viewer's comment reaches the owner; mention
+     autocomplete and toast; edit with history, delete and purge as tombstones; assignment live in "My work" with toast and badge, an Organizer item, state and filters; presence avatars, tags and row initials,
+     the reported view, a hidden tab, two tabs, closing a tab, opt-out and back, the owner's switch and the reopened stream, nothing for the viewer); `ui/tests/e2e.mjs` "Comments in single-user mode" (a thread, no
+     audience, no assignment or presence control anywhere).
+   - **Not done:** a comment count on History's list rows (the thread's header has it; a virtual list would need a count request per window), "quote selection" on findings, the mention autocomplete for a viewer, and
+     the notification toast for an `audience_changed` event. The load run and the security review stay step 5's.
 5. **Security review of 3.4.** `docs/security-review-3.4.md` against this ADR: the isolation and access matrices, redaction at write and read, wrapping for agents, the
    audit and log greps, the export scrub and import checks against the final schema, event filtering, presence privacy and limits, a load run (200 comments a minute and
    20 streams of presence updates with the 1.1 recorder targets unchanged). Add F-38 to F-41 to the threat model with statuses, update `docs/handoff.md`, `docs/roadmap.md`

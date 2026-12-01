@@ -1,7 +1,11 @@
 import { useState } from "react";
 import { AttackGraph } from "../AttackGraph";
 import { api, apiUrl, cweUrl, fmtDateTime, toast, type Finding, type FindingProve, type IdentityInfo, type IssueLink, type IntegrationView, type IssueType, type ProofResult, type ReportTemplate, type Retest } from "../api";
+import { AssignControl, AssignFilterBar, AssigneeTag, NO_FILTER, passes, type AssignFilter } from "../assignparts";
+import { CommentBadge, CommentThread, useCommentCounts } from "../commentparts";
 import { Chip, Empty, ErrorBox, ExchangeLink, Panel, useAction, useLoad, useNav } from "../components";
+import { HereDots, HereTag } from "../presenceparts";
+import { useSharedWork } from "../sharedwork";
 
 const SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"];
 
@@ -10,9 +14,12 @@ export default function Findings() {
   const list = useLoad(() => api.get<Finding[]>("/findings"), [counters?.findings, counters?.audit_records]);
   const selected = arg ? Number(arg) : undefined;
   const [creating, setCreating] = useState(false);
-  const sorted = [...(list.data ?? [])].sort(
-    (a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity) || b.id - a.id,
-  );
+  const shared = useSharedWork();
+  const [assign, setAssign] = useState<AssignFilter>(NO_FILTER);
+  const sorted = [...(list.data ?? [])]
+    .filter((f) => !shared.enabled || passes(assign, shared.of("finding", f.id)))
+    .sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity) || b.id - a.id);
+  const counts = useCommentCounts("finding", sorted.map((f) => f.id));
 
   return (
     <div className="content">
@@ -33,6 +40,7 @@ export default function Findings() {
           }
         >
           <ErrorBox error={list.error} />
+          <AssignFilterBar value={assign} onChange={setAssign} />
           {creating && <NewFinding onDone={(id) => { setCreating(false); list.reload(); go("findings", id); }} />}
           {sorted.length === 0 && !creating && <Empty>No findings yet.</Empty>}
           <ReportBuilder />
@@ -41,11 +49,11 @@ export default function Findings() {
               <thead><tr><th>#</th><th>Severity</th><th>Title</th><th>Status</th></tr></thead>
               <tbody>
                 {sorted.map((f) => (
-                  <tr key={f.id} className="clickable" onClick={() => go("findings", f.id)} style={selected === f.id ? { background: "var(--accent-soft)" } : undefined}>
+                  <tr key={f.id} className="clickable" data-testid={`finding-row-${f.id}`} onClick={() => go("findings", f.id)} style={selected === f.id ? { background: "var(--accent-soft)" } : undefined}>
                     <td className="muted">{f.id}</td>
                     <td><Chip value={f.severity} /></td>
                     <td>
-                      {f.title}
+                      {f.title} <CommentBadge n={counts[String(f.id)]} testid={`finding-comments-${f.id}`} /> <HereDots kind="finding" id={f.id} /> <AssigneeTag kind="finding" id={f.id} />
                       <div className="small muted mono">{f.url}</div>
                       {f.issue && <div className="small muted">{f.issue.name} · {f.issue.cwe.map((n) => `CWE-${n}`).join(", ")}</div>}
                     </td>
@@ -151,12 +159,17 @@ function FindingDetail({ id, onChange }: { id: number; onChange: () => void }) {
     });
 
   return (
+    <div style={{ minWidth: 0 }} data-testid="finding-detail">
     <Panel title={<>#{d.id} {d.title}</>}>
       <div className="row small" style={{ marginBottom: 8 }}>
         <Chip value={d.severity} />
         <Chip value={d.status} />
         <span className="muted">{d.vuln_class}</span>
         <span className="muted">by {d.actor} · {fmtDateTime(d.created_ms)}</span>
+        <HereTag kind="finding" id={id} />
+      </div>
+      <div className="row small" style={{ marginBottom: 8 }}>
+        <AssignControl kind="finding" id={id} />
       </div>
       <div className="mono small" style={{ wordBreak: "break-all" }}>{d.url}</div>
       <p style={{ whiteSpace: "pre-wrap" }}>{d.description || <span className="muted">No description.</span>}</p>
@@ -252,6 +265,8 @@ function FindingDetail({ id, onChange }: { id: number; onChange: () => void }) {
         <button data-write className="btn" onClick={() => setStatus("suspected")} disabled={action.busy}>Back to suspected</button>
       </div>
     </Panel>
+    <CommentThread target={{ kind: "finding", id }} />
+    </div>
   );
 }
 
