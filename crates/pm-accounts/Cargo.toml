@@ -9,10 +9,10 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 parking_lot = "0.12.5"
 ring = "0.17.14"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
