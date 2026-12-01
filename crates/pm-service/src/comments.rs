@@ -60,6 +60,9 @@ pub const PER_PROJECT_MAX: u64 = 20_000;
 pub const VIEWER_PER_HOUR: usize = 20;
 /// Most comments an agent token may add in an hour.
 pub const AGENT_PER_HOUR: usize = 30;
+/// Most edits (text or audience changes) a viewer may make in an hour. An edit adds a revision that is never removed, so
+/// it is metered like an addition, three to one (a viewer corrects more often than they ask).
+pub const VIEWER_EDITS_PER_HOUR: usize = 60;
 /// Most targets in one `GET /comments/counts`.
 pub const COUNT_IDS_MAX: usize = 500;
 /// Most revisions one comment may have (a viewer cannot grow the file by editing in a loop).
@@ -71,6 +74,8 @@ pub const SCRUBBED_MARKER: &str = "[comment text removed from this export]";
 const HOUR_MS: i64 = 3_600_000;
 /// Scanner leads remembered at most (so an endless scan cannot grow the map).
 const LEADS_MAX: usize = 5_000;
+/// A comment on an unknown lead runs a passive scan at most this often (see [`Service::lead_scan_due`]).
+const LEAD_SCAN_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The key of a passive-scan lead: the first 16 hex characters of blake3 over `check | origin | path`. The same lead has
 /// the same key after a re-scan, so it has the same thread.
@@ -117,6 +122,9 @@ pub(crate) struct CommentState {
     windows: parking_lot::Mutex<HashMap<String, VecDeque<i64>>>,
     /// Lead key to `(origin, path)`.
     leads: parking_lot::Mutex<HashMap<String, (String, String)>>,
+    /// When a lead that was not known last made a comment run a passive scan, and how many such scans there were.
+    last_lead_scan: parking_lot::Mutex<Option<std::time::Instant>>,
+    lead_scans: std::sync::atomic::AtomicU64,
     /// Held for the whole of an assignment change (read, write, audit, publish) and of a release, so that two people
     /// assigning one item leave one row and an audit trail whose last record is the row's (assignments.rs).
     pub(crate) assigning: parking_lot::Mutex<()>,
@@ -408,12 +416,32 @@ impl Service {
         }
     }
 
+    /// Whether a comment on a lead nobody has listed may run a passive scan now: at most one in [`LEAD_SCAN_EVERY`] for the
+    /// whole project. The scan reads up to 20,000 exchanges, and a viewer or an agent could otherwise ask for one with every
+    /// comment on an invented key. The pages that list leads fill the map themselves, so this is only the way back after a
+    /// restart; a real lead that appeared in the last few seconds is found by the next scan.
+    fn lead_scan_due(&self) -> bool {
+        let mut last = self.comments.last_lead_scan.lock();
+        if last.is_some_and(|t| t.elapsed() < LEAD_SCAN_EVERY) {
+            return false;
+        }
+        *last = Some(std::time::Instant::now());
+        self.comments.lead_scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// How many passive scans a comment on an unknown lead has run. For tests.
+    #[doc(hidden)]
+    pub fn comment_lead_scans(&self) -> u64 {
+        self.comments.lead_scans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The scope target of a lead, from the scan that found it (one scan is run when it is not known yet and
     /// `scan_if_missing`). `None`: not a lead this project has.
     fn lead_scope(&self, actor: &Actor, key: &str, scan_if_missing: bool) -> Result<Option<Option<Target>>> {
         let found = |s: &Service| s.comments.leads.lock().get(key).cloned();
         let mut lead = found(self);
-        if lead.is_none() && scan_if_missing {
+        if lead.is_none() && scan_if_missing && self.lead_scan_due() {
             self.scan_passive(actor, &ScanFilter { limit: Some(20_000), ..Default::default() })?;
             lead = found(self);
         }
@@ -577,8 +605,11 @@ impl Service {
         Ok(redacted)
     }
 
-    /// Fails with `comment_rate` when `key` has had `limit` comments in the last hour.
-    fn rate_check(&self, key: &str, limit: usize) -> Result<()> {
+    /// Takes one place in `key`'s hourly window, or fails with `comment_rate` when it already has `limit` in the last hour.
+    /// The check and the taking are one step under the lock, so a burst of concurrent requests cannot all pass the check
+    /// before any of them is counted. The place goes back when the [`Slot`] is dropped without [`Slot::keep`] (the
+    /// comment was refused after all: a secret, a full target, a failed write).
+    fn rate_take(&self, key: &str, limit: usize, what: &str) -> Result<Slot<'_>> {
         let now = now_ms();
         let mut windows = self.comments.windows.lock();
         let w = windows.entry(key.to_string()).or_default();
@@ -588,15 +619,12 @@ impl Service {
         if w.len() >= limit {
             return Err(ServiceError::Unprocessable {
                 code: "comment_rate",
-                message: format!("at most {limit} comments an hour: try again later"),
+                message: format!("at most {limit} {what} an hour: try again later"),
                 preview: None,
             });
         }
-        Ok(())
-    }
-
-    fn rate_note(&self, key: &str) {
-        self.comments.windows.lock().entry(key.to_string()).or_default().push_back(now_ms());
+        w.push_back(now);
+        Ok(Slot { svc: self, key: Some(key.to_string()), at: now })
     }
 
     /// The rate window and size limit that apply to `p`: a viewer's, an agent's, or none beyond the size of a comment.
@@ -649,9 +677,10 @@ impl Service {
         };
         let (max, rate) = Self::comment_limits(&p);
         check_body(&req.body, max)?;
-        if let Some((key, limit)) = &rate {
-            self.rate_check(key, *limit)?;
-        }
+        let slot = match &rate {
+            Some((key, limit)) => Some(self.rate_take(key, *limit, "comments")?),
+            None => None,
+        };
         let body =
             if audience == "all" { self.shared_text(&req.body, req.accept_redacted, max)? } else { req.body.clone() };
         let (ids, handles) = self.resolve_mentions(&body, audience);
@@ -674,8 +703,8 @@ impl Service {
             CommentInsert::TargetFull => return Err(too_many(&format!("this {}", target.kind), PER_TARGET_MAX)),
             CommentInsert::ProjectFull => return Err(too_many("this project", PER_PROJECT_MAX)),
         };
-        if let Some((key, _)) = &rate {
-            self.rate_note(key);
+        if let Some(slot) = slot {
+            slot.keep();
         }
         let row =
             self.store.read(|db| db.get_comment(id))?.ok_or_else(|| ServiceError::NotFound(format!("comment {id}")))?;
@@ -731,6 +760,13 @@ impl Service {
         if !text_changed && audience == row.audience {
             return Err(ServiceError::Invalid("nothing to change".into()));
         }
+        // A viewer's edits are metered (each keeps a revision for good), like their additions.
+        let edit_slot = if p.role == Role::Viewer {
+            let who = p.user_id.clone().unwrap_or_else(|| p.actor.id());
+            Some(self.rate_take(&format!("viewer_edit:{who}"), VIEWER_EDITS_PER_HOUR, "edits")?)
+        } else {
+            None
+        };
         // The pass runs for a text that is for everyone and is new to them: a new text, or a text that was internal.
         let body = if audience == "all" && (text_changed || widened) {
             self.shared_text(&new_body, req.accept_redacted, max)?
@@ -748,6 +784,9 @@ impl Service {
         let bytes = change.body.len();
         if self.store.write(|db| db.change_comment(id, &change))?.is_none() {
             return Err(ServiceError::NotFound(format!("comment {id}")));
+        }
+        if let Some(slot) = edit_slot {
+            slot.keep();
         }
         let after =
             self.store.read(|db| db.get_comment(id))?.ok_or_else(|| ServiceError::NotFound(format!("comment {id}")))?;
@@ -926,6 +965,32 @@ impl Service {
         }
         let Some(dir) = self.comments.members.read().clone() else { return HashMap::new() };
         dir.members(&self.project_id).into_iter().map(|m| (m.user_id, m.handle)).collect()
+    }
+}
+
+/// A place taken in an hourly window (see [`Service::rate_take`]): given back on drop unless kept.
+struct Slot<'a> {
+    svc: &'a Service,
+    key: Option<String>,
+    at: i64,
+}
+
+impl Slot<'_> {
+    /// The act happened: the place stays taken.
+    fn keep(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else { return };
+        let mut windows = self.svc.comments.windows.lock();
+        if let Some(w) = windows.get_mut(&key)
+            && let Some(i) = w.iter().rposition(|t| *t == self.at)
+        {
+            w.remove(i);
+        }
     }
 }
 

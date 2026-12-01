@@ -7,6 +7,13 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Security review of shared work** (ADR-0025 step 5; roadmap 3.4; `docs/security-review-3.4.md`). A checklist against the ADR with the evidence for each claim, F-38 to F-41 in the threat model with their
+  statuses (closed), and three fixes found on the way: the hourly comment limits (a viewer's 20, an agent token's 30) could be passed by a burst of concurrent requests (F-42; the place is now taken in the same step as the
+  check and given back when the comment is refused); a viewer's edits were not metered although each keeps a revision for good (F-43; 60 an hour); a comment on an invented scanner-lead key ran a passive scan over up to
+  20,000 exchanges every time (F-44; at most one in ten seconds for the project). F-45 (Low: a viewer can confirm that a guessed `@handle` is a working member) is open for the owner's decision. New tests: source scans that keep
+  comment text out of log lines, debug prints and events (`pm-service/tests/shared_work_logs.rs`), a scan of the shared-work UI for HTML sinks, links, `eval`, polls and browser storage, and a manual load run
+  (`pm-service/tests/shared_load.rs`, `#[ignore]`): with 200 comments a minute and 20 presence streams running, the recorder kept its 2,000 exchanges a second and the proxy never waited more than 5 ms.
+
 - **The web UI for shared work** (ADR-0025 step 4; roadmap 3.4). A comment thread on the exchange open in HTTP history, on a finding and on a scanner lead (Issues, "Discuss"): author, role and agent badges, an
   internal or shared marker, edited and deleted state, plain-text rendering (markup in a comment or a quote is shown as characters), the audience choice for owners and testers, `@name` autocomplete and a toast for
   the person mentioned, "Quote selection", edit with a revision history, delete and an owner's purge, and the secret flow: a shared comment that holds a password is warned about, refused with the redacted text

@@ -437,7 +437,7 @@ The web UI is described in "The shared-work screens" below; the API and the agen
   internal. The same check runs when an internal comment is shared or a shared one is edited (`POST /comments/check` tells you first and stores nothing). And every comment is redacted again when it is read
   for a viewer (always) or an agent (when the rules of engagement ask), with that reader's own placeholders. Placeholders are never expanded: `{{secret:..}}` in a comment is text. The check is the same
   pattern redactor as everywhere (threat model F-6): it is not a promise, and a secret it does not recognise (a header in the middle of a sentence, say) stays; an owner can purge a comment.
-- **Limits.** 8 KiB a comment, 200 live comments per target and 20,000 per project (`422 comment_limit`), at most 100 revisions of one comment; 20 comments an hour per viewer and 30 per agent token (`429 comment_rate`).
+- **Limits.** 8 KiB a comment, 200 live comments per target and 20,000 per project (`422 comment_limit`), at most 100 revisions of one comment; 20 comments and 60 edits an hour per viewer and 30 comments per agent token (`429 comment_rate`; the limits hold for concurrent requests too).
 - **Edit, delete, purge.** Only the author edits (a new revision; the author and the owners read the history with `GET /comments/{id}/history`). The author or an owner deletes to a **tombstone**: the text is
   hidden from everyone and the revisions stay for the owners. `DELETE /comments/{id}?purge=true` (an owner, a person, a recent sign-in) blanks the text of every revision and keeps who wrote what and when,
   for the day a real secret was posted. Nobody rewrites another person's words.
