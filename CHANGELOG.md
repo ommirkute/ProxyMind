@@ -7,6 +7,16 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **The hosted callback server: DNS, HTTP and the API** (ADR-0024 step 1; roadmap 3.6). A new crate, `pm-oastd`, and `proxymind oast-host`: a separate process that keeps callbacks for several projects in a database of its
+  own (`oast.db`), without a project file or the project server. `oast-host run` answers DNS for a delegated zone over UDP and TCP, serves HTTP callbacks (the same `200 ok` on any path or Host) and an authenticated API on its
+  own listener (`GET /v1/info`, `GET /v1/interactions` as a long poll with a cursor, `POST /v1/ack`, `GET /healthz`; loopback only for now). A callback is stored only when its id verifies under its project's key; anything else
+  is counted and dropped. Projects and tokens are administered on the host (`project add|list|suspend|resume|remove|rotate`, `token create|revoke|list`, `status`, `limit set`): `project add` prints an enrollment string once
+  (API URL, token `pm3_oast_...`, project id key), tokens are stored as an HMAC, expire (90 days by default, one year at most) and belong to one project, and a suspension or revocation takes effect at once. Limits: 14 days
+  retention (24 hours after an acknowledgement), 20,000 interactions and 50 distinct per id per project, 64 KiB per interaction, 20 stored per source and minute, a 2 GiB database cap, response rate limiting for DNS, caps on
+  connections, one writer behind a bounded queue; what a cap keeps out is counted and the next answer says `dropped`. Tests: an in-process harness with a real server on loopback, an isolation matrix for two projects (lists,
+  cursors, acknowledgements, ids, unknown and revoked tokens), flood and limit tests, and a source scan that keeps the crate free of `pm-service`, `pm-store` and outbound connections. SMTP, HTTPS and the client side follow
+  in later steps; lab mode (`proxymind oast-server`) is unchanged.
+
 - **The pure pieces of the hosted callback server** (ADR-0024 step 0; roadmap 3.6). In `pm-oast`, with no listener, database or process yet and lab mode (`proxymind oast-server`) unchanged: `ids` (correlation ids of 32
   base32 characters with 128 secret bits, derived and verified offline with a keyed MAC; case-insensitive; a wrong key, `kid`, epoch or day, or one flipped bit, fails), `dns_zone` (authoritative answers for one zone: A, AAAA,
   NS, SOA, `_acme-challenge` TXT, `REFUSED` outside it, never recursive, never over 512 bytes), `dns_tcp` (TCP framing with its limits), `rrl` (response rate limiting per /24 or /56 prefix with an injected clock and

@@ -79,9 +79,10 @@ impl IdKey {
         IdKey(hmac::Key::new(hmac::HMAC_SHA256, bytes))
     }
 
-    /// The project's id key from the server key: `HMAC(server_key, "oast-id" | project | epoch)`. Nothing extra is
-    /// stored; raising `epoch` makes every earlier id fail.
-    pub fn derive(server_key: &[u8], project: &str, epoch: u32) -> IdKey {
+    /// The bytes of the project's id key: `HMAC(server_key, "oast-id" | project | epoch)`. The server prints them in
+    /// the enrollment string so a client can derive ids offline. Nothing extra is stored; raising `epoch` makes every
+    /// earlier id fail.
+    pub fn derive_bytes(server_key: &[u8], project: &str, epoch: u32) -> [u8; 32] {
         let k = hmac::Key::new(hmac::HMAC_SHA256, server_key);
         let mut ctx = hmac::Context::with_key(&k);
         ctx.update(b"oast-id\0");
@@ -91,7 +92,12 @@ impl IdKey {
         let tag = ctx.sign();
         let mut bytes = [0u8; 32];
         bytes.copy_from_slice(tag.as_ref());
-        IdKey::from_bytes(&bytes)
+        bytes
+    }
+
+    /// The project's id key from the server key (see [`IdKey::derive_bytes`]).
+    pub fn derive(server_key: &[u8], project: &str, epoch: u32) -> IdKey {
+        IdKey::from_bytes(&IdKey::derive_bytes(server_key, project, epoch))
     }
 
     fn mac(&self, body: &[u8]) -> [u8; MAC_LEN] {

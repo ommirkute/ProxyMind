@@ -1,6 +1,7 @@
 //! `proxymind`: command-line entry point.
 
 mod bench;
+mod oast_host;
 mod remote;
 mod token_cmd;
 
@@ -428,6 +429,9 @@ enum Command {
         #[arg(long)]
         smtp: Option<SocketAddr>,
     },
+    /// Run the hosted callback server (DNS, HTTP and an authenticated API for several projects) and administer it.
+    #[command(name = "oast-host")]
+    OastHost(oast_host::OastHostArgs),
     /// Show the application model built from traffic.
     Model {
         /// Only operations containing this text
@@ -4238,6 +4242,7 @@ async fn run() -> Result<()> {
             }
             tokio::signal::ctrl_c().await?;
         }
+        Command::OastHost(args) => oast_host::run(args.clone()).await?,
         Command::Model { contains, objects, json } => {
             let service = open_service(&cli.project, None)?;
             let m = service.model_get(&pm_service::ModelFilter {

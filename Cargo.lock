@@ -1528,6 +1528,7 @@ dependencies = [
  "pm-mcp",
  "pm-model",
  "pm-oast",
+ "pm-oastd",
  "pm-plugin",
  "pm-proxy",
  "pm-service",
@@ -1664,6 +1665,22 @@ dependencies = [
  "ring",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "pm-oastd"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "pm-core",
+ "pm-oast",
+ "pm-tools",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
