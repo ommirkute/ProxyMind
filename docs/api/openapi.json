@@ -9236,6 +9236,10 @@
             "description": "The server requires a passkey and this account has none: the session may only enrol one.",
             "type": "boolean"
           },
+          "presence_share": {
+            "description": "Whether this person appears in a project's presence (the preference `presence_share`, on by default).",
+            "type": "boolean"
+          },
           "project_id": {
             "type": "string"
           },
@@ -9261,7 +9265,8 @@
           "session",
           "fresh",
           "passkey_count",
-          "passkey_enrolment_required"
+          "passkey_enrolment_required",
+          "presence_share"
         ],
         "type": "object"
       },
@@ -11651,6 +11656,209 @@
             "type": "string"
           }
         ]
+      },
+      "PreferencesBody": {
+        "additionalProperties": false,
+        "description": "Body of `PUT /auth/preferences`: the preferences to change.",
+        "properties": {
+          "presence_share": {
+            "default": null,
+            "description": "Appear in presence (\"who is here now\") of the projects this person works on. On by default.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PreferencesResponse": {
+        "description": "The preferences as they are now.",
+        "properties": {
+          "presence_share": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "presence_share"
+        ],
+        "type": "object"
+      },
+      "PresenceList": {
+        "description": "Answer of `GET /presence`.",
+        "properties": {
+          "enabled": {
+            "description": "Whether the project shows presence now: the owner's choice, or by default whether it has two working members; never\nin single-user mode.",
+            "type": "boolean"
+          },
+          "rows": {
+            "description": "Who is here now, one row per person with at least one visible tab, ordered by handle.",
+            "items": {
+              "$ref": "#/components/schemas/PresenceRow"
+            },
+            "type": "array"
+          },
+          "set": {
+            "description": "What an owner set (`null`: never set, the default applies).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "set",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "PresenceObject": {
+        "additionalProperties": false,
+        "description": "The object a view is about.",
+        "properties": {
+          "id": {
+            "description": "The object's id (at least 1).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "description": "`exchange` or `finding`.",
+            "enum": [
+              "exchange",
+              "finding"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "PresenceRow": {
+        "description": "One person in presence: the same for every tab they have open.",
+        "properties": {
+          "name": {
+            "description": "The handle.",
+            "type": "string"
+          },
+          "user": {
+            "description": "The account id.",
+            "type": "string"
+          },
+          "views": {
+            "description": "One view per visible tab.",
+            "items": {
+              "$ref": "#/components/schemas/PresenceView"
+            },
+            "type": "array"
+          },
+          "you": {
+            "description": "Whether this is the caller.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "user",
+          "name",
+          "views",
+          "you"
+        ],
+        "type": "object"
+      },
+      "PresenceSettings": {
+        "additionalProperties": false,
+        "description": "Body of `PUT /presence/settings`.",
+        "properties": {
+          "enabled": {
+            "description": "Presence on or off for the whole project.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "PresenceState": {
+        "description": "Whether presence is on for the project, and what an owner chose.",
+        "properties": {
+          "enabled": {
+            "description": "Whether the project shows presence now: the owner's choice, or by default whether it has two working members; never\nin single-user mode.",
+            "type": "boolean"
+          },
+          "set": {
+            "description": "What an owner set (`null`: never set, the default applies).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "set"
+        ],
+        "type": "object"
+      },
+      "PresenceUpdate": {
+        "additionalProperties": false,
+        "description": "Body of `PUT /presence`: the view of one tab, sent only when it changes.",
+        "properties": {
+          "object": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PresenceObject"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The exchange or finding the tab has open on that page, if any. Needs a page."
+          },
+          "page": {
+            "default": null,
+            "description": "A page of the fixed list, or `null` while the tab is hidden (\"away\"). Never a URL or a title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "presence_id": {
+            "description": "The id the stream's `hello` event gave this tab.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "presence_id"
+        ],
+        "type": "object"
+      },
+      "PresenceView": {
+        "description": "What one tab is looking at: a page of the fixed list and perhaps one object on it.",
+        "properties": {
+          "object": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PresenceObject"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "page": {
+            "description": "A page of the fixed list (`history`, `findings`, `issues`, `replay`, `organizer`, ...).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "page"
+        ],
+        "type": "object"
       },
       "Preset": {
         "properties": {
@@ -21585,6 +21793,44 @@
         "summary": "Server mode: change the password. Needs a fresh sign-in; ends the other sessions and renews this one."
       }
     },
+    "/api/v1/auth/preferences": {
+      "put": {
+        "operationId": "auth_preferences",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreferencesBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreferencesResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Server mode: the signed-in person's own preferences (a session only, not a token): `presence_share` says whether they appear in a project's presence (on by default). Turning it off removes them from presence at once; the answer is the preferences as they are now."
+      }
+    },
     "/api/v1/auth/recovery-codes": {
       "post": {
         "operationId": "auth_recovery_codes",
@@ -27415,6 +27661,115 @@
           }
         },
         "summary": "The data of a plugin panel."
+      }
+    },
+    "/api/v1/presence": {
+      "get": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/presence`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "presence_list_legacy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresenceList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Who is here now, one row per person with the pages, findings or exchanges their open tabs show, and whether presence is on for the project. Owners and testers who are people only (a viewer, an agent or a token neither appears nor sees)."
+      },
+      "put": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/presence`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "presence_set_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PresenceUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Object with `ok`.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Say what one tab is looking at, when it changes: `presence_id` from the `hello` event of the event stream, a `page` from the fixed list (`null` while the tab is hidden) and perhaps an `object` of kind exchange or finding. Never a URL or a title: a page outside the list is `422 presence_page`, an unknown key is refused, two updates a second for a tab and thirty a minute for a person are the limit (`429 presence_rate`). An id that is not the caller's, or is gone, is 404. Owners and testers who are people only."
+      }
+    },
+    "/api/v1/presence/settings": {
+      "put": {
+        "deprecated": true,
+        "description": "Deprecated alias of `/api/v1/projects/{project_id}/presence/settings`: answers for the default project (a session) or the token's project (a token).",
+        "operationId": "presence_settings_set_legacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PresenceSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresenceState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "An owner's switch for presence in the whole project (on by default once the project has two working members). Off empties presence at once; on shows from the streams opened afterwards. Audited."
       }
     },
     "/api/v1/project": {
@@ -35564,6 +35919,145 @@
           }
         },
         "summary": "The data of a plugin panel."
+      }
+    },
+    "/api/v1/projects/{project_id}/presence": {
+      "get": {
+        "operationId": "presence_list",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresenceList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Who is here now, one row per person with the pages, findings or exchanges their open tabs show, and whether presence is on for the project. Owners and testers who are people only (a viewer, an agent or a token neither appears nor sees)."
+      },
+      "put": {
+        "operationId": "presence_set",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PresenceUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Object with `ok`.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "Say what one tab is looking at, when it changes: `presence_id` from the `hello` event of the event stream, a `page` from the fixed list (`null` while the tab is hidden) and perhaps an `object` of kind exchange or finding. Never a URL or a title: a page outside the list is `422 presence_page`, an unknown key is refused, two updates a second for a tab and thirty a minute for a person are the limit (`429 presence_rate`). An id that is not the caller's, or is gone, is 404. Owners and testers who are people only."
+      }
+    },
+    "/api/v1/projects/{project_id}/presence/settings": {
+      "put": {
+        "operationId": "presence_settings_set",
+        "parameters": [
+          {
+            "description": "The project's id (24 lower-case hex digits), from `GET /projects`.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PresenceSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresenceState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "An error: 400 invalid input, 403 refused by policy, 404 not found, 409 approval needed, 5xx failure."
+          }
+        },
+        "summary": "An owner's switch for presence in the whole project (on by default once the project has two working members). Off empties presence at once; on shows from the streams opened afterwards. Audited."
       }
     },
     "/api/v1/projects/{project_id}/project": {

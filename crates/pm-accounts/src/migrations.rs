@@ -271,6 +271,16 @@ ALTER TABLE tokens_new RENAME TO tokens;
 CREATE INDEX tokens_user ON tokens(user_id);
 CREATE INDEX tokens_project ON tokens(project_id);
 "#,
+    // Per-person preferences (ADR-0025 step 3). One row per account, made on the first change: a person with no row has
+    // every preference at its default. `presence_share` is whether the person appears in the project's presence (on by
+    // default). The row goes with the account.
+    r#"
+CREATE TABLE user_prefs (
+    user_id        TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    presence_share INTEGER NOT NULL DEFAULT 1 CHECK (presence_share IN (0, 1)),
+    updated_at     INTEGER NOT NULL
+);
+"#,
 ];
 
 pub(crate) fn apply(conn: &mut rusqlite::Connection) -> crate::error::Result<()> {

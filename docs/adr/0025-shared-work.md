@@ -330,6 +330,44 @@ Each step ships alone with tests and extends the access matrix and the isolation
    for all; `page` outside the enum, a URL or an over-long field is `422`; update rate limits (2 per second per id, 30 per minute per person), 200 entries and 8 streams
    per person hold; events are coalesced (250 ms) under a storm of `PUT`s; the isolation matrix shows a stream on A never carries B's presence; a restart empties the hub;
    no table is created (the table-coverage tests still pass unchanged).
+   *Done 2026-12-01.* What was built, and where it differs from the text above:
+   - **Hub.** `pm-service/src/presence.rs`: `PresenceHub` (a `Mutex` over `entries: presence_id -> { person, handle, view, seq, seen }` and the two rate windows), owned by `Service` and made with its bus. A
+     stream with the `presence` topic calls `Service::presence_open(actor)` once; it returns an RAII `PresenceGuard` whose drop removes the entry (whatever ended the stream: the client closing, a revoked session,
+     an error), or `None` when no entry is made (single-user mode, the project switch is off, the person opted out). The API tells the client the id in a first SSE event `hello { presence_id }` (`null` for `None`),
+     which is not a bus event. The heartbeat is what the ADR says and nothing new: the stream's own two-second wake (`still_allowed`) calls `presence_tick`, which stamps the entry, checks the person may still use
+     presence (a demotion removes the entry) and runs the sweep when it is due. The sweep removes entries not stamped for 30 s ([`PRESENCE_STALE`]); it runs at most every 5 s, driven by those wakes and by
+     `GET /presence`, so there is no timer of its own and a project with no stream has nothing to sweep. A swept entry is not brought back by a late wake (its `PUT` is `404`; the browser's `EventSource` reconnects
+     and gets a new id). One honest limit: the server-side wake proves the stream task is being polled, not that the client reads it, so a client that vanishes without closing is caught by the connection
+     closing (hyper drops the stream; keep-alives are written every 15 s) or by the sweep once the stream stops being polled (a full socket buffer); the 30 s bound is for that case.
+   - **Multi-tab.** One entry per tab, one row per person: `PresenceRow { user, name, views, you }` with one view per tab that has said a page, in the order the tabs opened. A tab that has not said its view yet,
+     or is hidden (`page: null`), is present but shows no view; a person with no view at all is "left" to everyone else (the event's empty `views`). Closing one tab leaves the other(s).
+   - **Pages.** `PRESENCE_PAGES`, the UI's page ids that are about the team's work: `overview search findings evidence issues scans approvals audit sitemap model engage engagement intercept history wshistory streams
+     rules setup aiscan replay fuzzer workflows authz collaborator organizer tools checks plugins library sessions network integrations trust about`. Account, administration, project list and assistant pages are
+     left out on purpose (they are about one person). Objects are `exchange` or `finding` with an id of at least 1. A page outside the list is `422 presence_page` (the text is not echoed), a bad object is `422 presence_object`,
+     and the body type has `deny_unknown_fields`, so a `url`, `title`, `path` or any other key is refused as a whole (`422`).
+   - **Routes.** `GET /presence` (`{ enabled, set, rows }`), `PUT /presence` (`{ presence_id, page, object? }`), both `Perm::PresenceUse`; and **one route the ADR does not list**, `PUT /presence/settings`
+     (`{ enabled }`), the owner's switch, because the ADR names the setting but no way to set it. It needs `Perm::MembersManage` (owner, people only) rather than a seventh `Perm`; the summary of that permission says so. The account route is
+     `PUT /auth/preferences` (`{ presence_share }`, a session only; answers the preferences as they are now), and `GET /auth/me` gained `presence_share`. All are rows of `route_perms.rs`, the contract table and the OpenAPI document.
+   - **Storage.** The preference is `user_prefs(user_id, presence_share, updated_at)` in `server.db` (pm-accounts migration 8, `prefs.rs`; no row means the default, on; a change is a security-log record `presence_pref_set`
+     with the account and `presence_share=on|off`). The owner's switch is the project setting `presence.enabled` (`true` or `false`; missing means on once the project has two working members), with a `SETTING_DECISIONS`
+     entry, kept by an import when it is one of those two words, and an audit record `presence_project_set` with the principal. The host reads the preference through `MemberDirectory::shares_presence` (fail closed:
+     an unreadable account store means "does not share").
+   - **Opt-out and the switch take effect** at once for what is shown: `PUT /auth/preferences` with `false` tells every open project (`presence_pref_changed`), which removes the person's entries and publishes "left";
+     the owner's switch off empties the hub the same way. Turning either back on shows the person from their **next stream** (an open stream has no id to use; the UI of step 4 reopens it). An opted-out person still
+     sees the others (no reciprocity; the ADR does not ask for it).
+   - **Events.** `Topic::Presence`, `Event::PresenceChanged { user, name, views }` (`user` the account id, `name` the handle), `topic_perm` `PresenceUse`, published through the bus's progress pacing keyed by person: the
+     first change at once, the newest held change when the 250 ms window ends, "left" at once (it supersedes anything held). Published while the hub's lock is held, so two changes of one person reach the bus in the
+     order they were made. No scope target (people only). `topics=all` includes `presence` for an owner or tester, so such a stream gets an entry and a `hello`.
+   - **Limits.** 200 entries per project (`429 presence_full`), 8 streams per person (`429 presence_streams`, answered before the stream starts; a stream that gets presence only through `topics=all`, which is
+     what the web UI opens, is not refused for it: no entry, `hello` says `null`, so a ninth tab keeps its live updates), updates 2 a second per presence id and 30 a minute per person
+     (`429 presence_rate`; a refused update is not counted). The hub's clock can be moved by a test (`Service::presence_advance_clock`, hidden), so nothing waits 30 real seconds.
+   - **Who.** `Perm::PresenceUse` is `WORKERS`, people only: a viewer, an agent, a plugin, a scanner, a viewer token and a capture token are refused the routes and the topic by the table alone, never appear, and get no
+     event (`event_for` drops it by the topic check). A demotion to viewer or a removal, and an enrolment link, remove the person's entries (`principals_of_user_changed`, `principals_of_user_signed_out`).
+   - **Tests.** `pm-service/tests/presence.rs` (18: lifecycle, sweep with the moved clock, multi-tab, the page list and the unknown keys, who, opt-out, the switch and the default, limits, coalescing, the event's exact
+     shape, close of the project, no table and no byte in the project file), `pm-api/tests/presence.rs` (12 over real sockets: a stream's close removes the person, two tabs, a hidden tab, refusals by caller, the preference
+     route, the switch, the limits, `hello` and `topics=all`), the isolation matrix (each project's stream carries its own person and never the other's, an id of A is `404` at B, the routes by caller), the access table and
+     matrix (`PUT /presence/settings`, `GET`/`PUT /presence`, `PUT /auth/preferences`), `pm-accounts` (`tests/prefs.rs`, the table count). Waits poll for the state with a deadline; none sleeps for a fixed time.
+   - **Not done:** the UI (step 4). The load run of presence updates is step 5's.
 4. **UI.** History (comment count badge, a comments panel on the exchange detail with "quote selection", audience switch, edited marker), Findings (thread, assignee and state
    control, "assigned to me" filter, presence dots beside rows and on the open finding), Issues (thread on a lead), Organizer (assignee and state), Overview ("My work"),
    header avatars for who is present, a nav badge for open items and mentions, Account (presence preference), Projects page (owner's presence switch). All through the live

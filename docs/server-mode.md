@@ -482,6 +482,30 @@ exchanges, scan tasks, fuzzer attacks, workflow runs and scanner leads (promote 
 - **Single-user mode** has one implicit owner (`human:local`, handle `local`): assigning to that person works (for scripts and tests), `GET /assignments/members` has that one entry, and the UI will not show
   the controls.
 
+## Presence
+
+ADR-0025 step 3. Presence shows who on the team is looking at what right now. It lives in memory only: nothing is stored in the project, exported, imported, audited or backed up, and a restart empties it. (The web UI
+for it comes with ADR-0025 step 4; the API is there now.)
+
+- **Who.** Owners and testers who are people. A viewer neither appears nor sees anyone; an agent, a plugin, a scanner, a viewer token and a capture token never do (`403` on the routes and the topic). In
+  single-user mode there is one person and no presence: `GET /presence` is empty and the stream's `hello` says `null`.
+- **How a person is present.** While their event stream with the `presence` topic is open (`GET /events?topics=presence`, or `all`). The first event of such a stream is `hello` with `{"presence_id": "pr_…"}`: that id
+  belongs to this tab. There is no client timer and no extra request: the stream's own two-second wake keeps the entry alive, closing the stream removes it, and a sweep removes an entry nobody stamped for 30 s.
+- **What a tab says.** Only when its view changes, `PUT /presence` with `{"presence_id": "pr_…", "page": "findings", "object": {"kind": "finding", "id": 12}}`. `page` is one of a fixed list (the web UI's pages about the
+  team's work: `overview`, `findings`, `history`, `replay`, `organizer`, …; `docs/adr/0025-shared-work.md` has it whole) or `null` while the tab is hidden; `object` is optional and is an `exchange` or a `finding` by id.
+  **Never a URL, a query, a search text, a host, a path or a title**: a page outside the list is `422 presence_page`, and any other key in the body is refused (`422`). Two updates a second per tab and thirty a minute
+  per person (`429 presence_rate`).
+- **What others see.** `GET /presence` answers `{ "enabled", "set", "rows": [ { "user", "name", "views": [ { "page", "object"? } ], "you" } ] }`: **one row per person**, with one view per visible tab (a person with two
+  tabs open shows two views, and stays present when one closes). The `presence` topic carries `PresenceChanged { user, name, views }` whenever a person's views change (an empty `views` means they left), at most one
+  event per person per 250 ms; a new stream reads `GET /presence` once and then follows the events.
+- **Limits.** 200 entries per project (`429 presence_full`) and 8 streams per person (`429 presence_streams`, before the stream starts). A stream that only gets presence through `topics=all` (what the web UI opens) is
+  never refused for these: past a limit it works as before and its `hello` says `null`.
+- **Opting out.** Presence is **on by default**, and each person can turn it off for themselves: `PUT /auth/preferences` with `{"presence_share": false}` (a signed-in session, not a token; `GET /auth/me` shows the current
+  value). They leave presence in every project at once, and a stream they open afterwards still works but its `hello` says `null` and nothing of them is shown or sent. Turning it on again shows them from their next
+  stream. Opting out does not hide anyone else from them.
+- **The owner's switch.** An owner turns presence off or on for the whole project: `PUT /presence/settings` with `{"enabled": false}` (it is recorded in the project's audit log as `presence_project_set`; updates of a view are
+  never audited). Off empties presence at once and new streams get `null`. Until an owner sets it, presence is on once the project has **two or more** owners and testers.
+
 ## The web UI
 
 The same web UI as single-user mode, with a few screens in front of it. When it loads it asks `GET /api/v1/auth/state`; in

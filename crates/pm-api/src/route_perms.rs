@@ -76,6 +76,9 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         // Assignments (ADR-0025): owners and testers, people only (no viewer, no agent, no token of an agent).
         ("GET", "/assignments" | "/assignments/members") => Needs(Perm::AssignmentsRead),
         ("PUT", "/assignments/{kind}/{id}") => Needs(Perm::AssignmentsWrite),
+        // Presence (ADR-0025): owners and testers, people only; the project's switch is an owner's, like the members.
+        ("GET" | "PUT", "/presence") => Needs(Perm::PresenceUse),
+        ("PUT", "/presence/settings") => Needs(Perm::MembersManage),
         ("DELETE", "/memory/{id}") => Needs(Perm::MemoryDelete),
         ("DELETE", "/attack-paths/{id}") => Needs(Perm::AttackPathsDelete),
         ("GET" | "PUT", "/ui/{key}") => Needs(Perm::UiStateWrite),

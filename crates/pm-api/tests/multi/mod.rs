@@ -230,6 +230,25 @@ impl Multi {
         (status, body)
     }
 
+    /// Opens an event stream and keeps the connection: read it with [`Sse::read_until`], close it by dropping it.
+    pub async fn open_stream(&self, who: &Who, path: &str) -> Sse {
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n", self.port);
+        match who {
+            Who::Session(s) => {
+                req.push_str(&format!("Cookie: pm_session={s}\r\nX-ProxyMind: 1\r\n"));
+                req.push_str(&format!("Origin: http://127.0.0.1:{}\r\n", self.port));
+            }
+            Who::Token(t) => req.push_str(&format!("Authorization: Bearer {t}\r\n")),
+            Who::Nobody => {
+                req.push_str(&format!("X-ProxyMind: 1\r\nOrigin: http://127.0.0.1:{}\r\n", self.port));
+            }
+        }
+        req.push_str("\r\n");
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        Sse { s, buf: Vec::new() }
+    }
+
     /// One request whose answer is read whole as bytes, with its headers (names lower-cased): for downloads.
     pub async fn call_raw(&self, who: &Who, method: &str, path: &str, body: Option<&Value>) -> Raw {
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n", self.port);
@@ -309,6 +328,72 @@ impl Multi {
     /// The `Service` of an open project (opens it, and lets go of it again).
     pub async fn service(&self, id: &str) -> Arc<pm_service::Service> {
         self.host.get(id).await.unwrap().service().clone()
+    }
+}
+
+/// The `data` of each event of this name in the text of a stream, as JSON.
+pub fn events_in(text: &str, name: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut current = "";
+    for line in text.lines() {
+        if let Some(n) = line.strip_prefix("event: ") {
+            current = n.trim();
+        } else if let Some(d) = line.strip_prefix("data: ")
+            && current == name
+            && let Ok(v) = serde_json::from_str::<Value>(d)
+        {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// An open event stream (see [`Multi::open_stream`]): what has arrived so far, and a way to wait for more. Dropping it
+/// closes the connection, which is what a closed browser tab does.
+pub struct Sse {
+    s: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl Sse {
+    /// Reads until `done(everything so far)` is true or `wait` has passed; says which.
+    pub async fn read_until(&mut self, done: impl Fn(&str) -> bool, wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut chunk = [0u8; 4096];
+        loop {
+            if done(&self.text()) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(left, self.s.read(&mut chunk)).await {
+                Ok(Ok(n)) if n > 0 => self.buf.extend_from_slice(&chunk[..n]),
+                _ => return done(&self.text()),
+            }
+        }
+    }
+
+    /// Everything received so far (the status line and headers included).
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf).to_string()
+    }
+
+    pub fn status(&self) -> u16 {
+        self.text().split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+
+    /// The `data` of each event of this name received so far, as JSON.
+    pub fn events(&self, name: &str) -> Vec<Value> {
+        events_in(&self.text(), name)
+    }
+
+    /// The presence id the stream's `hello` event gave (`None` when it said `null` or has not come yet).
+    pub fn presence_id(&self) -> Option<String> {
+        self.events("hello").first()?["presence_id"].as_str().map(str::to_string)
+    }
+
+    /// Whether the `hello` event has come.
+    pub fn has_hello(&self) -> bool {
+        !self.events("hello").is_empty()
     }
 }
 

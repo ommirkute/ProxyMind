@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use multi::{Multi, Who, seed_actor, uniform_404};
+use multi::{Multi, Who, events_in, seed_actor, uniform_404};
 use pm_accounts::{HostLimits, Role, User};
 use pm_service::NewFinding;
 use pm_service::pm_store::NewExchange;
@@ -440,6 +440,19 @@ async fn a_member_reads_their_own_canaries_and_never_the_others() {
             assert!(!text.contains("canary-assignee"), "{r}: a refusal names a tester: {text}");
         }
     }
+    // Presence (ADR-0025) is for owners and testers too: each project's owner reads their own (and no other project's
+    // people), and a viewer, an agent token and a capture token read none.
+    for (c, t) in [(0, 0), (1, 1)] {
+        let (status, text) =
+            w.m.call(&w.who(c), "GET", &format!("/api/v1/projects/{}/presence", w.target(t)), None).await;
+        assert_eq!(status, 200, "/presence as {} at {}: {text}", CALLERS[c], TARGETS[t]);
+        assert!(!text.contains("canary-assignee"), "/presence at {} names a tester: {text}", TARGETS[t]);
+    }
+    for (c, t) in [(0, 1), (3, 0), (4, 1), (6, 1)] {
+        let (status, text) =
+            w.m.call(&w.who(c), "GET", &format!("/api/v1/projects/{}/presence", w.target(t)), None).await;
+        assert_eq!(status, 403, "/presence as {} at {}: {text}", CALLERS[c], TARGETS[t]);
+    }
     // (caller, target, whose canaries must show)
     for (c, t, own) in
         [(0, 0, &w.canary_a), (0, 1, &w.canary_b), (1, 1, &w.canary_b), (3, 0, &w.canary_a), (6, 1, &w.canary_b)]
@@ -526,12 +539,35 @@ async fn a_stream_on_one_project_never_carries_an_event_of_the_other() {
         a
     };
     let (by_a, by_b) = (author(&svc_a, "author-a"), author(&svc_b, "author-b"));
+    // One person per project is present (ADR-0025: a stream carries its own project's presence and no other's); each
+    // project has two working members, so presence is on.
+    let person = |svc: &pm_service::Service, name: &str, user: &str| {
+        let a = pm_service::pm_policy::Actor::parse(&format!("human:{name}")).unwrap();
+        let mut p = pm_service::access::Principal::new(a.clone(), pm_service::access::Role::Tester);
+        p.user_id = Some(user.into());
+        svc.register_principal(&p);
+        a
+    };
+    let (here_a, here_b) = (person(&svc_a, "presence-a", "u_presence_a"), person(&svc_b, "presence-b", "u_presence_b"));
+    let (seat_a, seat_b) =
+        (svc_a.presence_open(&here_a).unwrap().expect("on"), svc_b.presence_open(&here_b).unwrap().expect("on"));
     let writer = tokio::spawn(async move {
         for i in 0..40usize {
             let (ra, rb) = (exchange("stream-a.example", 100 + i), exchange("stream-b.example", 100 + i));
             let _ = svc_a.store_handle().write(|s| s.insert_exchanges(&[ra]));
             let _ = svc_b.store_handle().write(|s| s.insert_exchanges(&[rb]));
             if i % 8 == 0 {
+                // Each person moves to another page (and their streams wake), on their own project only.
+                let page = ["history", "findings", "replay", "issues"][(i / 8) % 4];
+                let to = |id: &str| pm_service::PresenceUpdate {
+                    presence_id: id.into(),
+                    page: Some(page.into()),
+                    object: None,
+                };
+                svc_a.presence_set(&here_a, &to(seat_a.id())).unwrap();
+                svc_b.presence_set(&here_b, &to(seat_b.id())).unwrap();
+                svc_a.presence_tick(&here_a, seat_a.id());
+                svc_b.presence_tick(&here_b, seat_b.id());
                 // Work changes hands on both projects (ADR-0025): each event names its project's own tester.
                 let step = ["in_progress", "review", "done", "open"][(i / 8) % 4];
                 let moved = pm_service::AssignmentSet { state: Some(step.into()), ..Default::default() };
@@ -591,6 +627,25 @@ async fn a_stream_on_one_project_never_carries_an_event_of_the_other() {
         "an assignment event crossed projects"
     );
     assert!(!tok_a.contains("event: assignments"), "an agent was sent an assignment event");
+    // Presence events follow the same line: each stream carries its own project's person and never the other's.
+    assert!(
+        on_a.contains("event: presence") && on_a.contains("presence-a"),
+        "A's stream carries A's presence: {on_a:.300}"
+    );
+    assert!(on_b.contains("event: presence") && on_b.contains("presence-b"), "B's stream carries B's presence");
+    assert!(!on_a.contains("presence-b") && !on_b.contains("presence-a"), "a presence event crossed projects");
+    assert!(!tok_a.contains("event: presence") && !tok_a.contains("event: hello"), "an agent was sent presence");
+    // Each stream's own presence id is of its own project: B does not know A's.
+    let a_id = events_in(&on_a, "hello")[0]["presence_id"].as_str().expect("an id on A").to_string();
+    let (status, _) =
+        w.m.call(
+            &w.who(1),
+            "PUT",
+            &format!("/api/v1/projects/{}/presence", w.b),
+            Some(&json!({ "presence_id": a_id, "page": "history" })),
+        )
+        .await;
+    assert_eq!(status, 404, "A's presence id means something at B");
     // An agent's stream shows it less, but never anything of the other project.
     assert!(!tok_a.contains("stream-b.example") && !tok_a.contains(&w.canary_b.host) && !tok_a.contains("author-b"));
     // A stream of a project the caller is not in is the uniform 404, and so is a token's at another project.

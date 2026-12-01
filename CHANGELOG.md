@@ -7,6 +7,13 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Presence** (ADR-0025 step 3; roadmap 3.4). Who on the team is looking at what right now, over the event bus, in memory only (no table, nothing exported or audited). A person is present while their event stream with the
+  `presence` topic is open (the first event is `hello` with their per-tab `presence_id`; the stream's two-second wake is the heartbeat and a sweep drops an entry nobody stamped for 30 s, so there is no client timer);
+  a tab says what it shows only when the view changes, `PUT /presence` with a page from a fixed list and an optional exchange or finding id, never a URL or a title; two tabs are one row. Owners and testers who are
+  people only: viewers and agents neither appear nor see. On by default, with a per-person opt-out (`PUT /auth/preferences`, `presence_share`, kept in `server.db`, new migration `user_prefs`; `GET /auth/me` shows it) and an
+  owner's switch for the project (`PUT /presence/settings`, the setting `presence.enabled`, audited). New `Perm` `PresenceUse`, routes `GET`/`PUT /presence`, the `presence` event topic (`PresenceChanged`, coalesced to
+  one event per person per 250 ms), limits (200 entries, 8 streams per person, 2 updates a second per tab and 30 a minute per person). Single-user mode has no presence. The web UI for it is ADR-0025 step 4.
+
 - **Assignment of findings and Organizer items** (ADR-0025 step 2; roadmap 3.4). One person (an owner or tester who is a member, never a token, agent, plugin or viewer) holds an item, with a work state
   `open`, `in_progress`, `review`, `done` that is separate from a finding's verdict. Owners and testers assign, reassign, unassign and move state (`GET /assignments`, `GET /assignments/members`,
   `PUT /assignments/{kind}/{id}`; `assignee=me&state=open,in_progress` is "my work"); viewers and agents cannot read or change any of it, and there is no MCP tool. A demotion to viewer, a removal or a

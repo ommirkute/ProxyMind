@@ -44,6 +44,7 @@ mod model;
 pub mod oidc;
 mod passkeys;
 mod password;
+mod prefs;
 mod projects;
 mod sessions;
 mod store;

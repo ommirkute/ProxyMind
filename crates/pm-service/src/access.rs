@@ -358,6 +358,9 @@ perms! {
     /// Assign, reassign and unassign findings and Organizer items, and move their state (ADR-0025): people with a
     /// working role.
     AssignmentsWrite,
+    /// Open the `presence` topic and read and update presence: who on the team is looking at what right now (ADR-0025):
+    /// people with a working role. A viewer neither appears nor sees anyone.
+    PresenceUse,
 }
 
 impl Perm {
@@ -617,7 +620,7 @@ impl Perm {
             Perm::MembersManage => rule(
                 OWNER,
                 true,
-                "List members; change or remove their roles",
+                "List members; change or remove their roles; switch presence on or off for the project",
                 "only an owner of the project can manage its members",
             ),
             Perm::ProjectsCreate => rule(
@@ -691,6 +694,12 @@ impl Perm {
                 true,
                 "Assign, reassign and unassign a finding or Organizer item to a working member, and move its state",
                 "only people with a working role can assign work",
+            ),
+            Perm::PresenceUse => rule(
+                WORKERS,
+                true,
+                "Open the presence stream, see who on the team is looking at which page, finding or exchange, and update one's own view (a viewer neither appears nor sees; an agent never does)",
+                "only people with a working role can use presence",
             ),
         }
     }
@@ -788,6 +797,8 @@ impl Service {
         self.lower_registered_principals(user_id, role);
         if matches!(role, None | Some(Role::Viewer)) {
             self.release_assignments_of(user_id, if role.is_none() { "removed" } else { "demoted" });
+            // A person who may no longer use presence is no longer in it.
+            self.presence_forget_user(user_id);
         }
     }
 
@@ -796,6 +807,7 @@ impl Service {
     /// assigned work stays with it.
     pub fn principals_of_user_signed_out(&self, user_id: &str) {
         self.lower_registered_principals(user_id, None);
+        self.presence_forget_user(user_id);
     }
 
     fn lower_registered_principals(&self, user_id: &str, role: Option<Role>) {
