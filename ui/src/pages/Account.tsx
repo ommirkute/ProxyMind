@@ -23,6 +23,7 @@ import { CopyButton, Field, RecoveryCodesView, TotpSecret, useAuth } from "../au
 import { Empty, ErrorBox, Panel, useAction, useLoad } from "../components";
 import { LinkedIdentities, OidcProviders } from "../oidcparts";
 import { PasskeyAdd, usePasskeyUse } from "../passkeyparts";
+import { PresencePreference } from "../presenceparts";
 import { TokensPanel } from "./Tokens";
 
 const when = (secs: number | null | undefined) => (secs ? fmtDateTime(secs * 1000) : "never");
@@ -63,6 +64,7 @@ export default function Account() {
       <Password onChanged={() => setTick((t) => t + 1)} />
       <Authenticator />
       <RecoveryCodes />
+      <PresencePreference />
       <Panel title="Sign out">
         <p className="small muted">Ends this session in this browser.</p>
         <button className="btn" data-testid="account-sign-out" onClick={() => void auth.logout()}>Sign out</button>

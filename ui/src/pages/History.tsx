@@ -3,7 +3,18 @@ import { api, fmtBytes, fmtTime, originOf, qs, saveText, type ExchangeDetail, ty
 import type { DevicesView } from "../api-types.gen";
 import { altSvcH3 } from "../altsvc";
 import { Chip, ContextMenu, DiffView, Empty, ErrorBox, HIGHLIGHTS, MessageView, StatusCode, copyText, useAction, useNav, usePref, type MenuItem } from "../components";
+import { CommentThread } from "../commentparts";
 import { useLiveEvent } from "../live";
+import { HereTag } from "../presenceparts";
+
+/** The text selected in a request or response view (for "Quote selection" in a comment), cut to a sensible length. */
+function selectedMessageText(): string {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) return "";
+  const node = sel.anchorNode;
+  const el = node instanceof Element ? node : node?.parentElement;
+  return el?.closest(".msgview") ? sel.toString().slice(0, 2000) : "";
+}
 
 const ROW = 28;
 /** Bytes of a message shown before "Show all". */
@@ -666,6 +677,7 @@ function Detail({ id, live, onAnnotated }: { id: number; live?: ExchangeSummary;
         {offersH3 && <Chip value="offers HTTP/3" />}
         {s.duration_ms != null && <span>{s.duration_ms} ms</span>}
         {s.hypothesis_id && <span>hypothesis #{s.hypothesis_id}</span>}
+        <HereTag kind="exchange" id={id} />
       </div>
       <div className="row small" style={{ marginTop: 6 }}>
         <span className="muted">Highlight</span>
@@ -782,6 +794,9 @@ function Detail({ id, live, onAnnotated }: { id: number; live?: ExchangeSummary;
           <dd>{resp?.notes?.join("; ") || "–"}</dd>
         </dl>
       )}
+      <div style={{ marginTop: 14 }}>
+        <CommentThread target={{ kind: "exchange", id }} quote={selectedMessageText} />
+      </div>
     </div>
   );
 }

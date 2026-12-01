@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { api, fmtDateTime, type ExchangeSummary } from "../api";
+import { AssignControl, AssignFilterBar, NO_FILTER, passes, type AssignFilter } from "../assignparts";
 import { Empty, ErrorBox, ExchangeLink, Panel, StatusCode, useLoad, useNav } from "../components";
+import { useSharedWork } from "../sharedwork";
 
 interface Item {
   id: number; exchange_id: number; status: string; note: string; actor: string;
@@ -21,14 +23,16 @@ export default function Organizer() {
   const [status, setStatus] = useState("");
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const shared = useSharedWork();
+  const [assign, setAssign] = useState<AssignFilter>(NO_FILTER);
   const list = useLoad(() => api.get<Item[]>(`/organizer${status ? `?status=${status}` : ""}`), [status]);
   const update = (id: number, change: { status?: string; note?: string }) =>
     api.patch(`/organizer/${id}`, change).then(list.reload).catch((e: Error) => setError(e.message));
   const remove = (id: number) => api.del(`/organizer/${id}`).then(list.reload).catch((e: Error) => setError(e.message));
   const t = text.toLowerCase();
-  const items = (list.data ?? []).filter(
-    (i) => !t || i.note.toLowerCase().includes(t) || `${i.exchange?.host}${i.exchange?.path}`.toLowerCase().includes(t),
-  );
+  const items = (list.data ?? [])
+    .filter((i) => !t || i.note.toLowerCase().includes(t) || `${i.exchange?.host}${i.exchange?.path}`.toLowerCase().includes(t))
+    .filter((i) => !shared.enabled || passes(assign, shared.of("organizer", i.id)));
   const counts = (list.data ?? []).reduce<Record<string, number>>((m, i) => ((m[i.status] = (m[i.status] ?? 0) + 1), m), {});
   return (
     <div className="content">
@@ -39,13 +43,14 @@ export default function Organizer() {
             {STATUSES.map(([v, l]) => <option key={v} value={v}>{l}{!status && counts[v] ? ` (${counts[v]})` : ""}</option>)}
           </select>
           <input aria-label="Organizer filter" placeholder="filter by URL or note" value={text} onChange={(e) => setText(e.target.value)} style={{ width: 240 }} />
+          <AssignFilterBar value={assign} onChange={setAssign} />
           <span className="muted">Right-click a request in HTTP history and pick “Send to Organizer”.</span>
         </div>
         <ErrorBox error={error ?? list.error} />
         {list.data && items.length === 0 && <Empty>Nothing here yet.</Empty>}
         {items.length > 0 && (
           <table className="grid" data-testid="organizer-list">
-            <thead><tr><th>#</th><th>Request</th><th>Status</th><th>Note</th><th>Added</th><th /></tr></thead>
+            <thead><tr><th>#</th><th>Request</th><th>Status</th>{shared.enabled && <th>Assigned to</th>}<th>Note</th><th>Added</th><th /></tr></thead>
             <tbody>
               {items.map((i) => (
                 <tr key={i.id} data-testid="organizer-item">
@@ -58,6 +63,7 @@ export default function Organizer() {
                       {STATUSES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                     </select>
                   </td>
+                  {shared.enabled && <td><AssignControl kind="organizer" id={i.id} /></td>}
                   <td>
                     <Note value={i.note} onSave={(note) => update(i.id, { note })} />
                   </td>

@@ -1,4 +1,5 @@
 import { api, qs, type Approval, type ExchangePage, type Finding } from "../api";
+import { MyWork } from "../assignparts";
 import { Chip, ExchangeLink, Panel, StatusCode, useLoad, useNav } from "../components";
 import { Icon } from "../icons";
 
@@ -56,6 +57,8 @@ export default function Overview() {
           </a>
         </div>
       </div>
+
+      <MyWork findings={list} />
 
       <div className="stats">
         <a className="stat" href="#/history" onClick={link("history")}>

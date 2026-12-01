@@ -7,6 +7,15 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **The web UI for shared work** (ADR-0025 step 4; roadmap 3.4). A comment thread on the exchange open in HTTP history, on a finding and on a scanner lead (Issues, "Discuss"): author, role and agent badges, an
+  internal or shared marker, edited and deleted state, plain-text rendering (markup in a comment or a quote is shown as characters), the audience choice for owners and testers, `@name` autocomplete and a toast for
+  the person mentioned, "Quote selection", edit with a revision history, delete and an owner's purge, and the secret flow: a shared comment that holds a password is warned about, refused with the redacted text
+  shown, and stored redacted, kept internal or edited. An assignee picker and work state on findings and Organizer rows, "assigned to me" filters, "My work" on Overview and an "open for you" badge, with a
+  toast when something is assigned to you. Presence: header avatars for the others on the team's work pages, a tag on the exchange or finding they have open, row initials on Findings, the page reported only
+  when you move (one update a second at most), a per-person opt-out in My account and an owner's switch under Projects → Members. Everything arrives from the event stream (`comments`, `assignments`, `presence`
+  topics); viewers and single-user mode get no assignment or presence screens. `ApiError` carries the answer's body, and the event stream can be reopened (`reopenLive`) so a setting turned back on takes effect.
+  **Fix:** an evidence pack no longer fails its scope check once a project has a comment or an assignment: their audit records name a `finding:3` target, which was read as a request sent outside the rules.
+
 - **Presence** (ADR-0025 step 3; roadmap 3.4). Who on the team is looking at what right now, over the event bus, in memory only (no table, nothing exported or audited). A person is present while their event stream with the
   `presence` topic is open (the first event is `hello` with their per-tab `presence_id`; the stream's two-second wake is the heartbeat and a sweep drops an entry nobody stamped for 30 s, so there is no client timer);
   a tab says what it shows only when the view changes, `PUT /presence` with a page from a fixed list and an optional exchange or finding id, never a URL or a title; two tabs are one row. Owners and testers who are

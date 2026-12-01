@@ -420,7 +420,7 @@ A member has one role on the project. The whole table is `docs/access.md`; the e
 
 ADR-0025 step 1. A thread of plain-text comments on an **exchange**, a **finding** or a **passive-scan lead** (the Issues page's leads, named by their `issue_key`), for the
 people on the project and the agents they run. It is a better notebook than the single `notes` string, and it is how a viewer asks "is this fixed?" without leaving the product.
-(The web UI for it comes with ADR-0025 step 4; the API and the agent tools are there now.)
+The web UI is described in "The shared-work screens" below; the API and the agent tools are what it and agents use.
 
 | | owner | tester | viewer | agent token |
 | --- | --- | --- | --- | --- |
@@ -455,7 +455,7 @@ people on the project and the agents they run. It is a better notebook than the 
 ## Assignment
 
 ADR-0025 step 2. A finding or an Organizer item can be handed to **one person**, with a work state that is separate from a finding's verdict. An exchange is assigned by putting it in the Organizer. Raw
-exchanges, scan tasks, fuzzer attacks, workflow runs and scanner leads (promote a lead to a finding first) are not assignable. (The web UI for it comes with ADR-0025 step 4; the API is there now.)
+exchanges, scan tasks, fuzzer attacks, workflow runs and scanner leads (promote a lead to a finding first) are not assignable. The web UI is described in "The shared-work screens" below; the API is what it uses.
 
 - **Who.** Owners and testers, people only: they list, assign, reassign, unassign and move the state of any item (a tester may move the state of an item someone else holds). A viewer, an agent, a viewer token,
   a capture token and an anonymous caller can neither read nor change anything about assignments, and there is no MCP tool for it. The roster of a team is not something an agent needs; handing work to an agent is
@@ -479,13 +479,13 @@ exchanges, scan tasks, fuzzer attacks, workflow runs and scanner leads (promote 
   and carry no free text. The history of an item is that chain; there is no second table.
 - **Export and import.** An export keeps assignments as they are (a target id, a handle, a state word and times hold no credential). Importing a file keeps the rows but **trusts none of its people**: the holder is
   cleared, the old handle stays only as a label (`alice (imported)`), the state is reset to `open`, and an assignment of an item the file does not have is left out.
-- **Single-user mode** has one implicit owner (`human:local`, handle `local`): assigning to that person works (for scripts and tests), `GET /assignments/members` has that one entry, and the UI will not show
+- **Single-user mode** has one implicit owner (`human:local`, handle `local`): assigning to that person works (for scripts and tests), `GET /assignments/members` has that one entry, and the UI does not show
   the controls.
 
 ## Presence
 
-ADR-0025 step 3. Presence shows who on the team is looking at what right now. It lives in memory only: nothing is stored in the project, exported, imported, audited or backed up, and a restart empties it. (The web UI
-for it comes with ADR-0025 step 4; the API is there now.)
+ADR-0025 step 3. Presence shows who on the team is looking at what right now. It lives in memory only: nothing is stored in the project, exported, imported, audited or backed up, and a restart empties it. The web UI
+is described in "The shared-work screens" below; the API is what it uses.
 
 - **Who.** Owners and testers who are people. A viewer neither appears nor sees anyone; an agent, a plugin, a scanner, a viewer token and a capture token never do (`403` on the routes and the topic). In
   single-user mode there is one person and no presence: `GET /presence` is empty and the stream's `hello` says `null`.
@@ -505,6 +505,26 @@ for it comes with ADR-0025 step 4; the API is there now.)
   stream. Opting out does not hide anyone else from them.
 - **The owner's switch.** An owner turns presence off or on for the whole project: `PUT /presence/settings` with `{"enabled": false}` (it is recorded in the project's audit log as `presence_project_set`; updates of a view are
   never audited). Off empties presence at once and new streams get `null`. Until an owner sets it, presence is on once the project has **two or more** owners and testers.
+
+## The shared-work screens
+
+ADR-0025 step 4: comments, assignment and presence in the web UI. All of it is live from the event stream (the `comments`, `assignments` and `presence` topics); nothing polls.
+
+- **Comments** are on the exchange you have open in HTTP history, on an open finding, and on a scanner lead (Issues: "Discuss" on its row). The thread shows who wrote each comment, their role, an "agent" badge for an
+  agent's note, whether it is **internal** (owners, testers and agents) or **shared** (viewers too), when it was edited, and a tombstone for a deleted one. Text is plain text: markup, `<img>` and links in a comment
+  or in a quote are shown as characters and never run or open. Owners and testers choose the audience per comment (internal by default); a viewer always writes for everyone and sees only shared comments, with
+  secrets replaced by placeholders. If a comment for everyone holds what looks like a password, token or key, the screen shows the **redacted text** the server would store and asks: **Store redacted**, **Keep
+  internal** (not for a viewer) or **Edit the text**; the box also warns before you send when the text looks that way. The check is pattern based and not a promise: do not paste credentials. You edit your own
+  comments (the history lists every revision, to you and to owners), delete your own (owners delete anyone's) and owners can **purge** a comment, which erases the text of every revision for the day a real secret was
+  posted (it needs a recent sign-in). `@name` autocompletes from the project's owners and testers, and the person gets a toast. **Quote selection** in History puts the text you selected in the request or
+  response, as you see it, into the box. Findings and leads show a comment count.
+- **Assignment** (owners and testers; viewers and single-user mode see none of it). A finding and each Organizer row have an assignee picker ("Take it" for yourself) and a work state; the Findings list and the
+  Organizer filter by "assigned to me", "unassigned" and, for yours, a state. **My work** on Overview lists what you hold by state, and a badge on Dashboard and Findings counts what is still open for you. When someone
+  assigns you an item you get a toast that names them.
+- **Presence** (owners and testers; viewers and single-user mode see none of it). The header shows an avatar for each other person who is on the team's work pages now (a "2" when they have two tabs, their pages in the
+  tooltip), the exchange or finding you have open says who else is on it, and Findings rows carry their initials. The page is reported when you move, never a URL, a title or what you type, and only for the pages of
+  the fixed list; your account, the project list, administration and the assistant are reported as "away" (never by name), and so is a hidden tab. **My account → Presence** switches yourself off (you still see the others);
+  **Projects → Members → Presence** is an owner's switch for the whole project. Turning either back on reopens your event stream so you appear; other people's open tabs show you again from their next move.
 
 ## The web UI
 

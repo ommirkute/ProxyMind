@@ -12,6 +12,7 @@ import type { AdminProjectView, ProjectImportedView, ProjectView } from "../api-
 import { Field, useAuth } from "../authparts";
 import { Empty, ErrorBox, Panel, useAction, useLoad } from "../components";
 import { CapturePanel } from "../capturepanel";
+import { PresenceSwitch } from "../presenceparts";
 import { Invites, Members } from "./Account";
 
 const when = (secs: number | null | undefined) => (secs ? fmtDateTime(secs * 1000) : "never");
@@ -522,6 +523,7 @@ export default function Projects({ embedded = false }: { embedded?: boolean }) {
         <div data-testid="project-manage">
           <Members selfId={auth.me.user.id} project={managed.id} title={`Members of ${managed.name}`} />
           <Invites project={managed.id} title={`Invites to ${managed.name}`} />
+          <PresenceSwitch key={managed.id} project={managed.id} current={managed.id === project?.id} />
         </div>
       )}
       {project && !embedded && project.role !== "viewer" && (

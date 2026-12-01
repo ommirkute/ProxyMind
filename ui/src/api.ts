@@ -10,6 +10,8 @@ export class ApiError extends Error {
     public code?: string,
     /** Seconds from `Retry-After` (throttled sign-ins). */
     public retryAfter?: number,
+    /** The parsed JSON body of the answer, when it was an object (a 422 may carry a `preview`). */
+    public detail?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -61,15 +63,17 @@ export function apiUrl(path: string): string {
 function parseError(res: Response, text: string): ApiError {
   let msg = text;
   let code: string | undefined;
+  let detail: Record<string, unknown> | undefined;
   try {
     const j = JSON.parse(text);
     msg = j.error ?? text;
     code = typeof j.code === "string" ? j.code : undefined;
+    detail = j && typeof j === "object" && !Array.isArray(j) ? j : undefined;
   } catch {
     /* plain text error */
   }
   const ra = Number(res.headers.get("Retry-After"));
-  return new ApiError(res.status, msg || res.statusText, code, Number.isFinite(ra) && ra > 0 ? ra : undefined);
+  return new ApiError(res.status, msg || res.statusText, code, Number.isFinite(ra) && ra > 0 ? ra : undefined, detail);
 }
 
 /** In server mode: a lost session sends the person to the sign-in screen, a missing membership to its own screen. */
