@@ -95,6 +95,12 @@ pub struct Member {
 /// Who is on the project, for `@handle` mentions: answered by the host that has the accounts. Only active accounts.
 pub trait MemberDirectory: Send + Sync {
     fn members(&self, project_id: &str) -> Vec<Member>;
+
+    /// [`MemberDirectory::members`], but `None` when the list could not be read (a failing store is not an empty team:
+    /// assignment releases people's work from this list, so it must tell the two apart). The default trusts `members`.
+    fn try_members(&self, project_id: &str) -> Option<Vec<Member>> {
+        Some(self.members(project_id))
+    }
 }
 
 /// What the comments of a [`Service`] keep in memory: the member directory, the hourly windows of viewers and agents,
@@ -105,6 +111,20 @@ pub(crate) struct CommentState {
     windows: parking_lot::Mutex<HashMap<String, VecDeque<i64>>>,
     /// Lead key to `(origin, path)`.
     leads: parking_lot::Mutex<HashMap<String, (String, String)>>,
+    /// Held for the whole of an assignment change (read, write, audit, publish) and of a release, so that two people
+    /// assigning one item leave one row and an audit trail whose last record is the row's (assignments.rs).
+    pub(crate) assigning: parking_lot::Mutex<()>,
+}
+
+impl CommentState {
+    /// The member directory the project host installed, if any (server mode).
+    pub(crate) fn directory(&self) -> Option<Arc<dyn MemberDirectory>> {
+        self.members.read().clone()
+    }
+
+    pub(crate) fn has_directory(&self) -> bool {
+        self.members.read().is_some()
+    }
 }
 
 // ---- requests and views ----------------------------------------------------------------------------------------------

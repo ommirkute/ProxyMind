@@ -184,6 +184,12 @@ pub fn operations() -> Vec<Operation> {
             .body::<CommentEdit>().out::<CommentView>(),
         op("delete", "/comments/{id}", "comment_delete", "Delete a comment to a tombstone (its author or an owner). With `purge=true` (an owner, fresh sign-in on a server) the text of every revision is blanked as well.")
             .query::<CommentDeleteQuery>().json("Object with `deleted` (the id) and `purged`."),
+        op("get", "/assignments", "assignments_list", "Who holds which finding or Organizer item, most recently changed first; `assignee=me&state=open,in_progress` is the caller's own work. Owners and testers only (people, not tokens of agents).")
+            .query::<AssignmentsQuery>().out::<Vec<AssignmentView>>(),
+        op("get", "/assignments/members", "assignments_members", "The members an item can be assigned to: owners and testers of the project. Owners and testers only.")
+            .out::<Vec<AssignableMember>>(),
+        op("put", "/assignments/{kind}/{id}", "assignment_set", "Assign, reassign or unassign a finding (`kind` finding) or an Organizer item (`organizer`) and move its state: `assignee` is a member's handle (an owner or tester, else `422 assignee_not_assignable`), `unassign` frees it, `state` is open, in_progress, review or done. Owners and testers only.")
+            .body::<AssignmentSet>().out::<AssignmentView>(),
         op("get", "/comments/{id}/history", "comment_history", "Every revision of a comment: for its author while it lives, and for an owner always.")
             .out::<Vec<CommentRevisionView>>(),
         op("post", "/engage/comments", "engage_comments", "Comments found in recorded responses.").body::<EngageFilter>().out::<Vec<FoundComment>>(),

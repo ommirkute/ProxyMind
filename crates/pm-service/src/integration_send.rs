@@ -937,6 +937,30 @@ fn slack_lines(d: &payload::WebhookData) -> Vec<String> {
             out.push(format!("*Error:* {}", esc(e)));
         }
     }
+    if let Some(a) = &d.assignment {
+        out.push(format!(
+            "*Item:* {} #{}  *State:* {}  *Assignee:* {}  *By:* {}",
+            esc(&a.target_kind),
+            a.target_id,
+            esc(&a.state),
+            a.assignee.as_deref().map_or("nobody".to_string(), esc),
+            esc(&a.by)
+        ));
+    }
+    if let Some(c) = &d.comment {
+        let on = if c.issue_key.is_empty() { format!("#{}", c.target_id) } else { esc(&c.issue_key) };
+        out.push(format!(
+            "*On:* {} {}  *By:* {} ({})  *For:* {}",
+            esc(&c.target_kind),
+            on,
+            esc(&c.author),
+            esc(&c.author_kind),
+            esc(&c.audience)
+        ));
+        if !c.mentions.is_empty() {
+            out.push(format!("*Mentions:* {}", c.mentions.iter().map(|m| esc(m)).collect::<Vec<_>>().join(", ")));
+        }
+    }
     if let Some(s) = &d.summary {
         let sev: Vec<String> =
             s.by_severity.iter().filter(|c| c.count > 0).map(|c| format!("{} {}", c.count, esc(&c.name))).collect();

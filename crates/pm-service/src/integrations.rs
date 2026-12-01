@@ -94,10 +94,22 @@ pub enum IntegrationEvent {
     ScanFinished,
     /// A summary of the project's findings, sent when a scan task ends.
     CiSummary,
+    /// An item was assigned, reassigned, unassigned, released or moved to another state (ADR-0025). Ids, handles and state
+    /// words only: never a title or any text.
+    AssignmentChanged,
+    /// A comment was added (ADR-0025). Ids, handles and words only: never the text.
+    CommentAdded,
 }
 
 impl IntegrationEvent {
-    pub const ALL: [Self; 4] = [Self::FindingProven, Self::FindingStatusChanged, Self::ScanFinished, Self::CiSummary];
+    pub const ALL: [Self; 6] = [
+        Self::FindingProven,
+        Self::FindingStatusChanged,
+        Self::ScanFinished,
+        Self::CiSummary,
+        Self::AssignmentChanged,
+        Self::CommentAdded,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -105,6 +117,8 @@ impl IntegrationEvent {
             Self::FindingStatusChanged => "finding_status_changed",
             Self::ScanFinished => "scan_finished",
             Self::CiSummary => "ci_summary",
+            Self::AssignmentChanged => "assignment_changed",
+            Self::CommentAdded => "comment_added",
         }
     }
 }

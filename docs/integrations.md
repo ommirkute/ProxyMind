@@ -87,6 +87,8 @@ Pick events per integration:
 | `finding_status_changed` | a finding's status changed to anything but `proven` (people set `confirmed`, `false_positive`, `reported`, `fixed`, `accepted_risk`; a retest can reopen) |
 | `scan_finished` | a scan task ended: `done`, `failed` or `cancelled` |
 | `ci_summary` | at the same time: counts of the project's findings by severity and status, and the ten most severe open ones |
+| `assignment_changed` | an item was assigned, reassigned, unassigned, released (its holder was demoted to viewer or removed) or moved to another state. **Off until listed.** Ids, handles and a state word only: never a title, description or comment text |
+| `comment_added` | a comment was added to an exchange, finding or lead. **Off until listed.** Id, target, author handle and kind, audience and the mentioned handles: never the text |
 
 They come from the event bus (no polling) and are sent by `proxymind ui` and the desktop app while they run. Each
 integration has a rate limit (default 20 a minute, 1 to 60): the excess is skipped and logged as `skipped`. A send is
@@ -129,8 +131,10 @@ integration's **delivery log** (last 200) and the last failure shows on its card
 
 `data` has exactly one of `finding` (with `previous_status` for status changes), `scan`
 (`task_id, url, state, pages_crawled, targets_done, targets_total, requests, issues, error`), `summary`
-(`findings, proven, by_severity[{name,count}], by_status[{name,count}], top[{id,title,severity,status}]`) or `message`
-(`event: "test"`). Version 1 only ever gains fields; a change that is not additive gets `"v": 2`. The machine-readable
+(`findings, proven, by_severity[{name,count}], by_status[{name,count}], top[{id,title,severity,status}]`),
+`assignment` (`target_kind, target_id, assignee, state, by`: handles and ids only; `assignee` is `null` when nobody holds
+the item now), `comment` (`id, target_kind, target_id, issue_key, author, author_kind, audience, mentions`: no text) or
+`message` (`event: "test"`). Version 1 only ever gains fields; a change that is not additive gets `"v": 2`. The machine-readable
 schema is `pm_service::WebhookPayload` (JSON Schema via `schemars`). No request or response text is in event payloads.
 
 **Verify it** in the receiver: recompute `HMAC-SHA256(secret, raw_body)`, compare in constant time, then reject a

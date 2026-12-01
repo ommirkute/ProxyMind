@@ -22,9 +22,9 @@ use pm_service::api_types::{
 use pm_service::pm_ai::View;
 use pm_service::pm_store::HistoryFilter;
 use pm_service::{
-    AuthzCheckRequest, CommentCheckRequest, CommentCountsQuery, CommentDeleteQuery, CommentEdit, CommentsQuery,
-    DeliveriesQuery, FindingUpdate, IntegrationEnabledBody, IntegrationInput, ModelFilter, NewCommentRequest,
-    NewFinding, ProofRequest, ReplayRequest, SendFindingBody, ServiceError, TrustConfirmRequest,
+    AssignmentSet, AssignmentsQuery, AuthzCheckRequest, CommentCheckRequest, CommentCountsQuery, CommentDeleteQuery,
+    CommentEdit, CommentsQuery, DeliveriesQuery, FindingUpdate, IntegrationEnabledBody, IntegrationInput, ModelFilter,
+    NewCommentRequest, NewFinding, ProofRequest, ReplayRequest, SendFindingBody, ServiceError, TrustConfirmRequest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -257,6 +257,9 @@ pub fn project_api() -> Router<AppState> {
         .route("/comments/check", post(comment_check))
         .route("/comments/{id}", axum::routing::patch(comment_edit).delete(comment_delete))
         .route("/comments/{id}/history", get(comment_history))
+        .route("/assignments", get(assignments_list))
+        .route("/assignments/members", get(assignments_members))
+        .route("/assignments/{kind}/{id}", axum::routing::put(assignment_set))
         .route("/engage/comments", post(engage_comments))
         .route("/engage/scripts", post(engage_scripts))
         .route("/engage/js-endpoints", post(engage_js_endpoints))
@@ -1105,6 +1108,23 @@ async fn comment_delete(
 
 async fn comment_history(p: ProjectCtx, me: Me, Path(id): Path<i64>) -> ApiResult {
     ok(p.service.comment_history(&me.actor, id)?)
+}
+
+async fn assignments_list(p: ProjectCtx, me: Me, Query(q): Query<AssignmentsQuery>) -> ApiResult {
+    ok(p.service.assignments_list(&me.actor, &q)?)
+}
+
+async fn assignments_members(p: ProjectCtx, me: Me) -> ApiResult {
+    ok(p.service.assignable_members(&me.actor)?)
+}
+
+async fn assignment_set(
+    p: ProjectCtx,
+    me: Me,
+    Path((kind, id)): Path<(String, i64)>,
+    Json(b): Json<AssignmentSet>,
+) -> ApiResult {
+    ok(p.service.assignment_set(&me.actor, &kind, id, &b)?)
 }
 
 async fn collaborator_payloads(p: ProjectCtx, Query(q): Query<CollabQuery>) -> ApiResult {

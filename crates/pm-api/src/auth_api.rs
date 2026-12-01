@@ -925,6 +925,10 @@ pub(crate) async fn auth_user_disable(State(st): State<AppState>, me: Me, Path(i
     fresh(&sm, c)?;
     let acting = c.user.id.clone();
     sm.run(move |a| a.disable_user(&acting, &id)).await??;
+    // A disabled account holds no work: open projects release it now, closed ones when they are opened (ADR-0025).
+    if let Some(host) = &st.host {
+        host.for_each_open(|s| s.assignments_sweep());
+    }
     Ok(reply(StatusCode::OK, &OkResponse { ok: true }, &[]))
 }
 

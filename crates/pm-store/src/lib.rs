@@ -4,6 +4,7 @@
 //! zstd-compressed blobs keyed by their blake3 hash, so identical bodies
 //! (static files, repeated replays) are stored once.
 
+mod assignments;
 mod capture;
 mod comments;
 mod import;
@@ -16,6 +17,7 @@ mod workflow_runs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+pub use assignments::*;
 pub use capture::*;
 pub use comments::*;
 pub use import::*;
@@ -648,6 +650,27 @@ WHEN NEW.comment_id IS NOT OLD.comment_id OR NEW.revision IS NOT OLD.revision OR
 BEGIN SELECT RAISE(ABORT, 'comment revisions are append-only (only a purge may blank the text)'); END;
 CREATE TRIGGER IF NOT EXISTS comment_revisions_no_delete BEFORE DELETE ON comment_revisions
 BEGIN SELECT RAISE(ABORT, 'comment revisions are append-only'); END;
+"#,
+    r#"
+-- Assignment of findings and Organizer items (ADR-0025 step 2). One current row per target (`target_id` is the finding's
+-- or the Organizer item's id); the history is the audit chain, not a second table. `assignee_user` is the member's
+-- account id (the actor id `human:local` in single-user mode) and is NULL for an item nobody holds: one that was released
+-- (the person was demoted to viewer or removed), unassigned, or imported (a file's people are never trusted, so its rows
+-- come in unassigned and `open`). `assignee_name` is the handle, or for an imported row the old handle as a label.
+-- `state` is independent of a finding's verdict; an unassigned row is always `open`.
+CREATE TABLE IF NOT EXISTS assignments (
+    target_kind   TEXT NOT NULL CHECK (target_kind IN ('finding', 'organizer')),
+    target_id     INTEGER NOT NULL CHECK (target_id >= 1),
+    assignee_user TEXT,
+    assignee_name TEXT NOT NULL DEFAULT '',
+    state         TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'in_progress', 'review', 'done')),
+    assigned_by   TEXT NOT NULL,
+    assigned_ms   INTEGER NOT NULL,
+    updated_ms    INTEGER NOT NULL,
+    PRIMARY KEY (target_kind, target_id),
+    CHECK (assignee_user IS NOT NULL OR state = 'open')
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS assignments_assignee ON assignments(assignee_user, state);
 "#,
 ];
 
@@ -3225,7 +3248,7 @@ mod tests {
                  ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 11) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 12) as i64).unwrap();
             let has: i64 = conn
                 .query_row("SELECT count(*) FROM pragma_table_info('exchanges') WHERE name = 'client_addr'", [], |r| {
                     r.get(0)
@@ -3268,7 +3291,7 @@ mod tests {
                  DROP TABLE integration_deliveries; ALTER TABLE identities DROP COLUMN hosts;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 10) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 11) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         let old = s.get_exchange(old_id).unwrap().unwrap();
@@ -3305,7 +3328,7 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch("ALTER TABLE identities DROP COLUMN hosts;").unwrap();
-            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 4) as i64).unwrap();
+            conn.pragma_update(None, "user_version", (MIGRATIONS.len() - 5) as i64).unwrap();
         }
         let mut s = Store::open(&path).unwrap();
         let old = s.get_identity("alice").unwrap().unwrap();

@@ -353,6 +353,11 @@ perms! {
     CommentsWrite,
     /// Delete another person's comment, purge one, read the history of others' (ADR-0025): an owner's act.
     CommentsModerate,
+    /// List assignments, "mine" and the members an item can be assigned to (ADR-0025): people with a working role.
+    AssignmentsRead,
+    /// Assign, reassign and unassign findings and Organizer items, and move their state (ADR-0025): people with a
+    /// working role.
+    AssignmentsWrite,
 }
 
 impl Perm {
@@ -675,6 +680,18 @@ impl Perm {
                 "Delete another person's comment, purge a comment's text for good, read the history of others' comments",
                 "only an owner of the project can moderate comments",
             ),
+            Perm::AssignmentsRead => rule(
+                WORKERS,
+                true,
+                "List who holds which finding or Organizer item, one's own list, and the members an item can be assigned to",
+                "only people with a working role can see assignments",
+            ),
+            Perm::AssignmentsWrite => rule(
+                WORKERS,
+                true,
+                "Assign, reassign and unassign a finding or Organizer item to a working member, and move its state",
+                "only people with a working role can assign work",
+            ),
         }
     }
 }
@@ -764,12 +781,26 @@ impl Service {
     /// A member's role changed or was removed (`None`): every registered actor of that account, and of tokens owned by
     /// it, takes the new role at once, without waiting for its next request. Removal makes them viewers; the API
     /// refuses their next request anyway.
+    ///
+    /// A demotion to viewer or a removal also releases what the person was assigned (ADR-0025): open work is never
+    /// silently stuck with someone who cannot see it.
     pub fn principals_of_user_changed(&self, user_id: &str, role: Option<Role>) {
-        let mut a = self.access.write();
-        for p in a.principals.values_mut().filter(|p| p.user_id.as_deref() == Some(user_id)) {
-            p.role = role.map_or(Role::Viewer, |r| p.role.min(r));
-            p.account_role = Some(role.unwrap_or(Role::Viewer));
+        {
+            let mut a = self.access.write();
+            for p in a.principals.values_mut().filter(|p| p.user_id.as_deref() == Some(user_id)) {
+                p.role = role.map_or(Role::Viewer, |r| p.role.min(r));
+                p.account_role = Some(role.unwrap_or(Role::Viewer));
+            }
         }
+        if matches!(role, None | Some(Role::Viewer)) {
+            self.release_assignments_of(user_id, if role.is_none() { "removed" } else { "demoted" });
+        }
+    }
+
+    /// The principal of the request being served, when it is a request of this project (an audit record of another
+    /// project's principal never enters this chain).
+    pub(crate) fn request_principal_here(&self) -> Option<Principal> {
+        REQUEST.try_with(Principal::clone).ok().filter(|p| p.project.as_deref() == Some(self.project_id.as_str()))
     }
 
     /// Who `actor` is for authorization. Single-user mode: [`Principal::from_actor`]. Server mode: what was

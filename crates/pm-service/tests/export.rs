@@ -210,6 +210,11 @@ const TABLE_DECISIONS: &[(&str, &str)] = &[
          target and audience stay",
     ),
     ("comment_revisions", "scrubbed: dropped (every earlier text of a comment); the head keeps only the marker"),
+    (
+        "assignments",
+        "kept (ADR-0025): a target id, a handle, a state word and times, no free text and no credential; an import clears \
+         the assignee and resets the state",
+    ),
     ("agent_memory", "text an agent wrote, through the redactor"),
     ("assistant_chats", "model conversation, through the redactor"),
     ("ai_scans", "model scan log, through the redactor"),
@@ -449,6 +454,96 @@ fn an_export_without_secrets_has_no_comment_text_a_revision_or_a_tombstones_text
     let full = Store::open_read_only(&whole.path).unwrap();
     assert!(full.all_text().unwrap().contains("C0MMENTSECRET2"), "the first revision is kept");
     assert_eq!(full.comment_revisions(edited.id).unwrap().len(), 2);
+}
+
+// ---- ADR-0025 step 2: assignments in an export -----------------------------------------------------------------
+
+/// Assignments hold a handle, a state word, ids and times: an export without secrets keeps them as they are, and the
+/// import clears the assignee (the people of a file are never trusted), resets the state to `open` and keeps the old
+/// handle as a label.
+#[test]
+fn an_export_keeps_assignments_and_an_import_clears_the_assignee_and_resets_the_state() {
+    use pm_service::{AssignmentSet, NewFinding};
+    let dir = temp("assignments");
+    let mut store = Store::open(&dir.join("p.pmproj")).unwrap();
+    let id = store
+        .insert_exchange(&pm_service::pm_store::NewExchange {
+            ts_ms: 1,
+            source: "proxy".into(),
+            actor_id: "human:local".into(),
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: 80,
+            method: "GET".into(),
+            path: "/".into(),
+            status: Some(200),
+            request: b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec(),
+            response: Some(b"HTTP/1.1 200 OK\r\n\r\nok".to_vec()),
+            ..Default::default()
+        })
+        .unwrap();
+    let svc = Service::new(store, Policy::new(Roe::parse(ROE).unwrap())).unwrap();
+    svc.attach_plugin_home(dir.join("home"));
+    let human = Actor { kind: ActorKind::Human, name: "local".into() };
+    let finding = svc
+        .finding_create(
+            &human,
+            NewFinding {
+                title: "t".into(),
+                vuln_class: "xss".into(),
+                severity: "low".into(),
+                description: "d".into(),
+                url: Some("http://127.0.0.1/".into()),
+                evidence: vec![id],
+                hypothesis_id: None,
+            },
+        )
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let item = svc.organizer_add(&human, id, "").unwrap().id;
+    let to_me = AssignmentSet { assignee: Some("local".into()), ..Default::default() };
+    svc.assignment_set(&human, "finding", finding, &AssignmentSet { state: Some("review".into()), ..to_me.clone() })
+        .unwrap();
+    svc.assignment_set(&human, "organizer", item, &to_me).unwrap();
+
+    let out = dir.join("exports");
+    let made = svc.project_export(&human, ProjectExportOptions::default(), &out).unwrap();
+    let copy = Store::open_read_only(&made.path).unwrap();
+    let kept = copy.get_assignment("finding", finding).unwrap().unwrap();
+    assert_eq!(
+        (kept.assignee_user.as_deref(), kept.assignee_name.as_str(), kept.state.as_str()),
+        (Some("human:local"), "local", "review"),
+        "an export keeps assignments as they are"
+    );
+    assert!(copy.get_assignment("organizer", item).unwrap().is_some());
+
+    // Import by rebuild: nobody of the new server holds anything, and every item starts again at `open`.
+    let dest = dir.join("imported.pmproj");
+    let opts = pm_service::pm_store::RebuildOptions {
+        limits: Default::default(),
+        new_project_id: "cccccccccccccccccccccccc",
+        imported_by: "human:importer",
+        source_sha256: "00",
+        now_ms: 1,
+        setting: &|_, _| pm_service::pm_store::SettingVerdict::Drop("test"),
+        audit: &|_| Ok(()),
+    };
+    pm_service::pm_store::rebuild_project(&made.path, &dest, &opts).unwrap();
+    let imported = Store::open_read_only(&dest).unwrap();
+    for (kind, target) in [("finding", finding), ("organizer", item)] {
+        let row = imported.get_assignment(kind, target).unwrap().unwrap();
+        assert_eq!(
+            (row.assignee_user, row.assignee_name.as_str(), row.state.as_str(), row.assigned_by.as_str()),
+            (None, "local (imported)", "open", "local (imported)"),
+            "{kind}"
+        );
+    }
+
+    // With secrets the file is the project as the owner holds it.
+    let whole = svc.project_export(&human, ProjectExportOptions { secrets: true, sealed: false }, &out).unwrap();
+    let full = Store::open_read_only(&whole.path).unwrap();
+    assert_eq!(full.get_assignment("finding", finding).unwrap().unwrap().state, "review");
 }
 
 // ---- F-34: free-form and derived state ----------------------------------------------------------------------------

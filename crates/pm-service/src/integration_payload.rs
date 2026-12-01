@@ -276,7 +276,8 @@ pub struct WebhookPayload {
     pub id: String,
     /// When the event happened, RFC 3339 UTC (also signed as part of the body, so a replayed request is visible).
     pub ts: String,
-    /// `finding_proven`, `finding_status_changed`, `scan_finished`, `ci_summary` or `test`.
+    /// `finding_proven`, `finding_status_changed`, `scan_finished`, `ci_summary`, `assignment_changed`, `comment_added` or
+    /// `test`.
     pub event: String,
     /// The engagement's name from the rules of engagement, when there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -303,6 +304,49 @@ pub struct WebhookData {
     /// `test`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// `assignment_changed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<WebhookAssignment>,
+    /// `comment_added`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<WebhookComment>,
+}
+
+/// An assignment change in a webhook payload: ids, handles and state words, never a title or any text (fetch the item
+/// from ProxyMind by id).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookAssignment {
+    /// `finding` or `organizer`.
+    pub target_kind: String,
+    /// The finding's or Organizer item's id.
+    pub target_id: i64,
+    /// The holder's handle; `null` when nobody holds the item now (unassigned, or released because the holder left).
+    pub assignee: Option<String>,
+    /// `open`, `in_progress`, `review` or `done`.
+    pub state: String,
+    /// The handle of whoever made the change (`system` for a release nobody asked for).
+    pub by: String,
+}
+
+/// A comment in a webhook payload: ids, handles and words, never the text (fetch the thread from ProxyMind by id).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookComment {
+    pub id: i64,
+    /// `exchange`, `finding` or `issue`.
+    pub target_kind: String,
+    /// The exchange's or finding's id; 0 for an issue.
+    pub target_id: i64,
+    /// The lead's key, for an `issue`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub issue_key: String,
+    /// The author's handle (an agent's token name).
+    pub author: String,
+    /// `human` or `agent`.
+    pub author_kind: String,
+    /// `working` or `all`.
+    pub audience: String,
+    /// The handles it names.
+    pub mentions: Vec<String>,
 }
 
 /// A finding in a webhook payload (no request or response text: fetch evidence from ProxyMind by id).

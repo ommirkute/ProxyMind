@@ -40,6 +40,8 @@ struct Canary {
     audit: String,
     /// The text of a comment on the project's exchange, for everyone (ADR-0025).
     comment: String,
+    /// The handle of the tester the project's finding and Organizer item are assigned to (ADR-0025).
+    assignee: String,
 }
 
 impl Canary {
@@ -51,11 +53,12 @@ impl Canary {
             snapshot: format!("canary snapshot {tag}"),
             audit: format!("canary-audit-{tag}"),
             comment: format!("canary comment {tag}"),
+            assignee: format!("canary-assignee-{tag}"),
         }
     }
 
-    fn all(&self) -> [&str; 6] {
-        [&self.host, &self.finding, &self.note, &self.snapshot, &self.audit, &self.comment]
+    fn all(&self) -> [&str; 7] {
+        [&self.host, &self.finding, &self.note, &self.snapshot, &self.audit, &self.comment, &self.assignee]
     }
 }
 
@@ -123,6 +126,11 @@ async fn seed(m: &Multi, id: &str, c: &Canary) {
     };
     svc.comment_add(&actor, &new("exchange", ids[0], "all")).unwrap();
     svc.comment_add(&actor, &new("finding", 1, "working")).unwrap();
+    // The finding and the Organizer item are held by the project's own tester (a member whose handle is the canary).
+    for kind in ["finding", "organizer"] {
+        let to = pm_service::AssignmentSet { assignee: Some(c.assignee.clone()), ..Default::default() };
+        svc.assignment_set(&actor, kind, 1, &to).unwrap();
+    }
     svc.model_snapshot_save(&actor, &c.snapshot).unwrap();
     svc.audit_system(&c.audit, json!({ "canary": true })).unwrap();
 }
@@ -133,10 +141,14 @@ impl World {
         let (alice, bob, carol) = (m.user("alice"), m.user("bob"), m.user("carol"));
         let (a, b) = (m.project("alpha", &alice), m.project("beta", &bob));
         m.member(&b, &bob, &alice, Role::Viewer);
+        // Each project's tester, who holds its work: a name that exists in one project only.
+        let (canary_a, canary_b) = (Canary::of("a"), Canary::of("b"));
+        let (tester_a, tester_b) = (m.user(&canary_a.assignee), m.user(&canary_b.assignee));
+        m.member(&a, &alice, &tester_a, Role::Tester);
+        m.member(&b, &bob, &tester_b, Role::Tester);
         let tok_a = m.token(&alice, &a, "iso-a", Role::Tester);
         let tok_b = m.capture_token(&bob, &b, "iso-b");
         let tok_b_agent = m.token(&bob, &b, "iso-b-agent", Role::Tester);
-        let (canary_a, canary_b) = (Canary::of("a"), Canary::of("b"));
         seed(&m, &a, &canary_a).await;
         seed(&m, &b, &canary_b).await;
         Self { m, alice, bob, carol, a, b, tok_a, tok_b, tok_b_agent, canary_a, canary_b }
@@ -406,6 +418,28 @@ async fn a_member_reads_their_own_canaries_and_never_the_others() {
         "/comments?kind=finding&id=1",
         "/comments/counts?kind=exchange&ids=1,2",
     ];
+    // Assignments (ADR-0025) are for owners and testers: the owner of each project reads its own, and nobody who is not
+    // an owner or tester of the project (alice is a viewer of B, an agent token, a capture token) reads any.
+    for (c, t, own) in [(0, 0, &w.canary_a), (1, 1, &w.canary_b)] {
+        for r in ["/assignments", "/assignments?assignee=me", "/assignments/members"] {
+            let (status, text) =
+                w.m.call(&w.who(c), "GET", &format!("/api/v1/projects/{}{r}", w.target(t)), None).await;
+            assert_eq!(status, 200, "{r} as {} at {}: {text}", CALLERS[c], TARGETS[t]);
+            let foreign = if t == 0 { &w.canary_b } else { &w.canary_a };
+            assert!(!text.contains(&foreign.assignee), "{r} at {} shows the other project's tester", TARGETS[t]);
+            if r != "/assignments?assignee=me" {
+                assert!(text.contains(&own.assignee), "{r} at {} does not show its own tester: {text}", TARGETS[t]);
+            }
+        }
+    }
+    for (c, t) in [(0, 1), (3, 0), (4, 1), (6, 1)] {
+        for r in ["/assignments", "/assignments/members"] {
+            let (status, text) =
+                w.m.call(&w.who(c), "GET", &format!("/api/v1/projects/{}{r}", w.target(t)), None).await;
+            assert_eq!(status, 403, "{r} as {} at {}: {text}", CALLERS[c], TARGETS[t]);
+            assert!(!text.contains("canary-assignee"), "{r}: a refusal names a tester: {text}");
+        }
+    }
     // (caller, target, whose canaries must show)
     for (c, t, own) in
         [(0, 0, &w.canary_a), (0, 1, &w.canary_b), (1, 1, &w.canary_b), (3, 0, &w.canary_a), (6, 1, &w.canary_b)]
@@ -435,6 +469,10 @@ async fn a_member_reads_their_own_canaries_and_never_the_others() {
                 continue;
             }
             if canary == own.comment && c >= 3 {
+                continue;
+            }
+            // The holder of the work is read through the assignment routes, checked above.
+            if canary == own.assignee {
                 continue;
             }
             assert!(seen.contains(canary), "{} at {} does not see {canary}", CALLERS[c], TARGETS[t]);
@@ -494,6 +532,11 @@ async fn a_stream_on_one_project_never_carries_an_event_of_the_other() {
             let _ = svc_a.store_handle().write(|s| s.insert_exchanges(&[ra]));
             let _ = svc_b.store_handle().write(|s| s.insert_exchanges(&[rb]));
             if i % 8 == 0 {
+                // Work changes hands on both projects (ADR-0025): each event names its project's own tester.
+                let step = ["in_progress", "review", "done", "open"][(i / 8) % 4];
+                let moved = pm_service::AssignmentSet { state: Some(step.into()), ..Default::default() };
+                svc_a.assignment_set(&by_a, "finding", 1, &moved).unwrap();
+                svc_b.assignment_set(&by_b, "finding", 1, &moved).unwrap();
                 let new = |text: &str| pm_service::NewCommentRequest {
                     kind: "exchange".into(),
                     id: Some(1),
@@ -537,6 +580,17 @@ async fn a_stream_on_one_project_never_carries_an_event_of_the_other() {
     assert!(on_b.contains("event: comments") && on_b.contains("author-b"), "B's stream carries B's comments");
     assert!(!on_a.contains("author-b") && !on_b.contains("author-a"), "a comment event crossed projects");
     assert!(!on_a.contains("stream canary") && !on_b.contains("stream canary"), "comment text travelled in an event");
+    // Assignment events (ADR-0025) follow the same line: ids, the holder's handle and a state, no text.
+    assert!(
+        on_a.contains("event: assignments") && on_a.contains(&w.canary_a.assignee),
+        "A's stream carries A's assignments: {on_a:.300}"
+    );
+    assert!(on_b.contains("event: assignments") && on_b.contains(&w.canary_b.assignee));
+    assert!(
+        !on_a.contains(&w.canary_b.assignee) && !on_b.contains(&w.canary_a.assignee),
+        "an assignment event crossed projects"
+    );
+    assert!(!tok_a.contains("event: assignments"), "an agent was sent an assignment event");
     // An agent's stream shows it less, but never anything of the other project.
     assert!(!tok_a.contains("stream-b.example") && !tok_a.contains(&w.canary_b.host) && !tok_a.contains("author-b"));
     // A stream of a project the caller is not in is the uniform 404, and so is a token's at another project.

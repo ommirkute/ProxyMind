@@ -6,11 +6,12 @@
 //! Two kinds of input. The raw bytes themselves (almost all stop at the header check, which is the point). And, when the
 //! first byte is odd, a valid project file with the remaining bytes read as patches `(offset, value)`: single bytes
 //! changed anywhere in a real file, which reaches the schema comparison, the typed reader, the blob checks and, since
-//! the template holds comments with revisions (ADR-0025), the comment checks: a rebuilt file never has an account as
-//! an author, a mention, or a revision chain with a gap.
+//! the template holds comments with revisions and assignments (ADR-0025), the comment and assignment checks: a rebuilt
+//! file never has an account as an author, a mention, an assignee, a state but `open`, an assignment of a finding or
+//! Organizer item it does not have, or a revision chain with a gap.
 use libfuzzer_sys::fuzz_target;
 use pm_store::{
-    CommentChange, CommentInsert, NewComment, NewExchange, RebuildLimits, RebuildOptions, SettingVerdict, SourceAudit,
+    AssignmentRow, CommentChange, CommentInsert, NewComment, NewExchange, RebuildLimits, RebuildOptions, SettingVerdict, SourceAudit,
     Store, rebuild_project,
 };
 use std::path::{Path, PathBuf};
@@ -73,6 +74,31 @@ fn template() -> &'static Vec<u8> {
                     };
                     s.change_comment(id, &change).expect("an edit");
                 }
+            }
+            // An Organizer item held by someone, and an assignment of an item the file does not have.
+            let item = s
+                .insert_row(
+                    "organizer",
+                    &serde_json::json!({
+                        "exchange_id": 1, "status": "new", "note": "", "actor": "human:fuzz", "created_ms": 1, "updated_ms": 1
+                    })
+                    .as_object()
+                    .cloned()
+                    .expect("a row"),
+                )
+                .expect("an Organizer item");
+            for target in [item, item + 100] {
+                let held = AssignmentRow {
+                    target_kind: "organizer".into(),
+                    target_id: target,
+                    assignee_user: Some("u_fuzz".into()),
+                    assignee_name: "fuzz".into(),
+                    state: "review".into(),
+                    assigned_by: "fuzz".into(),
+                    assigned_ms: 5,
+                    updated_ms: 6,
+                };
+                s.put_assignment(&held).expect("an assignment");
             }
             s.set_setting("project_id", "aaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
             s.set_setting("roe", "version: 1\nscope:\n  include: [\"https://fuzz.example/\"]\n").unwrap();
@@ -162,5 +188,13 @@ fn check_rebuilt(dest: &Path) {
            GROUP BY r.comment_id HAVING min(r.revision) <> 1 OR max(r.revision) <> count(*) OR max(r.revision) <> c.revision)"),
         0,
         "a revision chain with a gap in a rebuilt file"
+    );
+    // The people of a file hold nothing here, and nothing is assigned that the file does not have.
+    assert_eq!(n("SELECT count(*) FROM assignments WHERE assignee_user IS NOT NULL OR state <> 'open'"), 0);
+    assert_eq!(
+        n("SELECT count(*) FROM assignments WHERE (target_kind = 'organizer' AND target_id NOT IN (SELECT id FROM organizer))
+              OR (target_kind = 'finding' AND target_id NOT IN (SELECT id FROM findings))"),
+        0,
+        "an assignment of a missing item in a rebuilt file"
     );
 }

@@ -691,6 +691,93 @@ async fn proven_findings_scan_endings_and_summaries_reach_a_webhook() {
     assert_eq!(sum["data"]["summary"]["by_severity"][1], json!({"name": "high", "count": 1}));
 }
 
+// ---- assignments and comments (ADR-0025 step 2) -----------------------------------------------------------------
+
+/// `assignment_changed` and `comment_added` are off until an integration lists them, and when on carry ids, handles and
+/// words only: a golden payload with no title, description or comment text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assignment_and_comment_notifications_are_off_until_enabled_and_carry_no_text() {
+    use pm_service::{AssignmentSet, NewCommentRequest};
+    let on = Mock::start(|_, _| (200, "{}".into())).await;
+    let off = Mock::start(|_, _| (200, "{}".into())).await;
+    let (s, _) = service();
+    let both = IntegrationInput {
+        events: vec![IntegrationEvent::AssignmentChanged, IntegrationEvent::CommentAdded],
+        ..input("on", IntegrationKind::Webhook, &format!("{}/in", on.url()))
+    };
+    s.integration_set(&human(), "on", both).unwrap();
+    // The other integration listens to everything that was there before this step: it is never sent these two.
+    let before = IntegrationInput {
+        events: vec![
+            IntegrationEvent::FindingProven,
+            IntegrationEvent::FindingStatusChanged,
+            IntegrationEvent::ScanFinished,
+            IntegrationEvent::CiSummary,
+        ],
+        ..input("off", IntegrationKind::Webhook, &format!("{}/in", off.url()))
+    };
+    s.integration_set(&human(), "off", before).unwrap();
+    tokio::spawn(s.clone().run_integration_notifier());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let fid = leaky_finding(&s);
+    let to_me = AssignmentSet { assignee: Some("local".into()), ..Default::default() };
+    s.assignment_set(&human(), "finding", fid, &to_me).unwrap();
+    s.assignment_set(&human(), "finding", fid, &AssignmentSet { state: Some("review".into()), ..Default::default() })
+        .unwrap();
+    s.comment_add(
+        &human(),
+        &NewCommentRequest {
+            kind: "finding".into(),
+            id: Some(fid),
+            body: "COMMENTTEXTMARKER @local please look".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let got = on.wait(3).await;
+    assert_eq!(got.len(), 3, "{got:?}");
+    let by_event = |e: &str| -> Vec<Value> { got.iter().map(|g| g.json()).filter(|p| p["event"] == e).collect() };
+    let assigned = by_event("assignment_changed");
+    assert_eq!(assigned.len(), 2);
+    // Golden: the whole `data` of an assignment, and the envelope around it.
+    let first = assigned.iter().find(|p| p["data"]["assignment"]["state"] == "open").expect("the assignment");
+    assert_eq!(
+        first["data"],
+        json!({ "assignment": { "target_kind": "finding", "target_id": fid, "assignee": "local", "state": "open", "by": "local" } })
+    );
+    assert_eq!((first["v"].as_u64(), first["event"].as_str()), (Some(1), Some("assignment_changed")));
+    let mut keys: Vec<&str> = first.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["data", "event", "id", "ts", "v"], "{first}");
+    assert!(assigned.iter().any(|p| p["data"]["assignment"]["state"] == "review"));
+    let comments = by_event("comment_added");
+    assert_eq!(comments.len(), 1);
+    let c = &comments[0]["data"]["comment"];
+    assert_eq!(
+        (c["target_kind"].as_str(), c["target_id"].as_i64(), c["author"].as_str(), c["author_kind"].as_str()),
+        (Some("finding"), Some(fid), Some("tester"), Some("human"))
+    );
+    assert_eq!((c["audience"].as_str(), c["mentions"].as_array().map(Vec::len)), (Some("working"), Some(0)));
+    // Not one word of the finding, the comment or its secrets leaves.
+    for g in &got {
+        let text = g.text();
+        for word in ["IDOR on orders", "Any user reads any order", "COMMENTTEXTMARKER", "please look"] {
+            assert!(!text.contains(word), "{word} in a notification: {text}");
+        }
+        assert_clean(&text, "an assignment or comment notification");
+    }
+    // The integration that did not list them is sent nothing (and the delivery log of the other shows what it was sent).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(off.got().is_empty(), "{:?}", off.got());
+    let log = s.integration_deliveries(&human(), "on", 10).unwrap();
+    assert_eq!(log.len(), 3);
+    assert!(log.iter().all(|d| d.status == "ok" && d.kind == "event"));
+    // `assignment_changed` and `comment_added` are known event names, and `ALL` has them.
+    assert!(IntegrationEvent::ALL.contains(&IntegrationEvent::AssignmentChanged));
+    assert_eq!(IntegrationEvent::CommentAdded.as_str(), "comment_added");
+}
+
 // ---- retries, rate limit ---------------------------------------------------------------------------------------
 
 #[tokio::test]
