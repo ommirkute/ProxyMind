@@ -571,6 +571,83 @@ fn viewers_may_add_20_comments_an_hour_and_an_agent_token_30() {
     }
 }
 
+/// Security review of 3.4 (F-39): the hourly limit was checked, then the comment written, then the window noted, so a
+/// burst of requests all passed the check before any was counted and a viewer could add far more than 20 an hour.
+#[test]
+fn a_burst_of_concurrent_comments_cannot_pass_the_hourly_limit_together() {
+    let w = world();
+    let barrier = std::sync::Barrier::new(48);
+    let results: Vec<Result<CommentView, ServiceError>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..48)
+            .map(|i| {
+                let (svc, barrier, ex) = (&w.svc, &barrier, w.exchange);
+                sc.spawn(move || {
+                    barrier.wait();
+                    svc.comment_add(&actor("human:vic"), &req("exchange", ex, &format!("burst {i}"), None))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let added = results.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(added, 20, "a viewer may add 20 comments an hour, burst or not");
+    for e in results.iter().filter_map(|r| r.as_ref().err()) {
+        assert_eq!(code(e), "comment_rate");
+    }
+    assert_eq!(list(&w.svc, "human:alice", "exchange", w.exchange).len(), 20);
+    // Places given back: a refused comment (a secret) used none, whatever the order of the burst.
+    let again =
+        w.svc.comment_add(&actor("human:val"), &req("exchange", w.exchange, &format!("password={SECRET}"), None));
+    assert_eq!(code(&again.unwrap_err()), "secret_in_shared_comment");
+    for i in 0..20 {
+        add(&w.svc, "human:val", "exchange", w.exchange, &format!("val {i}"), None);
+    }
+}
+
+/// Security review of 3.4 (F-39): every edit keeps a revision for good and was not metered, so a viewer could grow the
+/// project file with an edit loop (20 comments an hour times 100 revisions of 4 KiB).
+#[test]
+fn a_viewers_edits_are_metered_and_a_refused_edit_costs_nothing() {
+    let w = world();
+    let vic = actor("human:vic");
+    let c = add(&w.svc, "human:vic", "exchange", w.exchange, "first", None);
+    let edit = |n: usize| {
+        w.svc.comment_edit(&vic, c.id, &CommentEdit { body: Some(format!("text {n}")), ..Default::default() })
+    };
+    for n in 0..60 {
+        edit(n).unwrap();
+    }
+    assert_eq!(code(&edit(60).unwrap_err()), "comment_rate");
+    // A viewer's refused edit (a secret in a text for everyone) gives its place back: another viewer proves it.
+    let d = add(&w.svc, "human:val", "exchange", w.exchange, "val", None);
+    let refused = w.svc.comment_edit(
+        &actor("human:val"),
+        d.id,
+        &CommentEdit { body: Some(format!("password={SECRET}")), ..Default::default() },
+    );
+    assert_eq!(code(&refused.unwrap_err()), "secret_in_shared_comment");
+    for n in 0..60 {
+        w.svc
+            .comment_edit(
+                &actor("human:val"),
+                d.id,
+                &CommentEdit { body: Some(format!("v {n}")), ..Default::default() },
+            )
+            .unwrap();
+    }
+    // Owners and testers are not metered (their revisions are capped at 100 a comment and nobody else reads them).
+    let t = add(&w.svc, "human:tess", "exchange", w.exchange, "tess", None);
+    for n in 0..70 {
+        w.svc
+            .comment_edit(
+                &actor("human:tess"),
+                t.id,
+                &CommentEdit { body: Some(format!("t {n}")), ..Default::default() },
+            )
+            .unwrap();
+    }
+}
+
 // ---- mentions ---------------------------------------------------------------------------------------------------------
 
 struct Directory;
@@ -740,6 +817,32 @@ fn a_comment_on_a_scanner_lead_follows_the_lead_across_scans_and_needs_the_lead_
         )
         .unwrap();
     assert_eq!(counts.counts.get(&lead.issue_key), Some(&3));
+}
+
+/// Security review of 3.4 (F-39): a comment on a lead nobody had listed ran a passive scan over up to 20,000 exchanges
+/// before any limit was looked at, so a viewer (or an agent reading) could keep the project scanning with invented keys.
+#[test]
+fn invented_lead_keys_cannot_make_the_project_scan_again_and_again() {
+    let w = world();
+    let on = |key: String| NewCommentRequest {
+        kind: "issue".into(),
+        issue_key: Some(key),
+        body: "is this real?".into(),
+        ..Default::default()
+    };
+    let (vic, bot) = (actor("human:vic"), actor("agent:bot"));
+    for i in 0..30u64 {
+        let key = format!("{:016x}", 0xabc0_0000 + i);
+        assert!(matches!(w.svc.comment_add(&vic, &on(key.clone())), Err(ServiceError::NotFound(_))));
+        let q = CommentsQuery { kind: "issue".into(), id: None, issue_key: Some(key) };
+        assert!(matches!(w.svc.comment_list(&bot, &q), Err(ServiceError::NotFound(_))));
+    }
+    assert_eq!(w.svc.comment_lead_scans(), 1, "one scan for sixty invented keys");
+    // A lead a page has listed is found without a scan, whoever asks.
+    let issues = w.svc.scan_passive(&actor("human:tess"), &ScanFilter::default()).unwrap();
+    let lead = issues.iter().find(|i| i.origin == "https://shop.test").expect("a lead on the shop");
+    w.svc.comment_add(&vic, &on(lead.issue_key.clone())).unwrap();
+    assert_eq!(w.svc.comment_lead_scans(), 1);
 }
 
 // ---- audit and logs -----------------------------------------------------------------------------------------------------

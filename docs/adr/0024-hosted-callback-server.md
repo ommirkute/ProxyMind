@@ -2,7 +2,8 @@
 
 **Status:** Accepted (2026-11-29; roadmap work package 3.6). The owner took the recommended answer to every
 open question at the end. Proposed 2026-11-28. Finding ids (F-1, F-2…) refer to `docs/threat-model.md`; ADR-0023 opens F-23
-to F-28, so findings this ADR opens are numbered F-29 onward and go into the threat model when the ADR is accepted.
+to F-29 and the 3.3 and 3.4 reviews used F-30 to F-45, so findings this ADR opens are numbered F-46 to F-52 (renumbered 2026-12-01 from
+F-29 to F-35, which clashed) and go into the threat model at step 7.
 
 ## Context
 What exists (roadmap 2.x and the Collaborator work, `docs/handoff.md`):
@@ -225,19 +226,19 @@ share it between teams gives each team a project; a team that needs to hide its 
 content, ids, tokens or key material. `status` prints per-project counts, dropped counts and disk use, not content.
 
 **Threat-model entries this adds (proposed):**
-- **F-29 (High until the fuzzing and limits ship): internet-facing parsers.** DNS, HTTP and SMTP input from anyone. Fix: the limits above,
+- **F-46 (High until the fuzzing and limits ship): internet-facing parsers.** DNS, HTTP and SMTP input from anyone. Fix: the limits above,
   proptest and fuzz targets in the Nightly matrix, no `unsafe`, unprivileged user, systemd sandboxing.
-- **F-30 (High): cross-project read.** A project's token reads or learns of another's interactions. Fix: project in every query, the
+- **F-47 (High): cross-project read.** A project's token reads or learns of another's interactions. Fix: project in every query, the
   id's `kid`+MAC binding, uniform 404, an isolation test matrix as a gate for each step.
-- **F-31 (Medium): forged or incidental callbacks.** Anyone who sees an id (a log, a link previewer, a mail gateway) can
+- **F-48 (Medium): forged or incidental callbacks.** Anyone who sees an id (a log, a link previewer, a mail gateway) can
   call back and make a false "proof". Fix: unverifiable ids are dropped; ids carry their issue day; the proof records the remote address and
   the interaction class and refuses a callback from ProxyMind's own egress address; a callback proves "something fetched this id",
   and the finding says so (unchanged).
-- **F-32 (Medium): exhaustion.** Floods fill disk, queue, sockets or the writer. Fix: section 4 caps, one writer, MAC-before-store.
-- **F-33 (Medium): reflection and relay.** DNS reflection, SMTP relay or backscatter. Fix: authoritative-only DNS with rate limit, no outbound SMTP.
-- **F-34 (Medium): secrets in stored interactions.** The VPS holds target cookies and tokens that callbacks carry. Fix: retention and
+- **F-49 (Medium): exhaustion.** Floods fill disk, queue, sockets or the writer. Fix: section 4 caps, one writer, MAC-before-store.
+- **F-50 (Medium): reflection and relay.** DNS reflection, SMTP relay or backscatter. Fix: authoritative-only DNS with rate limit, no outbound SMTP.
+- **F-51 (Medium): secrets in stored interactions.** The VPS holds target cookies and tokens that callbacks carry. Fix: retention and
   ack deletion, 0600, redaction for non-owners, documentation; not removable (it is the evidence).
-- **F-35 (Low): zone takeover or lapse.** Lost NS delegation or an expired domain lets someone else answer for the zone. Fix: `doctor` checks
+- **F-52 (Low): zone takeover or lapse.** Lost NS delegation or an expired domain lets someone else answer for the zone. Fix: `doctor` checks
   delegation; the docs advise a dedicated registered domain with registry lock and renewal reminders.
 
 ### 5. Deployment
@@ -316,8 +317,8 @@ content, ids, tokens or key material. `status` prints per-project counts, droppe
   recursion) and the operator must still watch disk, domain renewal and the host.
 - Lab mode and old tokens are untouched; remote tokens are 128 bits (the old 80 stay valid locally).
 - Late-callback findings on a closed project appear at next open, not at callback time.
-- Risks: a parser bug in an exposed process (F-29); a misconfigured delegation or lapsed domain (F-35); an operator reading evidence; callbacks produced by third parties
-  that are read as proof (F-31, unchanged in kind); wildcard DNS and an HTTP answer on every name making the zone attractive to scanners (their traffic costs counters only).
+- Risks: a parser bug in an exposed process (F-46); a misconfigured delegation or lapsed domain (F-52); an operator reading evidence; callbacks produced by third parties
+  that are read as proof (F-48, unchanged in kind); wildcard DNS and an HTTP answer on every name making the zone attractive to scanners (their traffic costs counters only).
 
 ## Migration
 Each step ships alone with tests, keeps lab mode and every existing client working, and gets the isolation matrix extended.
@@ -353,7 +354,7 @@ Each step ships alone with tests, keeps lab mode and every existing client worki
 6. **Packaging and operations.** `oast-host` Docker stage and GHCR publish, systemd unit, `oast-host.toml` example, `docs/oast-server.md` (delegation, ports, certificates, upgrades,
    backup, what the operator can see), `doctor`, `/metrics`, `backup`. Test: the unit file is linted in CI (`systemd-analyze verify`), the image starts and answers a canary over DNS and HTTP in CI
    (compose job on Linux), `doctor` against a local zone, the docs' commands are the ones the tests run.
-7. **Security review for 3.6.** Review against this ADR, a run of every fuzz target for the agreed time, add F-29 to F-35 to the threat model with status and the owner's name, update
+7. **Security review for 3.6.** Review against this ADR, a run of every fuzz target for the agreed time, add F-46 to F-52 to the threat model with status (acceptance stays `pending owner` until the owner signs), update
    B9.3, `docs/security-review-phase3.md` and the Phase 3 gate status.
 
 **Test strategy in short.** In-process clients for each protocol (no real network or root): UDP and TCP DNS through the `pm_tools::dns` builder and parser, a raw HTTP client, an SMTP

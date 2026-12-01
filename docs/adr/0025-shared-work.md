@@ -3,7 +3,7 @@
 **Status:** Accepted (2026-11-30; recommended answers taken under the owner's standing instruction of 2026-11-29; roadmap work package 3.4). The
 questions at the end are listed with the recommendation taken for each, so the owner can revisit any of them. Proposed 2026-11-30. Finding ids
 (F-1, F-2…) refer to `docs/threat-model.md`. The 3.3 review used F-30 to F-37, so findings this ADR opens are numbered **F-38 onward** and go into
-the threat model at step 5 (ADR-0024 reserved F-29 to F-35 before the 3.3 review used some of them; that numbering is sorted out when 3.6 is reviewed).
+the threat model at step 5 (ADR-0024 had reserved F-29 to F-35 before the 3.3 review used them; its findings were renumbered F-46 to F-52 on 2026-12-01).
 
 ## Context
 What exists (`docs/handoff.md`, ADR-0018, ADR-0022, ADR-0023):
@@ -416,6 +416,18 @@ Each step ships alone with tests and extends the access matrix and the isolation
    audit and log greps, the export scrub and import checks against the final schema, event filtering, presence privacy and limits, a load run (200 comments a minute and
    20 streams of presence updates with the 1.1 recorder targets unchanged). Add F-38 to F-41 to the threat model with statuses, update `docs/handoff.md`, `docs/roadmap.md`
    and the Phase 3 gate status.
+   *Done 2026-12-01* (`docs/security-review-3.4.md`). What it found, and where the build now differs from the text above:
+   - **F-38 to F-41 are closed** in the threat model (section 8) with their residuals. New findings **F-42 to F-45**: F-42 the hourly comment limits (viewer, agent token) were checked, then the comment written, then
+     the window noted, so a burst passed the check (now `Service::rate_take`, which checks and takes the place under one lock, with a drop guard that gives it back when the comment is refused); F-43 a viewer's edits
+     were not metered although each keeps a revision for good (now 60 an hour for a viewer, `VIEWER_EDITS_PER_HOUR`; a text that is refused costs nothing; owners and testers are not metered); F-44 a comment on an
+     unlisted lead key ran a passive scan over up to 20,000 exchanges every time (now at most one such scan in ten seconds for the project, `lead_scan_due`); F-45 (Low, open, the owner's decision) a viewer can
+     confirm that a guessed `@handle` is a working member. Each fix has a test that fails without it.
+   - **Where the text said "20 comments an hour per viewer"** that is now also "and 60 edits an hour"; the ADR's per-hour rule for an agent (30 per token) is unchanged.
+   - **New tests that keep the claims true:** `pm-service/tests/shared_work_logs.rs` (no log call in the shared-work modules, the API or the MCP server can carry a comment; no text-like field in the three events),
+     `ui/tests/shared.test.mjs` (the shared-work UI has no HTML sink, link, `eval`, poll or browser storage), and the manual load run `pm-service/tests/shared_load.rs` (`#[ignore]`; run by hand).
+   - **Load run** (debug build, 4 cores): 200 comments a minute plus 20 presence streams (five testers, four tabs each, every tab asking for a view twice a second) with the recorder paced at 2,000 a second:
+     2,000 records a second kept, the proxy never waited more than 4.5 ms to hand an exchange over (gate 50 ms), enqueue-to-commit p99 37 to 44 ms (not a gate). Numbers in the review.
+   - **Not done:** `cargo deny` / `cargo audit` (not installed here); F-45's decision; a limit on `POST /comments/check` (CPU only, bounded by the 8 KiB limit).
 
 **Test strategy in short.** The access matrix gets six `Perm`s and the new routes and tools for owner, tester, viewer, agent and anonymous callers; the isolation
 matrix adds canaries in comments, assignments and presence for projects A and B across every route, tool and the three topics; redaction is tested as an equality

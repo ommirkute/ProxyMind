@@ -122,5 +122,26 @@ test("a text is cut at resolved mentions only, and all of it stays text", () => 
   assert.deepEqual(M.splitMentions("@tess.", ["tess"]).map((p) => [p.text, p.mention]), [["@tess", true], [".", false]]);
 });
 
+// ---- the text of other people is text (ADR-0025 F-39, security review of 3.4) ------------------------------------------------
+
+test("no file of the shared-work UI turns text into markup, a link, a script or a poll", () => {
+  const files = ["commentparts.tsx", "assignparts.tsx", "sharedwork.tsx", "presenceparts.tsx", "presence.ts", "presencemap.ts", "mentions.ts"];
+  const banned = [
+    [/dangerouslySetInnerHTML/, "dangerouslySetInnerHTML"],
+    [/\.innerHTML|\.outerHTML|insertAdjacentHTML|document\.write/, "an HTML sink"],
+    [/\beval\(|new Function\(/, "eval"],
+    [/<a[\s>]|href\s*=|window\.open|location\.(href|assign|replace)/, "a link or navigation from text"],
+    [/setInterval\(/, "a poll"],
+    [/localStorage|sessionStorage/, "browser storage of shared text"],
+  ];
+  for (const f of files) {
+    const src = readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8")
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("//") && !l.trim().startsWith("*"))
+      .join("\n");
+    for (const [re, what] of banned) assert.ok(!re.test(src), `${f} uses ${what}`);
+  }
+});
+
 console.log(failures ? `\n${failures} test(s) failed` : "\nAll shared-work unit tests passed");
 process.exit(failures ? 1 : 0);
