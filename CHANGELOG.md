@@ -7,6 +7,14 @@ version may change project files, APIs and the CLI.
 
 ### Added
 
+- **Assignment of findings and Organizer items** (ADR-0025 step 2; roadmap 3.4). One person (an owner or tester who is a member, never a token, agent, plugin or viewer) holds an item, with a work state
+  `open`, `in_progress`, `review`, `done` that is separate from a finding's verdict. Owners and testers assign, reassign, unassign and move state (`GET /assignments`, `GET /assignments/members`,
+  `PUT /assignments/{kind}/{id}`; `assignee=me&state=open,in_progress` is "my work"); viewers and agents cannot read or change any of it, and there is no MCP tool. A demotion to viewer, a removal or a
+  disabled account releases the person's items (one event and one `assignment_released` audit record each; a project opened later is swept too). New `Perm`s `AssignmentsRead` and `AssignmentsWrite`
+  (people only), the `assignments` event topic (ids, handles and states, owners and testers only), audit records `assignment_set`, `assignment_state` and `assignment_released` with no free text, and the
+  notifier kinds `assignment_changed` and `comment_added` (off until an integration lists them; ids and handles only, never a title or comment text). An export keeps assignments; an import keeps the rows
+  with the holder cleared, the old handle as a label and the state reset to `open`. Store migration 32 (`assignments`). The web UI for it is ADR-0025 step 4.
+
 - **Comments on exchanges, findings and scanner leads** (ADR-0025 step 1; roadmap 3.4). A flat plain-text thread per target, for people and agents: owners and testers write internal comments
   (shared per comment), **viewers may now comment** on what they can read (always for everyone, 4 KiB, 20 an hour), agents add internal notes (`comment_list` and `comment_add` MCP tools, 2 KiB, 30 an
   hour, wrapped as untrusted content when read). A comment for everyone that holds a secret is refused with `422 secret_in_shared_comment` and a redacted preview (`accept_redacted` stores the redacted

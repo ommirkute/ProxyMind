@@ -1,13 +1,15 @@
 //! Notifications to Slack and webhooks (roadmap 3.5), driven by the event bus (ADR-0018): no polling.
 //!
 //! [`Service::run_integration_notifier`] subscribes once (`proxymind ui` and the desktop app start it next to the
-//! workflow triggers) and turns four kinds of events into messages for the integrations a person enabled in this
+//! workflow triggers) and turns six kinds of events into messages for the integrations a person enabled in this
 //! installation and subscribed to them:
 //!
 //! - `finding_proven`: a proof run proved a finding (once per finding until its status moves away from `proven`);
 //! - `finding_status_changed`: a finding's status changed to anything but `proven` (which has its own event);
 //! - `scan_finished`: a scan task ended (done, failed, cancelled);
-//! - `ci_summary`: the findings' counts when a scan task ends.
+//! - `ci_summary`: the findings' counts when a scan task ends;
+//! - `assignment_changed` and `comment_added` (ADR-0025, off until an integration lists them): who holds which item in
+//!   what state, and that a comment was added. Ids, handles and state words only, never a title or any comment text.
 //!
 //! The payloads carry fields of the finding with secrets redacted, never request or response text. Each
 //! integration has its own rate limit (excess notifications are skipped and logged), a send is retried with a
@@ -21,8 +23,8 @@ use serde_json::Value;
 
 use crate::events::{Delivery, Event};
 use crate::integration_payload::{
-    Brief, WebhookCount, WebhookData, WebhookFinding, WebhookIssue, WebhookLink, WebhookProof, WebhookScan,
-    WebhookSummary, WebhookTop,
+    Brief, WebhookAssignment, WebhookComment, WebhookCount, WebhookData, WebhookFinding, WebhookIssue, WebhookLink,
+    WebhookProof, WebhookScan, WebhookSummary, WebhookTop,
 };
 use crate::integrations::{Integration, IntegrationEvent, IntegrationKind};
 use crate::{Result, Service};
@@ -184,6 +186,40 @@ impl Service {
         }
     }
 
+    /// Sends `assignment_changed`: ids, handles and the state, nothing else.
+    async fn notify_assignment(&self, a: WebhookAssignment) {
+        let subs = self.subscribers(IntegrationEvent::AssignmentChanged);
+        if subs.is_empty() {
+            return;
+        }
+        let holder = a.assignee.as_deref().unwrap_or("nobody");
+        let headline = format!(
+            "ProxyMind: assignment: {} #{} is {}, held by {holder} (by {})",
+            a.target_kind, a.target_id, a.state, a.by
+        );
+        let finding_id = (a.target_kind == "finding").then_some(a.target_id);
+        let data = WebhookData { assignment: Some(a), ..Default::default() };
+        for i in subs {
+            self.notify_one(&i, IntegrationEvent::AssignmentChanged.as_str(), finding_id, &headline, &data).await;
+        }
+    }
+
+    /// Sends `comment_added`: ids, handles and words, never the text.
+    async fn notify_comment(&self, c: WebhookComment) {
+        let subs = self.subscribers(IntegrationEvent::CommentAdded);
+        if subs.is_empty() {
+            return;
+        }
+        let on =
+            if c.issue_key.is_empty() { format!("{} #{}", c.target_kind, c.target_id) } else { "issue".to_string() };
+        let headline = format!("ProxyMind: comment added on {on} by {}", c.author);
+        let finding_id = (c.target_kind == "finding").then_some(c.target_id);
+        let data = WebhookData { comment: Some(c), ..Default::default() };
+        for i in subs {
+            self.notify_one(&i, IntegrationEvent::CommentAdded.as_str(), finding_id, &headline, &data).await;
+        }
+    }
+
     fn finding_statuses(&self) -> HashMap<i64, String> {
         self.finding_list(None)
             .unwrap_or_default()
@@ -235,6 +271,51 @@ impl Service {
                     let Ok(permit) = slots.clone().acquire_owned().await else { return };
                     tokio::spawn(async move {
                         svc.notify_scan(&task, &state).await;
+                        drop(permit);
+                    });
+                    None
+                }
+                Event::AssignmentChanged { target_kind, target_id, assignee, state, by } => {
+                    let a = WebhookAssignment {
+                        target_kind: target_kind.clone(),
+                        target_id: *target_id,
+                        assignee: assignee.clone(),
+                        state: state.clone(),
+                        by: by.clone(),
+                    };
+                    let svc = self.clone();
+                    let Ok(permit) = slots.clone().acquire_owned().await else { return };
+                    tokio::spawn(async move {
+                        svc.notify_assignment(a).await;
+                        drop(permit);
+                    });
+                    None
+                }
+                Event::CommentChanged {
+                    id,
+                    target_kind,
+                    target_id,
+                    issue_key,
+                    what,
+                    author,
+                    author_kind,
+                    audience,
+                    mentions,
+                } if what == "added" => {
+                    let c = WebhookComment {
+                        id: *id,
+                        target_kind: target_kind.clone(),
+                        target_id: *target_id,
+                        issue_key: issue_key.clone(),
+                        author: author.clone(),
+                        author_kind: author_kind.clone(),
+                        audience: audience.clone(),
+                        mentions: mentions.clone(),
+                    };
+                    let svc = self.clone();
+                    let Ok(permit) = slots.clone().acquire_owned().await else { return };
+                    tokio::spawn(async move {
+                        svc.notify_comment(c).await;
                         drop(permit);
                     });
                     None

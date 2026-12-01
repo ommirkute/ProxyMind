@@ -488,6 +488,21 @@ pub const COPIED: &[Copied] = &[
             ("ts_ms", Int),
         ],
     },
+    // Assignments (ADR-0025 step 2). The people of a file are never trusted: `fix_row` clears the assignee, keeps the old
+    // handle as a label and resets the state, so nobody of the new server is "assigned" something they never saw.
+    Copied {
+        table: "assignments",
+        cols: &[
+            ("target_kind", Tok(SHORT)),
+            ("target_id", Id),
+            ("assignee_user", TokO(SHORT)),
+            ("assignee_name", Text(SHORT)),
+            ("state", Tok(SHORT)),
+            ("assigned_by", Text(SHORT)),
+            ("assigned_ms", Int),
+            ("updated_ms", Int),
+        ],
+    },
     Copied {
         table: "ai_scans",
         cols: &[
@@ -861,6 +876,21 @@ fn fix_row(table: &str, names: &[&str], row: &mut [Value], ctx: &mut Ctx<'_>) ->
                 return Err(format!("comments: a comment on a {k} must name it by a positive id"));
             }
         }
+        "assignments" => {
+            // Nobody of this server holds what a file says someone held: the account goes, the state starts again, and
+            // the old handle stays only as a label that says it was imported.
+            set(names, row, "assignee_user", Value::Null);
+            set(names, row, "state", Value::Text("open".into()));
+            for n in ["assignee_name", "assigned_by"] {
+                if let Some(i) = idx(names, n)
+                    && let Value::Text(t) = &row[i]
+                    && !t.is_empty()
+                {
+                    row[i] = Value::Text(imported_label(t));
+                }
+            }
+            ctx.inert.push("assignments are copied unassigned and open".into());
+        }
         "comment_revisions" => {
             if let Some(i) = idx(names, "actor")
                 && let Value::Text(t) = &row[i]
@@ -884,6 +914,18 @@ fn imported_label(name: &str) -> String {
         keep -= 1;
     }
     format!("{}{MARK}", &name[..keep])
+}
+
+/// An assignment of a finding or Organizer item the file does not have names nothing: it is left out.
+fn drop_orphan_assignments(dst: &Connection) -> Result<(), ImportError> {
+    dst.execute(
+        "DELETE FROM assignments WHERE
+           (target_kind = 'finding' AND target_id NOT IN (SELECT id FROM findings))
+           OR (target_kind = 'organizer' AND target_id NOT IN (SELECT id FROM organizer))",
+        [],
+    )
+    .map_err(dest_error)?;
+    Ok(())
 }
 
 /// The revisions of every comment run 1, 2, 3 without a gap and end at the comment's own revision number. A comment with
@@ -1475,6 +1517,7 @@ fn rebuild_rest(
             report.rows.push((spec.table.into(), n));
         }
         check_comment_chains(dst)?;
+        drop_orphan_assignments(dst)?;
 
         // The audit segments: earlier ones the source carried keep their numbers; this one is the next.
         let mut next = 1;

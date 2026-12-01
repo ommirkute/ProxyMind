@@ -292,6 +292,37 @@ Each step ships alone with tests and extends the access matrix and the isolation
    a removal release every item with one event each, in one transaction; a viewer's stream never gets `assignments`; export keeps assignments; import clears assignees
    and sets `open`; the webhook for an assignment carries no title or text (golden payload) and is off until enabled; two testers racing to assign the same item end with
    one row and a last-writer audit trail; single-user: assignment to `human:local` works and the members list has one entry.
+   *Done 2026-12-01.* What was built, and where it differs from the text above:
+   - **Store.** Migration 32 (`assignments`; `crates/pm-store/src/assignments.rs`): primary key `(target_kind, target_id)`, CHECKs on the kind (`finding | organizer`), the id (at least 1) and the state, and
+     one more: a row with no holder is always `open`. `assignee_user` is the member's account id (the actor id `human:local` in single-user mode) and is NULL for an item nobody holds: the table keeps the row
+     after an unassign, a release and an import, rather than deleting it, because the ADR says "assignee cleared, state back to `open`" and "open and unassigned with the old handle". `assignee_name` holds the
+     handle (for an imported row, the old handle as a label: that is the "note" of the ADR, which has no column for one). Reads and writes that depend on each other are one transaction (`put_assignment`,
+     `release_assignments_of`).
+   - **Service.** `pm-service/src/assignments.rs`: `assignments_list`, `assignable_members`, `assignment_set` (one call for assign, reassign, unassign and state: `{assignee}`, `{unassign}`, `{state}`; a
+     request that changes nothing makes no record and no event), `release_assignments_of` and `assignments_sweep`. `Perm::AssignmentsRead|Write` are `people_only` for owners and testers, so a viewer, an agent,
+     a plugin, a scanner, a pipeline and a capture token are refused by the table alone. An assignee must be a working member by the project's `MemberDirectory` (the host's, from the accounts): a viewer, a token,
+     a stranger and an unknown name give the same `422 assignee_not_assignable`. Moving the state of an item nobody holds is `422 not_assigned`. A new holder starts the item at `open` unless the request says a
+     state. The whole of a change (read, write, audit, event) is under one lock per project, so two testers racing end with one row and the last `assignment_set` record is the row's. Single-user mode: the one
+     implicit person `local` (`human:local`), whatever the local actor is called; the members list has that one entry.
+   - **Leaving the team.** `principals_of_user_changed` releases when the role is `None` or `viewer` (reasons `removed` and `demoted` in the audit detail). An enrolment link (the account is reset, not
+     removed) calls `principals_of_user_signed_out` instead: its sessions stop counting at once, and its assigned work stays with it. Two additions the ADR did not name, because the hook only reaches the projects that are open and only the
+     routes that call it: `Service::assignments_sweep` releases the items of anyone who is no longer an owner or tester according to the directory, run by the project host when it opens a project (members
+     who left while it was closed) and for every open project when an administrator disables an account; `MemberDirectory::try_members` tells an unreadable account store from an empty team, and the sweep
+     does nothing for the former. The audit principal of a release is the request's when it belongs to this project (the owner who demoted), else `scanner:assignments`; the event's `by` is `system` then. The
+     release itself is one transaction; its audit records follow it one by one (as everywhere in this code, an audit write is its own transaction).
+   - **Events.** `Topic::Assignments`, `Event::AssignmentChanged { target_kind, target_id, assignee, state, by }`, `topic_perm` `AssignmentsRead` (so owners and testers who are people, and nobody else),
+     published with no scope (people only). Deleting an Organizer item deletes its assignment and publishes an unassigned event (a finding cannot be deleted).
+   - **Notifier.** `IntegrationEvent::AssignmentChanged` and `CommentAdded` (`assignment_changed`, `comment_added`), never in an integration's list unless a person put them there; the payload `data` gains
+     `assignment` and `comment` (ids, handles and words, no text; `WEBHOOK_VERSION` stays 1, a field was added). `comment_added` is the step's second kind because the ADR lists it here; it fires for every
+     added comment whatever the audience, which is why it holds no text. The Integrations page lists both.
+   - **Routes.** `GET /assignments` (`kind`, `assignee` = `me | none | <handle>`, `state` = comma-separated), `GET /assignments/members`, `PUT /assignments/{kind}/{id}`: in `routes.rs`, `route_perms.rs`, the
+     contract table and the OpenAPI document. No MCP tool (the ADR names none).
+   - **Export and import.** `TABLE_DECISIONS`: `assignments` kept. `COPIED` has typed columns; `fix_row` clears `assignee_user`, resets `state` to `open` (so a bad state word in a file is reset, not refused),
+     marks `assignee_name` and `assigned_by` as imported labels and notes it in the report's `inert` list; a pass after the copy leaves out an assignment of a finding or Organizer item the file does not have.
+     The fuzz target `project_import` has assignments in its template and checks the same in what it rebuilds.
+   - **Tests.** `pm-store` (unit tests, `tests/import.rs`), `pm-service/tests/assignments.rs` (18 tests: every rule above), `tests/export.rs`, `tests/integrations.rs` (golden payload, off until enabled),
+     `tests/access.rs`, `pm-api/tests/assignments.rs` (REST by caller, 422, no MCP tool, demotion, removal and disabling through the real routes, the stream by role), the access matrix, and the isolation matrix
+     (a tester per project who holds the work, read through the routes, events on both streams).
 3. **Presence.** `PresenceHub`, `topic presence`, `hello` event, `GET`/`PUT /presence`, `Perm::PresenceUse`, `server.db` migration `user_prefs` and `PUT /auth/preferences`,
    project setting `presence.enabled` (and its `SETTING_DECISIONS` row), the 30 s sweep and the stream drop guard. Tests: a stream's close removes its entry and publishes
    "left"; a stalled stream is swept after 30 s (injected clock); two tabs of one person show one row with two views and one remaining after one closes; viewers, agents

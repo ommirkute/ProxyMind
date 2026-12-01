@@ -615,3 +615,75 @@ fn a_file_whose_comments_lost_their_revisions_is_accepted() {
     let n: i64 = c.query_row("SELECT count(*) FROM comments WHERE revision = 3", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 1);
 }
+
+// ---- assignments (ADR-0025 step 2) ---------------------------------------------------------------------------------
+
+/// Two findings and two Organizer items exist in the file, and so do five assignments: two held, one in review, one
+/// done, one of an Organizer item the file does not have.
+const ASSIGNMENTS_SQL: &str = "
+    INSERT INTO findings (id, title, vuln_class, severity, status, url, description, actor, created_ms, updated_ms)
+      VALUES (1,'a','xss','low','suspected','http://x/','d','human:x',1,1), (2,'b','xss','low','suspected','http://y/','d','human:x',1,1);
+    INSERT INTO organizer (id, exchange_id, status, note, actor, created_ms, updated_ms)
+      VALUES (1,1,'new','','human:x',1,1), (2,2,'new','','human:x',1,1);
+    INSERT INTO assignments (target_kind, target_id, assignee_user, assignee_name, state, assigned_by, assigned_ms, updated_ms)
+      VALUES ('finding',1,'u_alice','alice','review','bob',10,20),
+             ('finding',2,'u_bob','bob','done','alice',11,21),
+             ('organizer',1,'u_alice','alice','in_progress','alice (imported)',12,22),
+             ('organizer',2,NULL,'','open','bob',13,23),
+             ('organizer',77,'u_alice','alice','open','bob',14,24);";
+
+#[test]
+fn assignments_are_rebuilt_unassigned_and_open_with_the_old_handle_as_a_label_and_orphans_are_left_out() {
+    let d = Dir::new();
+    let dest = d.file("new.pmproj");
+    let rep = run(&hostile(&d, "assignments.pmproj", ASSIGNMENTS_SQL), &dest, RebuildLimits::default()).unwrap();
+    assert!(rep.rows.contains(&("assignments".to_string(), 5)), "{:?}", rep.rows);
+    assert!(rep.inert.iter().any(|i| i.contains("assignments")), "the report says what was done: {:?}", rep.inert);
+    let c = Connection::open(&dest).unwrap();
+    let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let text = |sql: &str| -> String { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    // Nobody of the new server holds anything, and every item starts again at `open`.
+    assert_eq!(count("SELECT count(*) FROM assignments WHERE assignee_user IS NOT NULL"), 0);
+    assert_eq!(count("SELECT count(*) FROM assignments WHERE state <> 'open'"), 0);
+    // The old handle is only a label, marked once; the file's own times are kept.
+    let name = |kind: &str, id: i64, col: &str| {
+        text(&format!("SELECT {col} FROM assignments WHERE target_kind = '{kind}' AND target_id = {id}"))
+    };
+    assert_eq!(name("finding", 1, "assignee_name"), "alice (imported)");
+    assert_eq!(name("finding", 1, "assigned_by"), "bob (imported)");
+    assert_eq!(name("organizer", 1, "assigned_by"), "alice (imported)");
+    assert_eq!(name("organizer", 2, "assignee_name"), "");
+    assert_eq!(count("SELECT assigned_ms FROM assignments WHERE target_kind = 'finding' AND target_id = 1"), 10);
+    // An item the file does not have names nothing.
+    assert_eq!(count("SELECT count(*) FROM assignments"), 4);
+    assert_eq!(count("SELECT count(*) FROM assignments WHERE target_id = 77"), 0);
+}
+
+#[test]
+fn a_bad_kind_id_or_text_in_an_assignment_is_refused() {
+    let d = Dir::new();
+    let ignore = "PRAGMA ignore_check_constraints = ON;";
+    for (name, extra, expect) in [
+        (
+            "kind",
+            "UPDATE assignments SET target_kind = 'exchange' WHERE target_id = 1 AND target_kind = 'finding';",
+            "constraint",
+        ),
+        ("id", "UPDATE assignments SET target_id = 0 WHERE target_id = 2;", "where Id is expected"),
+        (
+            "long",
+            "UPDATE assignments SET assignee_name = (SELECT replace(hex(zeroblob(200)), '00', 'ab')) WHERE target_id = 2;",
+            "over the limit",
+        ),
+        ("utf8", "UPDATE assignments SET assigned_by = CAST(x'fffe41' AS TEXT) WHERE target_id = 2;", "UTF-8"),
+        (
+            "token",
+            "UPDATE assignments SET assignee_user = 'u alice' WHERE target_id = 2 AND target_kind = 'finding';",
+            "token",
+        ),
+    ] {
+        let p = hostile(&d, &format!("{name}.pmproj"), &format!("{ignore}{ASSIGNMENTS_SQL}{extra}"));
+        let why = reject(&p, &d);
+        assert!(why.contains(expect), "{name}: {why}");
+    }
+}

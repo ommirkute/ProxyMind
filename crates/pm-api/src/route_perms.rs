@@ -73,6 +73,9 @@ pub fn route_perm(method: &str, template: &str) -> Option<RoutePerm> {
         ("POST", "/comments" | "/comments/check") | ("PATCH" | "DELETE", "/comments/{id}") => {
             Needs(Perm::CommentsWrite)
         }
+        // Assignments (ADR-0025): owners and testers, people only (no viewer, no agent, no token of an agent).
+        ("GET", "/assignments" | "/assignments/members") => Needs(Perm::AssignmentsRead),
+        ("PUT", "/assignments/{kind}/{id}") => Needs(Perm::AssignmentsWrite),
         ("DELETE", "/memory/{id}") => Needs(Perm::MemoryDelete),
         ("DELETE", "/attack-paths/{id}") => Needs(Perm::AttackPathsDelete),
         ("GET" | "PUT", "/ui/{key}") => Needs(Perm::UiStateWrite),

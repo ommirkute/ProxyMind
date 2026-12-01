@@ -142,6 +142,8 @@ impl Service {
             return Err(ServiceError::NotFound(format!("organizer item {id}")));
         }
         self.audit(&actor.id(), "organizer_delete", json!({ "id": id }), "allow")?;
+        // Whoever held the item is told it is gone (an assignment never outlives its target).
+        self.assignment_forget(actor, "organizer", id);
         Ok(())
     }
 }

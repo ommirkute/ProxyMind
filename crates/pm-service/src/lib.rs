@@ -8,6 +8,7 @@ pub mod access;
 mod ai_scan;
 pub mod api_types;
 mod approvals;
+mod assignments;
 mod assistant;
 mod attack_paths;
 mod audit_log;
@@ -91,6 +92,7 @@ mod ws;
 mod ws_replay;
 
 pub use ai_scan::{AiScan, AiScanLog, AiScanRequest, ai_scan_tool_definitions, scan_actor, scan_of, worker_actor};
+pub use assignments::{ASSIGNMENT_STATES, AssignableMember, AssignmentSet, AssignmentView, AssignmentsQuery};
 pub use assistant::{AssistantConfig, Chat, ChatSummary, KeyStatus, ProviderKind, ToolProfile};
 pub use attack_paths::{AttackGraph, AttackPath, AttackStep, GraphEdge, GraphNode, NewAttackPath};
 pub use audit_log::{
@@ -129,8 +131,8 @@ pub use import::{
     setting_rule, verify_imported_segments,
 };
 pub use integration_payload::{
-    WEBHOOK_VERSION, WebhookCount, WebhookData, WebhookFinding, WebhookIssue, WebhookLink, WebhookPayload,
-    WebhookProof, WebhookScan, WebhookSummary, WebhookTop,
+    WEBHOOK_VERSION, WebhookAssignment, WebhookComment, WebhookCount, WebhookData, WebhookFinding, WebhookIssue,
+    WebhookLink, WebhookPayload, WebhookProof, WebhookScan, WebhookSummary, WebhookTop,
 };
 pub use integrations::{
     DEFAULT_RATE, DeliveriesQuery, HeaderInput, INTEGRATIONS_SETTING, Integration, IntegrationEnabledBody,

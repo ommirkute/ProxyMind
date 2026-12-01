@@ -452,6 +452,36 @@ people on the project and the agents they run. It is a better notebook than the 
   secrets keeps it all. Importing a file keeps the comments with the accounts cleared: authors become `alice (imported)`, nobody is notified.
 - **Single-user mode** keeps comments as notes on an exchange, finding or lead, for you and your agents (an agent's comment is how it leaves a reasoned note on a finding); there are no viewers, so the audience means nothing.
 
+## Assignment
+
+ADR-0025 step 2. A finding or an Organizer item can be handed to **one person**, with a work state that is separate from a finding's verdict. An exchange is assigned by putting it in the Organizer. Raw
+exchanges, scan tasks, fuzzer attacks, workflow runs and scanner leads (promote a lead to a finding first) are not assignable. (The web UI for it comes with ADR-0025 step 4; the API is there now.)
+
+- **Who.** Owners and testers, people only: they list, assign, reassign, unassign and move the state of any item (a tester may move the state of an item someone else holds). A viewer, an agent, a viewer token,
+  a capture token and an anonymous caller can neither read nor change anything about assignments, and there is no MCP tool for it. The roster of a team is not something an agent needs; handing work to an agent is
+  a person's act through the normal tools.
+- **To whom.** A member of the project whose role is `owner` or `tester` and whose account is active, by handle. A viewer, a token, a stranger and an unknown name all answer the same
+  `422 assignee_not_assignable`, so the answer does not say which it was. `GET /assignments/members` lists who can be assigned.
+- **State.** `open`, `in_progress`, `review`, `done`; a new assignment starts at `open` and any move between states is allowed. `done` closes nothing: a finding's verdict (`suspected`, `proven`, ...) keeps its own
+  rules. Moving the state of an item nobody holds is `422 not_assigned`. Unassigning frees the item and sets it back to `open` (the row stays, without a holder).
+- **Routes** (also under `/projects/{id}/…`): `GET /assignments[?kind=finding|organizer&assignee=me|none|<handle>&state=open,in_progress]` ("my work" is `assignee=me&state=open,in_progress`),
+  `GET /assignments/members`, and `PUT /assignments/{kind}/{id}` with `{"assignee": "<handle>"}`, `{"unassign": true}` and/or `{"state": "<state>"}`. A request that changes nothing is answered with the item as it is and
+  makes no audit record and no event. Two people assigning one item end with one row: the last writer's, and the last `assignment_set` record in the audit chain is that writer's.
+- **Leaving the team.** A demotion to `viewer` or a removal releases everything the person held, in one transaction: the holder is cleared, the state goes back to `open`, every item gets one event and one
+  `assignment_released` audit record (the owner who made the change is the principal; `system` when nobody did). A disabled account is released as well, and a project that was closed while a member left
+  releases their items when it is opened (the host sweeps once against the accounts, and does nothing when the accounts cannot be read). Open work is never stuck with someone who cannot see it.
+  An enrolment link (it replaces how an account signs in) goes through the same hook and also releases the person's items.
+- **Events.** The `assignments` topic (`AssignmentChanged`: `target_kind`, `target_id`, `assignee` handle or `null`, `state`, `by` handle; never a title or any text) goes to owners and testers who are people, and to
+  nobody else: a viewer's or an agent's stream never carries it, and a stream never carries another project's events.
+- **Notifications.** The notifier of the integrations page can send `assignment_changed` (the same fields) and `comment_added` (id, target, author handle and kind, audience, mentioned handles; never the text) to
+  Slack and webhooks. Both are **off** until an integration lists them; see `docs/integrations.md`.
+- **Audit.** `assignment_set` (assigned, reassigned, unassigned: target, handles, state), `assignment_state` (from and to) and `assignment_released` (target, who held it, why) name the account, session or token
+  and carry no free text. The history of an item is that chain; there is no second table.
+- **Export and import.** An export keeps assignments as they are (a target id, a handle, a state word and times hold no credential). Importing a file keeps the rows but **trusts none of its people**: the holder is
+  cleared, the old handle stays only as a label (`alice (imported)`), the state is reset to `open`, and an assignment of an item the file does not have is left out.
+- **Single-user mode** has one implicit owner (`human:local`, handle `local`): assigning to that person works (for scripts and tests), `GET /assignments/members` has that one entry, and the UI will not show
+  the controls.
+
 ## The web UI
 
 The same web UI as single-user mode, with a few screens in front of it. When it loads it asks `GET /api/v1/auth/state`; in

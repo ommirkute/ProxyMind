@@ -462,9 +462,10 @@ pub(crate) async fn user_enrolment_link(
             Ok((link, username))
         })
         .await??;
-    // Sessions of that account that are already registered with the service lose their principal at once.
+    // Sessions of that account that are already registered with the service lose their principal at once; it is still
+    // a member, so its assigned work is not released.
     if let Some(host) = &st.host {
-        host.for_each_open(|s| s.principals_of_user_changed(&id, None));
+        host.for_each_open(|s| s.principals_of_user_signed_out(&id));
     }
     let token = link.token.expose().to_string();
     Ok(reply(

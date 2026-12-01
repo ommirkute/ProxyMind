@@ -232,6 +232,64 @@ export interface AssertionResult {
   step: number;
 }
 
+/** A member an item can be assigned to. */
+export interface AssignableMember {
+  /** What `assignee` names. */
+  handle: string;
+  /** `owner` or `tester`. */
+  role: string;
+  user_id: string;
+  /** Whether this is the caller. */
+  you: boolean;
+}
+
+/** Body of `PUT /assignments/{kind}/{id}`: what to change; at least one field. */
+export interface AssignmentSet {
+  /**
+   * Hand the item to this member (an owner or tester), by handle. A different person than now starts a new assignment
+   * (state `open` unless `state` says otherwise); the same person changes nothing but the state.
+   */
+  assignee?: string | null;
+  /** Move the item to this state: `open`, `in_progress`, `review` or `done`. The item must be held by someone. */
+  state?: "open" | "in_progress" | "review" | "done";
+  /** Take the item away from whoever holds it (state back to `open`). Not together with `assignee`. */
+  unassign?: boolean;
+}
+
+/**
+ * An assignment as the caller sees it. There is no title or text in it: join it with the finding or Organizer item.
+ */
+export interface AssignmentView {
+  /** The handle of whoever made the last assignment. */
+  assigned_by: string;
+  assigned_ms: number;
+  /** The holder's handle; `null` when nobody holds it. */
+  assignee: string | null;
+  /**
+   * For an item that came in with a project file: the handle the file said, as a label (nobody of this server holds it).
+   */
+  imported_from?: string | null;
+  /** Whether the caller holds it. */
+  mine: boolean;
+  /** `open`, `in_progress`, `review` or `done` (always `open` while nobody holds it). */
+  state: string;
+  /** The finding's or Organizer item's id. */
+  target_id: number;
+  /** `finding` or `organizer`. */
+  target_kind: string;
+  updated_ms: number;
+}
+
+/** Query of `GET /assignments`; every field narrows the list. */
+export interface AssignmentsQuery {
+  /** Only items held by this person: `me`, a member's handle, or `none` for items nobody holds. */
+  assignee?: string | null;
+  /** Only this kind of target: `finding` or `organizer`. */
+  kind?: "finding" | "organizer";
+  /** Only these states, comma-separated (`open,in_progress`). */
+  state?: string | null;
+}
+
 export interface AssistantConfig {
   /**
    * Name of the environment variable holding the API key (the key itself
@@ -2305,7 +2363,14 @@ export type IntegrationEvent =
   /** A scan task ended (done, failed or cancelled). */
   | "scan_finished"
   /** A summary of the project's findings, sent when a scan task ends. */
-  | "ci_summary";
+  | "ci_summary"
+  /**
+   * An item was assigned, reassigned, unassigned, released or moved to another state (ADR-0025). Ids, handles and state
+   * words only: never a title or any text.
+   */
+  | "assignment_changed"
+  /** A comment was added (ADR-0025). Ids, handles and words only: never the text. */
+  | "comment_added";
 
 /** Body of `PUT /integrations/{name}`: the configuration plus the secrets, which are write-only. */
 export interface IntegrationInput {

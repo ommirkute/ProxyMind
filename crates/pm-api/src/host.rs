@@ -153,18 +153,25 @@ impl RunAsCheck for MembersCheck {
 /// Who is on a project, for `@handle` mentions in comments (ADR-0025): the members whose account is active, by handle.
 impl pm_service::MemberDirectory for MembersCheck {
     fn members(&self, project_id: &str) -> Vec<pm_service::Member> {
-        let Ok(memberships) = self.0.members_of_project(project_id) else { return Vec::new() };
-        memberships
-            .into_iter()
-            .filter_map(|m| {
-                let user = self.0.get_user(&m.user_id).ok().flatten()?;
-                (user.status == pm_accounts::UserStatus::Active).then(|| pm_service::Member {
+        self.try_members(project_id).unwrap_or_default()
+    }
+
+    /// `None` when the accounts could not be read: assignment releases work from this list, and a failing read is not
+    /// an empty team.
+    fn try_members(&self, project_id: &str) -> Option<Vec<pm_service::Member>> {
+        let memberships = self.0.members_of_project(project_id).ok()?;
+        let mut out = Vec::new();
+        for m in memberships {
+            let user = self.0.get_user(&m.user_id).ok()??;
+            if user.status == pm_accounts::UserStatus::Active {
+                out.push(pm_service::Member {
                     user_id: user.id,
                     handle: user.username,
                     role: crate::server_mode::access_role(m.role),
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        Some(out)
     }
 }
 
@@ -554,6 +561,8 @@ impl ProjectHost {
     ) -> Entry {
         // Mentions in comments are matched against this server's accounts, for the served project and an opened one alike.
         service.set_member_directory(Some(self.members.clone() as Arc<dyn pm_service::MemberDirectory>));
+        // Whoever left the team while the project was closed (demoted, removed, disabled) no longer holds work (ADR-0025).
+        service.assignments_sweep();
         Entry {
             id: id.to_string(),
             name: Mutex::new(name.to_string()),

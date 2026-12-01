@@ -250,6 +250,62 @@ class AssertionResult(TypedDict):
     step: int
 
 
+class AssignableMember(TypedDict):
+    """A member an item can be assigned to."""
+    # What `assignee` names.
+    handle: str
+    # `owner` or `tester`.
+    role: str
+    user_id: str
+    # Whether this is the caller.
+    you: bool
+
+
+class AssignmentSet(TypedDict, total=False):
+    """Body of `PUT /assignments/{kind}/{id}`: what to change; at least one field."""
+    # Hand the item to this member (an owner or tester), by handle. A different person than now starts a new assignment
+    # (state `open` unless `state` says otherwise); the same person changes nothing but the state.
+    assignee: _t.Optional[str]
+    # Move the item to this state: `open`, `in_progress`, `review` or `done`. The item must be held by someone.
+    state: _t.Literal["open", "in_progress", "review", "done"]
+    # Take the item away from whoever holds it (state back to `open`). Not together with `assignee`.
+    unassign: bool
+
+
+class _AssignmentViewRequired(TypedDict):
+    # The handle of whoever made the last assignment.
+    assigned_by: str
+    assigned_ms: int
+    # The holder's handle; `null` when nobody holds it.
+    assignee: _t.Optional[str]
+    # Whether the caller holds it.
+    mine: bool
+    # `open`, `in_progress`, `review` or `done` (always `open` while nobody holds it).
+    state: str
+    # The finding's or Organizer item's id.
+    target_id: int
+    # `finding` or `organizer`.
+    target_kind: str
+    updated_ms: int
+
+
+class AssignmentView(_AssignmentViewRequired, total=False):
+    """An assignment as the caller sees it. There is no title or text in it: join it with the finding or Organizer item.
+    """
+    # For an item that came in with a project file: the handle the file said, as a label (nobody of this server holds it).
+    imported_from: _t.Optional[str]
+
+
+class AssignmentsQuery(TypedDict, total=False):
+    """Query of `GET /assignments`; every field narrows the list."""
+    # Only items held by this person: `me`, a member's handle, or `none` for items nobody holds.
+    assignee: _t.Optional[str]
+    # Only this kind of target: `finding` or `organizer`.
+    kind: _t.Literal["finding", "organizer"]
+    # Only these states, comma-separated (`open,in_progress`).
+    state: _t.Optional[str]
+
+
 class AssistantConfig(TypedDict, total=False):
     # Name of the environment variable holding the API key (the key itself
     # is never stored in the project). Empty: no key (local servers).
@@ -2351,7 +2407,7 @@ class IntegrationEnabledBody(TypedDict):
 
 
 # What a notification integration can subscribe to.
-IntegrationEvent = _t.Literal["finding_proven", "finding_status_changed", "scan_finished", "ci_summary"]
+IntegrationEvent = _t.Literal["finding_proven", "finding_status_changed", "scan_finished", "ci_summary", "assignment_changed", "comment_added"]
 
 class _IntegrationInputRequired(TypedDict):
     kind: "IntegrationKind"

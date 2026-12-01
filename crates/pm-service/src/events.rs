@@ -50,10 +50,13 @@ pub enum Topic {
     Project,
     /// Comments on exchanges, findings and scanner leads (ADR-0025): ids, handles and state words, never the text.
     Comments,
+    /// Who holds which finding or Organizer item, and in what state (ADR-0025): ids, handles and state words, for people with a
+    /// working role only.
+    Assignments,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 16] = [
+    pub const ALL: [Topic; 17] = [
         Topic::Exchanges,
         Topic::Findings,
         Topic::Scans,
@@ -70,6 +73,7 @@ impl Topic {
         Topic::Workflows,
         Topic::Project,
         Topic::Comments,
+        Topic::Assignments,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -90,6 +94,7 @@ impl Topic {
             Topic::Workflows => "workflows",
             Topic::Project => "project",
             Topic::Comments => "comments",
+            Topic::Assignments => "assignments",
         }
     }
 
@@ -233,6 +238,18 @@ pub enum Event {
         audience: String,
         mentions: Vec<String>,
     },
+    /// An item was assigned, reassigned, unassigned, released (its holder was demoted to viewer or removed) or moved to
+    /// another state (ADR-0025). `target_kind` is `finding` or `organizer`, `target_id` its id, `assignee` the holder's handle
+    /// (`null` when nobody holds it now), `state` is `open`, `in_progress`, `review` or `done`, and `by` is the handle of
+    /// whoever did it (`system` for a release that no person asked for). Ids, handles and state words only: never a title
+    /// or any text. Only owners and testers get it, and no agent.
+    AssignmentChanged {
+        target_kind: String,
+        target_id: i64,
+        assignee: Option<String>,
+        state: String,
+        by: String,
+    },
 }
 
 impl Event {
@@ -255,6 +272,7 @@ impl Event {
             Event::WorkflowChanged { .. } | Event::WorkflowRunChanged { .. } => Topic::Workflows,
             Event::ProjectNotice { .. } => Topic::Project,
             Event::CommentChanged { .. } => Topic::Comments,
+            Event::AssignmentChanged { .. } => Topic::Assignments,
         }
     }
 }
@@ -492,6 +510,7 @@ impl Service {
             Topic::Exchanges | Topic::Websockets | Topic::Streams => Perm::HistoryRead,
             Topic::Project => Perm::Info,
             Topic::Comments => Perm::CommentsRead,
+            Topic::Assignments => Perm::AssignmentsRead,
         }
     }
 

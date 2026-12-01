@@ -28,6 +28,8 @@ const EVENTS: { id: IntegrationEvent; label: string }[] = [
   { id: "finding_status_changed", label: "Finding status changed" },
   { id: "scan_finished", label: "Scan finished" },
   { id: "ci_summary", label: "Scan summary" },
+  { id: "assignment_changed", label: "Assignment changed" },
+  { id: "comment_added", label: "Comment added" },
 ];
 
 interface Draft {
