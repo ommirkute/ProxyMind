@@ -137,3 +137,31 @@ path = "fuzz_targets/capture_frames.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "oast_dns_query"
+path = "fuzz_targets/oast_dns_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oast_http_head"
+path = "fuzz_targets/oast_http_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oast_smtp_session"
+path = "fuzz_targets/oast_smtp_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oast_id"
+path = "fuzz_targets/oast_id.rs"
+test = false
+doc = false
+bench = false

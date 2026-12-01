@@ -54,7 +54,7 @@ pub struct Query {
     pub qtype: u16,
     pub qclass: u16,
     /// End of the question section in the packet.
-    question_end: usize,
+    pub(crate) question_end: usize,
 }
 
 pub fn type_name(t: u16) -> String {

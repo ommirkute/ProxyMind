@@ -8,9 +8,18 @@
 //!
 //! [`serve`] listens for HTTP; [`dns::serve`] answers DNS for a domain
 //! delegated to it (`<token>.oast.example.com`).
+//!
+//! The modules `ids`, `dns_zone`, `dns_tcp`, `rrl`, `http_reader` and `smtp_session` are the pure (sans-I/O) pieces
+//! of the hosted callback server (ADR-0024). Lab mode does not use them.
 
 pub mod dns;
+pub mod dns_tcp;
+pub mod dns_zone;
+pub mod http_reader;
+pub mod ids;
+pub mod rrl;
 pub mod smtp;
+pub mod smtp_session;
 
 use std::net::SocketAddr;
 
